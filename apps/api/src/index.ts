@@ -102,7 +102,7 @@ import { intakeRouter } from "./routes/intake";
 import { deployStreamRouter } from "./routes/deployStream";
 import { deploymentsRouter } from "./routes/deployments";
 import { proxyRouter } from "./routes/proxy";
-import { adminRouter, validateAdminConfig } from "./routes/admin";
+import { adminRouter, adminUsersRouter, adminWorkspacesRouter, validateAdminConfig } from "./routes/admin";
 import { activityAdminRouter, adminStatsRouter } from "./routes/activityAdmin";
 import { meRouter } from "./routes/me";
 import { workspaceRouter } from "./routes/workspace";
@@ -169,6 +169,8 @@ app.use("/v1/workspace", workspaceRouter);
 // (the existing adminRouter returns 403, which would leak endpoint existence)
 app.use("/v1/admin/stats", adminStatsRouter);
 app.use("/v1/admin/activity", activityAdminRouter);
+app.use("/v1/admin/users", adminUsersRouter);
+app.use("/v1/admin/workspaces", adminWorkspacesRouter);
 app.use("/v1/admin", adminRouter);
 
 // ─── 404 fallback ────────────────────────────────────────────────────────────

@@ -79,6 +79,27 @@ function isUuid(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 }
 
+/** Escape LIKE wildcards (backslash, percent, underscore) in a search string. */
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, "\\$&");
+}
+
+/** Parse a positive integer query param with a default and optional cap. */
+function parseIntParam(val: unknown, def: number, max = Infinity): number {
+  const n = parseInt(String(val ?? def), 10);
+  return Math.min(max, Math.max(1, isNaN(n) ? def : n));
+}
+
+/** C7: returns 404 (not 403) to non-admins so endpoint existence is not revealed. */
+function adminOnly(req: Request, res: Response, next: NextFunction): void {
+  const auth = req.sscAuth;
+  if (!auth || auth.type !== "clerk" || !auth.clerkUserId || !_adminIds.has(auth.clerkUserId)) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  next();
+}
+
 /** Middleware: requires a Clerk session whose user ID is in _adminIds. */
 function requireAdminCheck(req: Request, res: Response, next: NextFunction): void {
   const auth = req.sscAuth;
@@ -105,8 +126,15 @@ adminRouter.use(requireAdminCheck);
 
 adminRouter.get(
   "/apps",
-  asyncHandler(async (_req: Request, res: Response) => {
-    const { rows } = await pool.query<{
+  asyncHandler(async (req: Request, res: Response) => {
+    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : null;
+    const search = rawSearch && rawSearch.length > 0 ? `%${escapeLike(rawSearch)}%` : null;
+    const paged = req.query.page !== undefined;
+    const limit = parseIntParam(req.query.limit, 50, 100);
+    const page = parseIntParam(req.query.page, 1);
+    const offset = (page - 1) * limit;
+
+    type AppRow = {
       id: string;
       name: string;
       org_id: string;
@@ -118,33 +146,50 @@ adminRouter.get(
       org_name: string | null;
       last_visit_at: Date | null;
       latest_deployment_status: string | null;
-    }>(`
-      SELECT
-        a.id,
-        a.name,
-        a.org_id,
-        a.fly_app_id,
-        a.suspended_at IS NOT NULL AS suspended,
-        a.suspended_at,
-        a.suspend_reason,
-        u.email  AS owner_email,
-        o.name   AS org_name,
-        (
-          SELECT occurred_at FROM activity_events
-          WHERE app_id = a.id AND event_type = 'app.visit'
-          ORDER BY occurred_at DESC LIMIT 1
-        ) AS last_visit_at,
-        (
-          SELECT d.status FROM deployments d
-          WHERE d.app_id = a.id
-          ORDER BY d.created_at DESC LIMIT 1
-        ) AS latest_deployment_status
-      FROM apps a
-      LEFT JOIN users u ON u.id = a.owner_id
-      LEFT JOIN orgs  o ON o.id = a.org_id
-      WHERE a.deleted_at IS NULL
-      ORDER BY a.created_at DESC
-    `);
+    };
+
+    const baseWhere = `WHERE a.deleted_at IS NULL AND ($1::text IS NULL OR (a.name ILIKE $1 OR u.email ILIKE $1 OR o.name ILIKE $1))`;
+
+    const [countResult, { rows }] = await Promise.all([
+      paged
+        ? pool.query<{ count: string }>(
+            `SELECT COUNT(*) FROM apps a
+             LEFT JOIN users u ON u.id = a.owner_id
+             LEFT JOIN orgs  o ON o.id = a.org_id
+             ${baseWhere}`,
+            [search],
+          )
+        : Promise.resolve({ rows: [] as Array<{ count: string }> }),
+      pool.query<AppRow>(
+        `SELECT
+           a.id,
+           a.name,
+           a.org_id,
+           a.fly_app_id,
+           a.suspended_at IS NOT NULL AS suspended,
+           a.suspended_at,
+           a.suspend_reason,
+           u.email  AS owner_email,
+           o.name   AS org_name,
+           (
+             SELECT occurred_at FROM activity_events
+             WHERE app_id = a.id AND event_type = 'app.visit'
+             ORDER BY occurred_at DESC LIMIT 1
+           ) AS last_visit_at,
+           (
+             SELECT d.status FROM deployments d
+             WHERE d.app_id = a.id
+             ORDER BY d.created_at DESC LIMIT 1
+           ) AS latest_deployment_status
+         FROM apps a
+         LEFT JOIN users u ON u.id = a.owner_id
+         LEFT JOIN orgs  o ON o.id = a.org_id
+         ${baseWhere}
+         ORDER BY a.created_at DESC
+         ${paged ? "LIMIT $2 OFFSET $3" : ""}`,
+        paged ? [search, limit, offset] : [search],
+      ),
+    ]);
 
     const [cpuSamples, egressSamples] = await Promise.all([
       queryCpuMetrics(),
@@ -153,7 +198,7 @@ adminRouter.get(
     const cpuByApp = new Map(cpuSamples.map((s) => [s.flyAppId, s.value]));
     const egressByApp = new Map(egressSamples.map((s) => [s.flyAppId, s.value]));
 
-    const result = rows.map((r) => ({
+    const items = rows.map((r) => ({
       ...r,
       cpu_pct:
         r.fly_app_id && cpuByApp.has(r.fly_app_id)
@@ -164,7 +209,13 @@ adminRouter.get(
           ? Math.round(egressByApp.get(r.fly_app_id)!)
           : null,
     }));
-    res.json(result);
+
+    if (paged) {
+      const total = parseInt(countResult.rows[0]?.count ?? "0", 10);
+      res.json({ apps: items, total, page, limit, pages: Math.ceil(total / limit) });
+    } else {
+      res.json(items);
+    }
   }),
 );
 
@@ -379,5 +430,124 @@ adminRouter.get(
       LIMIT 200
     `);
     res.json(rows);
+  }),
+);
+
+// ── GET /v1/admin/users ───────────────────────────────────────────────────────
+// C7: 404 to non-admins (not 403) so endpoint existence is not revealed.
+// Mounted in index.ts BEFORE the main adminRouter.
+
+export const adminUsersRouter = Router();
+adminUsersRouter.use(requireAuth);
+adminUsersRouter.use(adminOnly);
+
+adminUsersRouter.get(
+  "/",
+  asyncHandler(async (req: Request, res: Response) => {
+    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : null;
+    const search = rawSearch && rawSearch.length > 0 ? `%${escapeLike(rawSearch)}%` : null;
+    const limit = parseIntParam(req.query.limit, 50, 100);
+    const page = parseIntParam(req.query.page, 1);
+    const offset = (page - 1) * limit;
+
+    const [countResult, rowsResult] = await Promise.all([
+      pool.query<{ count: string }>(
+        `SELECT COUNT(*) FROM users WHERE ($1::text IS NULL OR email ILIKE $1)`,
+        [search],
+      ),
+      pool.query<{
+        id: string;
+        email: string;
+        created_at: Date;
+        workspace_count: string;
+        app_count: string;
+      }>(
+        `SELECT u.id, u.email, u.created_at,
+           COUNT(DISTINCT om.org_id) AS workspace_count,
+           COUNT(DISTINCT a.id) AS app_count
+         FROM users u
+         LEFT JOIN org_members om ON om.user_id = u.id
+         LEFT JOIN apps a ON a.owner_id = u.id AND a.deleted_at IS NULL
+         WHERE ($1::text IS NULL OR u.email ILIKE $1)
+         GROUP BY u.id
+         ORDER BY u.created_at DESC
+         LIMIT $2 OFFSET $3`,
+        [search, limit, offset],
+      ),
+    ]);
+
+    const total = parseInt(countResult.rows[0].count, 10);
+    res.json({
+      items: rowsResult.rows.map((r) => ({
+        ...r,
+        workspace_count: parseInt(r.workspace_count, 10),
+        app_count: parseInt(r.app_count, 10),
+      })),
+      total,
+      page,
+      limit,
+      pages: Math.ceil(total / limit),
+    });
+  }),
+);
+
+// ── GET /v1/admin/workspaces ──────────────────────────────────────────────────
+// C7: 404 to non-admins. Includes soft-deleted workspaces (flagged with deleted=true).
+// Mounted in index.ts BEFORE the main adminRouter.
+
+export const adminWorkspacesRouter = Router();
+adminWorkspacesRouter.use(requireAuth);
+adminWorkspacesRouter.use(adminOnly);
+
+adminWorkspacesRouter.get(
+  "/",
+  asyncHandler(async (req: Request, res: Response) => {
+    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : null;
+    const search = rawSearch && rawSearch.length > 0 ? `%${escapeLike(rawSearch)}%` : null;
+    const limit = parseIntParam(req.query.limit, 50, 100);
+    const page = parseIntParam(req.query.page, 1);
+    const offset = (page - 1) * limit;
+
+    const [countResult, rowsResult] = await Promise.all([
+      pool.query<{ count: string }>(
+        `SELECT COUNT(*) FROM orgs WHERE ($1::text IS NULL OR name ILIKE $1)`,
+        [search],
+      ),
+      pool.query<{
+        id: string;
+        name: string;
+        clerk_org_id: string;
+        created_at: Date;
+        deleted_at: Date | null;
+        member_count: string;
+        app_count: string;
+      }>(
+        `SELECT o.id, o.name, o.clerk_org_id, o.created_at, o.deleted_at,
+           COUNT(DISTINCT om.user_id) AS member_count,
+           COUNT(DISTINCT a.id) FILTER (WHERE a.deleted_at IS NULL) AS app_count
+         FROM orgs o
+         LEFT JOIN org_members om ON om.org_id = o.id
+         LEFT JOIN apps a ON a.org_id = o.id
+         WHERE ($1::text IS NULL OR o.name ILIKE $1)
+         GROUP BY o.id
+         ORDER BY o.created_at DESC
+         LIMIT $2 OFFSET $3`,
+        [search, limit, offset],
+      ),
+    ]);
+
+    const total = parseInt(countResult.rows[0].count, 10);
+    res.json({
+      items: rowsResult.rows.map((r) => ({
+        ...r,
+        deleted: r.deleted_at !== null,
+        member_count: parseInt(r.member_count, 10),
+        app_count: parseInt(r.app_count, 10),
+      })),
+      total,
+      page,
+      limit,
+      pages: Math.ceil(total / limit),
+    });
   }),
 );

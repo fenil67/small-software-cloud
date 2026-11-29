@@ -17328,6 +17328,362 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  // AU: Admin lists — users, workspaces, apps search/paging
+  // ════════════════════════════════════════════════════════════════════════════
+  section("AU: Admin lists — users, workspaces, apps search/paging");
+  {
+    const auAdminClerkId = "user_admintest1"; // same as AF/AS — already registered
+    const auNonAdminClerkId = "clerk_au_nonAdmin";
+
+    // Insert non-admin user (may already exist)
+    await pool.query(
+      `INSERT INTO users (clerk_user_id, email, display_name) VALUES ($1,$2,$3)
+       ON CONFLICT (clerk_user_id) DO NOTHING`,
+      [auNonAdminClerkId, "au-nonadmin@test.local", "AU NonAdmin"],
+    );
+    await request("POST", "/test/set-clerk-user", { body: { clerkUserId: auNonAdminClerkId, email: "au-nonadmin@test.local", verified: true } });
+
+    // Fresh org + API key for non-admin tests
+    const { rows: auOrgRows } = await pool.query<{ id: string }>(
+      `INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_au_org','AU Org','au-org')
+       ON CONFLICT (clerk_org_id) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+    );
+    const auOrgId = auOrgRows[0].id;
+    const auRawKey = "ssc_au-fresh-api-key-for-au-tests";
+    const auKeyHash = require("crypto").createHash("sha256").update(auRawKey).digest("hex") as string;
+    await pool.query(
+      `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+       VALUES ($1,'au-key','au_key_',$2,'{read}')
+       ON CONFLICT (key_hash) DO NOTHING`,
+      [auOrgId, auKeyHash],
+    );
+
+    const auAdminHeaders = { "x-test-clerk-user-id": auAdminClerkId };
+    const auNonAdminHeaders = { "x-test-clerk-user-id": auNonAdminClerkId };
+    const auApiKeyHeaders = authHeaders(auRawKey);
+
+    // ── AU-1: GET /v1/admin/users → 200 + shape ───────────────────────────────
+    {
+      const r = await request("GET", "/v1/admin/users", { headers: auAdminHeaders });
+      if (r.status === 200) {
+        const b = r.body as { items: unknown[]; total: number; page: number; limit: number; pages: number };
+        const valid =
+          Array.isArray(b.items) &&
+          typeof b.total === "number" &&
+          typeof b.page === "number" &&
+          typeof b.limit === "number" &&
+          typeof b.pages === "number";
+        valid
+          ? ok("AU-1: GET /v1/admin/users → 200 with correct shape")
+          : fail("AU-1: /admin/users shape invalid", JSON.stringify(b).slice(0, 200));
+        // Check item shape
+        if (valid && b.items.length > 0) {
+          const item = b.items[0] as Record<string, unknown>;
+          const itemValid =
+            typeof item.id === "string" &&
+            typeof item.email === "string" &&
+            typeof item.created_at === "string" &&
+            typeof item.workspace_count === "number" &&
+            typeof item.app_count === "number";
+          itemValid
+            ? ok("AU-1: user item has id, email, created_at, workspace_count, app_count")
+            : fail("AU-1: user item shape invalid", JSON.stringify(item).slice(0, 200));
+        }
+      } else {
+        fail(`AU-1: /admin/users failed, got ${r.status}`);
+      }
+
+      // non-admin → 404 (C7)
+      const r2 = await request("GET", "/v1/admin/users", { headers: auNonAdminHeaders });
+      r2.status === 404
+        ? ok("AU-1: non-admin GET /v1/admin/users → 404")
+        : fail(`AU-1: non-admin /admin/users should 404, got ${r2.status}`);
+
+      // API key → 404 (C7)
+      const r3 = await request("GET", "/v1/admin/users", { headers: auApiKeyHeaders });
+      r3.status === 404
+        ? ok("AU-1: API key GET /v1/admin/users → 404")
+        : fail(`AU-1: API key /admin/users should 404, got ${r3.status}`);
+    }
+
+    // ── AU-2: search by email, results filtered + LIKE wildcard escaping ──────
+    {
+      // Insert a user with a recognisable email
+      await pool.query(
+        `INSERT INTO users (clerk_user_id, email, display_name) VALUES ('clerk_au_searchuser','au-searchme@test.local','AU Search') ON CONFLICT DO NOTHING`,
+      );
+
+      const rMatch = await request("GET", "/v1/admin/users?search=au-searchme", { headers: auAdminHeaders });
+      if (rMatch.status === 200) {
+        const b = rMatch.body as { items: Array<{ email: string }> };
+        const found = b.items.some((u) => u.email === "au-searchme@test.local");
+        found
+          ? ok("AU-2: search 'au-searchme' returns the matching user")
+          : fail("AU-2: search should return au-searchme@test.local", JSON.stringify(b.items).slice(0, 200));
+      } else {
+        fail(`AU-2: search request failed ${rMatch.status}`);
+      }
+
+      const rNoMatch = await request("GET", "/v1/admin/users?search=definitely-not-a-real-email-xyz", { headers: auAdminHeaders });
+      if (rNoMatch.status === 200) {
+        const b2 = rNoMatch.body as { items: unknown[] };
+        b2.items.length === 0
+          ? ok("AU-2: non-matching search returns empty items")
+          : fail("AU-2: search for non-existent email should return 0 items", String(b2.items.length));
+      }
+
+      // LIKE wildcard escaping: search containing % should not match everything
+      await pool.query(
+        `INSERT INTO users (clerk_user_id, email, display_name) VALUES ('clerk_au_pct','au-percent-test@example.local','AU Pct') ON CONFLICT DO NOTHING`,
+      );
+      const rPct = await request("GET", "/v1/admin/users?search=%25", { headers: auAdminHeaders });
+      if (rPct.status === 200) {
+        const bPct = rPct.body as { items: unknown[]; total: number };
+        const allUsers = await request("GET", "/v1/admin/users", { headers: auAdminHeaders });
+        const totalAll = (allUsers.body as { total: number }).total;
+        // A search for literal "%" should NOT return all users (would only match emails containing %)
+        bPct.total < totalAll
+          ? ok("AU-2: LIKE wildcard '%' in search is escaped — does not match all users")
+          : fail("AU-2: '%' search should not match all users (LIKE escaping missing)", `pct=${bPct.total} all=${totalAll}`);
+      }
+    }
+
+    // ── AU-3: paging works ────────────────────────────────────────────────────
+    {
+      const r1 = await request("GET", "/v1/admin/users?limit=2&page=1", { headers: auAdminHeaders });
+      const r2 = await request("GET", "/v1/admin/users?limit=2&page=2", { headers: auAdminHeaders });
+      if (r1.status === 200 && r2.status === 200) {
+        const b1 = r1.body as { items: Array<{ id: string }>; total: number; pages: number };
+        const b2 = r2.body as { items: Array<{ id: string }> };
+        const p1ids = new Set(b1.items.map((u) => u.id));
+        const p2overlap = b2.items.some((u) => p1ids.has(u.id));
+        !p2overlap
+          ? ok("AU-3: page 2 items are distinct from page 1 items")
+          : fail("AU-3: page 2 overlaps with page 1");
+        b1.pages >= 1
+          ? ok("AU-3: pages field is ≥ 1")
+          : fail("AU-3: pages should be ≥ 1", String(b1.pages));
+      } else {
+        fail(`AU-3: paging requests failed: p1=${r1.status} p2=${r2.status}`);
+      }
+    }
+
+    // ── AU-4: GET /v1/admin/workspaces → 200 + shape, includes deleted ────────
+    {
+      // Create a soft-deleted workspace for this test
+      const { rows: auDelOrgRows } = await pool.query<{ id: string }>(
+        `INSERT INTO orgs (clerk_org_id, name, slug, deleted_at)
+         VALUES ('clerk_au_del_ws','AU Deleted WS','au-deleted-ws',now())
+         ON CONFLICT (clerk_org_id) DO UPDATE SET deleted_at = now() RETURNING id`,
+      );
+      const auDelOrgId = auDelOrgRows[0].id;
+
+      const r = await request("GET", "/v1/admin/workspaces", { headers: auAdminHeaders });
+      if (r.status === 200) {
+        const b = r.body as { items: Array<{ id: string; name: string; deleted: boolean; member_count: number; app_count: number }>; total: number };
+        const valid =
+          Array.isArray(b.items) && typeof b.total === "number";
+        valid
+          ? ok("AU-4: GET /v1/admin/workspaces → 200 correct shape")
+          : fail("AU-4: /admin/workspaces shape invalid", JSON.stringify(b).slice(0, 200));
+
+        // Deleted workspace must appear, flagged
+        const delWs = b.items.find((w) => w.id === auDelOrgId);
+        delWs && delWs.deleted
+          ? ok("AU-4: deleted workspace appears with deleted=true")
+          : fail("AU-4: deleted workspace missing or deleted=false", JSON.stringify(delWs));
+
+        // Active workspace (au-org) must also appear, flagged as not deleted
+        const activeWs = b.items.find((w) => w.id === auOrgId);
+        activeWs && activeWs.deleted === false
+          ? ok("AU-4: active workspace appears with deleted=false")
+          : fail("AU-4: active workspace missing or deleted=true", JSON.stringify(activeWs));
+
+        if (valid && b.items.length > 0) {
+          const item = b.items[0];
+          const itemValid =
+            typeof item.id === "string" &&
+            typeof item.name === "string" &&
+            typeof item.deleted === "boolean" &&
+            typeof item.member_count === "number" &&
+            typeof item.app_count === "number";
+          itemValid
+            ? ok("AU-4: workspace item has correct fields")
+            : fail("AU-4: workspace item shape invalid", JSON.stringify(item).slice(0, 200));
+        }
+      } else {
+        fail(`AU-4: /admin/workspaces failed, got ${r.status}`);
+      }
+
+      // non-admin → 404 (C7)
+      const r2 = await request("GET", "/v1/admin/workspaces", { headers: auNonAdminHeaders });
+      r2.status === 404
+        ? ok("AU-4: non-admin GET /v1/admin/workspaces → 404")
+        : fail(`AU-4: non-admin /admin/workspaces should 404, got ${r2.status}`);
+
+      // API key → 404
+      const r3 = await request("GET", "/v1/admin/workspaces", { headers: auApiKeyHeaders });
+      r3.status === 404
+        ? ok("AU-4: API key GET /v1/admin/workspaces → 404")
+        : fail(`AU-4: API key /admin/workspaces should 404, got ${r3.status}`);
+    }
+
+    // ── AU-5: search workspaces by name ───────────────────────────────────────
+    {
+      // Insert a workspace with a recognisable name
+      await pool.query(
+        `INSERT INTO orgs (clerk_org_id, name, slug)
+         VALUES ('clerk_au_searchws','AU-SearchWorkspace','au-search-ws')
+         ON CONFLICT (clerk_org_id) DO NOTHING`,
+      );
+
+      const rMatch = await request("GET", "/v1/admin/workspaces?search=AU-SearchWorkspace", { headers: auAdminHeaders });
+      if (rMatch.status === 200) {
+        const b = rMatch.body as { items: Array<{ name: string }> };
+        b.items.some((w) => w.name === "AU-SearchWorkspace")
+          ? ok("AU-5: search 'AU-SearchWorkspace' returns the matching workspace")
+          : fail("AU-5: search should return AU-SearchWorkspace", JSON.stringify(b.items).slice(0, 200));
+      } else {
+        fail(`AU-5: workspace search request failed ${rMatch.status}`);
+      }
+
+      const rNoMatch = await request("GET", "/v1/admin/workspaces?search=definitely-not-a-real-workspace-xyz", { headers: auAdminHeaders });
+      if (rNoMatch.status === 200) {
+        const b2 = rNoMatch.body as { items: unknown[] };
+        b2.items.length === 0
+          ? ok("AU-5: non-matching workspace search returns empty items")
+          : fail("AU-5: search for non-existent workspace should return 0 items", String(b2.items.length));
+      }
+    }
+
+    // ── AU-6: GET /v1/admin/apps with search + paging ─────────────────────────
+    {
+      // Insert a fresh app for search testing
+      const { rows: auSearchOrgRows } = await pool.query<{ id: string }>(
+        `INSERT INTO orgs (clerk_org_id, name, slug)
+         VALUES ('clerk_au_searchapps','AU Apps Org','au-apps-org')
+         ON CONFLICT (clerk_org_id) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+      );
+      const auSearchOrgId = auSearchOrgRows[0].id;
+
+      const { rows: auSearchUserRows } = await pool.query<{ id: string }>(
+        `INSERT INTO users (clerk_user_id, email) VALUES ('clerk_au_appsearch','au-appsearch@test.local')
+         ON CONFLICT (clerk_user_id) DO UPDATE SET email = EXCLUDED.email RETURNING id`,
+      );
+      const auSearchUserId = auSearchUserRows[0].id;
+
+      const auAppSlug = `au-unique-searchapp-${Date.now()}`;
+      const { rows: auSearchAppRows } = await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, owner_id, name, slug) VALUES ($1,$2,'au-unique-searchapp',$3) RETURNING id`,
+        [auSearchOrgId, auSearchUserId, auAppSlug],
+      );
+      const auSearchAppId = auSearchAppRows[0].id;
+      void auSearchAppId;
+
+      // Paged request
+      const rPaged = await request("GET", "/v1/admin/apps?page=1&limit=5", { headers: auAdminHeaders });
+      if (rPaged.status === 200) {
+        const b = rPaged.body as { apps: unknown[]; total: number; page: number; limit: number; pages: number };
+        const valid =
+          Array.isArray(b.apps) &&
+          typeof b.total === "number" &&
+          b.page === 1 &&
+          b.limit === 5 &&
+          typeof b.pages === "number";
+        valid
+          ? ok("AU-6: GET /v1/admin/apps?page=1&limit=5 → 200 paged shape")
+          : fail("AU-6: /admin/apps paged shape invalid", JSON.stringify(b).slice(0, 200));
+      } else {
+        fail(`AU-6: /admin/apps paged request failed, got ${rPaged.status}`);
+      }
+
+      // Search by name
+      const rSearch = await request("GET", "/v1/admin/apps?search=au-unique-searchapp&page=1", { headers: auAdminHeaders });
+      if (rSearch.status === 200) {
+        const b = rSearch.body as { apps: Array<{ name: string }> };
+        b.apps.some((a) => a.name === "au-unique-searchapp")
+          ? ok("AU-6: search 'au-unique-searchapp' returns the matching app")
+          : fail("AU-6: search should return au-unique-searchapp", JSON.stringify(b.apps).slice(0, 200));
+      } else {
+        fail(`AU-6: /admin/apps search request failed, got ${rSearch.status}`);
+      }
+
+      // Unpagged request (no page param) still returns flat array for backwards compat
+      const rFlat = await request("GET", "/v1/admin/apps", { headers: auAdminHeaders });
+      Array.isArray(rFlat.body)
+        ? ok("AU-6: GET /v1/admin/apps (no page param) returns flat array (backwards compat)")
+        : fail("AU-6: /admin/apps without page param should return flat array", typeof rFlat.body);
+    }
+
+    // ── AU-M1: mutation — remove adminOnly check on GET /v1/admin/users ───────
+    // Proof: removing the adminOnly middleware allows non-admins to access the endpoint.
+    {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      const adminPath = path.resolve(__dirname, "../src/routes/admin.ts");
+      const bakPath = adminPath + ".bak";
+      let mutated = false;
+      try {
+        const originalSrc = fs.readFileSync(adminPath, "utf8");
+        // Mutation: comment out the adminOnly middleware line on adminUsersRouter
+        const mutatedSrc = originalSrc.replace(
+          "adminUsersRouter.use(adminOnly);",
+          "// adminUsersRouter.use(adminOnly); // MUTATION",
+        );
+        if (mutatedSrc === originalSrc) {
+          fail("AU-M1: could not find adminUsersRouter.use(adminOnly) line to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, originalSrc);
+          fs.writeFileSync(adminPath, mutatedSrc);
+
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+
+          // With mutation: non-admin should now get 200 instead of 404
+          const rMutated = await request("GET", "/v1/admin/users", { headers: auNonAdminHeaders });
+          rMutated.status !== 404
+            ? ok(`AU-M1 (.bak): mutation removes adminOnly → non-admin now gets ${rMutated.status} instead of 404 — mutation killed`)
+            : fail("AU-M1 (.bak): non-admin still gets 404 after removing adminOnly — mutation did not kill test");
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(adminPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   // Summary
   // ════════════════════════════════════════════════════════════════════════════
   console.log("\n" + B("─".repeat(50)));
