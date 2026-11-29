@@ -486,7 +486,7 @@ const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../sr
 const { apiKeysRouter } = require("../src/routes/apiKeys") as typeof import("../src/routes/apiKeys");
 const { webhookRouter } = require("../src/routes/webhooks") as typeof import("../src/routes/webhooks");
 const { verifyClerkWebhookSignature } = require("../src/routes/webhooks") as typeof import("../src/routes/webhooks");
-const { adminRouter, validateAdminConfig: _validateAdmin } = require("../src/routes/admin") as typeof import("../src/routes/admin");
+const { adminRouter, adminUsersRouter, adminWorkspacesRouter, validateAdminConfig: _validateAdmin } = require("../src/routes/admin") as typeof import("../src/routes/admin");
 const { activityAdminRouter, adminStatsRouter } = require("../src/routes/activityAdmin") as typeof import("../src/routes/activityAdmin");
 const { meRouter } = require("../src/routes/me") as typeof import("../src/routes/me");
 const { workspaceRouter } = require("../src/routes/workspace") as typeof import("../src/routes/workspace");
@@ -1911,6 +1911,8 @@ app.use("/v1/me", meRouter);
 app.use("/v1/workspace", workspaceRouter);
 app.use("/v1/admin/stats", adminStatsRouter);
 app.use("/v1/admin/activity", activityAdminRouter);
+app.use("/v1/admin/users", adminUsersRouter);
+app.use("/v1/admin/workspaces", adminWorkspacesRouter);
 app.use("/v1/admin", adminRouter);
 app.use((_req, res) => res.status(404).json({ error: "not_found" }));
 

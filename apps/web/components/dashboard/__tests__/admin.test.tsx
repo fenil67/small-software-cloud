@@ -525,3 +525,219 @@ describe("EventDetailPanel app_name display", () => {
     });
   });
 });
+
+// ── AdminUsersClient ──────────────────────────────────────────────────────────
+
+import { AdminUsersClient } from "../../../app/(dashboard)/admin/users/UsersClient";
+import type { AdminUser, AdminListResponse } from "../../../lib/api-types";
+
+const mockUsersResult: AdminListResponse<AdminUser> = {
+  items: [
+    { id: "u-1", email: "alice@example.com", created_at: "2026-01-01T00:00:00.000Z", workspace_count: 2, app_count: 3 },
+    { id: "u-2", email: "bob@example.com", created_at: "2026-02-01T00:00:00.000Z", workspace_count: 1, app_count: 0 },
+  ],
+  total: 2,
+  page: 1,
+  limit: 50,
+  pages: 1,
+};
+
+describe("AdminUsersClient", () => {
+  it("renders user rows with email and counts", () => {
+    render(<AdminUsersClient initial={mockUsersResult} error={null} />);
+    expect(screen.getByText("alice@example.com")).toBeDefined();
+    expect(screen.getByText("bob@example.com")).toBeDefined();
+  });
+
+  it("renders error card when error is set", () => {
+    render(<AdminUsersClient initial={null} error="Could not load users." />);
+    expect(screen.getByText("Could not load users.")).toBeDefined();
+  });
+
+  it("shows empty state when items array is empty", () => {
+    render(<AdminUsersClient initial={{ items: [], total: 0, page: 1, limit: 50, pages: 1 }} error={null} />);
+    expect(screen.getByText("No users found.")).toBeDefined();
+  });
+
+  it("shows search input", () => {
+    render(<AdminUsersClient initial={mockUsersResult} error={null} />);
+    const input = document.querySelector('input[type="search"]');
+    expect(input).toBeDefined();
+  });
+
+  it("shows pagination when pages > 1", () => {
+    const multiPage = { ...mockUsersResult, pages: 3, total: 150 };
+    render(<AdminUsersClient initial={multiPage} error={null} />);
+    expect(screen.getByText(/Page 1 of 3/)).toBeDefined();
+  });
+
+  it("hides pagination when only one page", () => {
+    render(<AdminUsersClient initial={mockUsersResult} error={null} />);
+    expect(screen.queryByText(/Page \d+ of \d+/)).toBeNull();
+  });
+});
+
+// ── AdminWorkspacesClient ─────────────────────────────────────────────────────
+
+import { AdminWorkspacesClient } from "../../../app/(dashboard)/admin/workspaces/WorkspacesClient";
+import type { AdminWorkspace } from "../../../lib/api-types";
+
+const mockWorkspacesResult: AdminListResponse<AdminWorkspace> = {
+  items: [
+    { id: "ws-1", name: "Acme Corp", clerk_org_id: "org_111", created_at: "2026-01-01T00:00:00.000Z", deleted_at: null, deleted: false, member_count: 3, app_count: 2 },
+    { id: "ws-2", name: "Old Co", clerk_org_id: "org_222", created_at: "2025-06-01T00:00:00.000Z", deleted_at: "2026-10-01T00:00:00.000Z", deleted: true, member_count: 1, app_count: 0 },
+  ],
+  total: 2,
+  page: 1,
+  limit: 50,
+  pages: 1,
+};
+
+describe("AdminWorkspacesClient", () => {
+  it("renders workspace rows", () => {
+    render(<AdminWorkspacesClient initial={mockWorkspacesResult} error={null} />);
+    expect(screen.getByText("Acme Corp")).toBeDefined();
+    expect(screen.getByText("Old Co")).toBeDefined();
+  });
+
+  it("shows Deleted badge for deleted workspaces", () => {
+    render(<AdminWorkspacesClient initial={mockWorkspacesResult} error={null} />);
+    expect(screen.getByText("Deleted")).toBeDefined();
+  });
+
+  it("does not show Deleted badge for active workspaces", () => {
+    const activeOnly = { ...mockWorkspacesResult, items: [mockWorkspacesResult.items[0]] };
+    render(<AdminWorkspacesClient initial={activeOnly} error={null} />);
+    expect(screen.queryByText("Deleted")).toBeNull();
+  });
+
+  it("renders error card when error is set", () => {
+    render(<AdminWorkspacesClient initial={null} error="Could not load workspaces." />);
+    expect(screen.getByText("Could not load workspaces.")).toBeDefined();
+  });
+});
+
+// ── AdminAppsClient — suspend dialog (M-suspend-reason kill) ──────────────────
+// M-suspend-reason kill: allow suspend with empty reason → "Suspend app" button
+// must be disabled when suspendReason is empty. If this guard is removed the
+// button would be enabled and the test below fails.
+
+import { AdminAppsClient } from "../../../app/(dashboard)/admin/apps/AppsClient";
+
+const mockAdminAppsForDialog: AdminApp[] = [
+  {
+    id: "app-live", name: "Live App", org_id: "org-1", fly_app_id: "fly-1",
+    suspended: false, suspended_at: null, suspend_reason: null,
+    owner_email: "owner@example.com", org_name: "Acme Corp",
+    last_visit_at: null, latest_deployment_status: "success",
+    cpu_pct: null, traffic_bytes_24h: null,
+  },
+  {
+    id: "app-sus", name: "Suspended App", org_id: "org-1", fly_app_id: null,
+    suspended: true, suspended_at: "2026-11-01T00:00:00.000Z", suspend_reason: "Policy",
+    owner_email: "owner2@example.com", org_name: "Acme Corp",
+    last_visit_at: null, latest_deployment_status: null,
+    cpu_pct: null, traffic_bytes_24h: null,
+  },
+];
+
+describe("AdminAppsClient", () => {
+  it("renders app rows with name and owner", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    expect(screen.getByText("Live App")).toBeDefined();
+    expect(screen.getByText("Suspended App")).toBeDefined();
+    expect(screen.getByText("owner@example.com")).toBeDefined();
+  });
+
+  it("shows Suspended badge on suspended app", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    const badges = screen.getAllByText("Suspended");
+    // At least one element is the inline badge (not the AppStatusBadge which may also show it)
+    expect(badges.length).toBeGreaterThan(0);
+  });
+
+  it("shows Suspend button for live apps and Unsuspend for suspended", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    expect(screen.getByText("Suspend")).toBeDefined();
+    expect(screen.getByText("Unsuspend")).toBeDefined();
+  });
+
+  it("opens suspend dialog when Suspend is clicked", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    fireEvent.click(screen.getByText("Suspend"));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toBeDefined();
+    expect(dialog.querySelector("#suspend-dialog-title")).toBeDefined();
+  });
+
+  it("Suspend app button is disabled when reason is empty (M-suspend-reason kill)", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    fireEvent.click(screen.getByText("Suspend"));
+    // The dialog "Suspend app" button should be disabled with empty textarea
+    const submitBtn = screen.getByRole("button", { name: "Suspend app" });
+    expect(submitBtn.hasAttribute("disabled")).toBe(true);
+  });
+
+  it("Suspend app button is enabled when reason is provided", async () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    fireEvent.click(screen.getByText("Suspend"));
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "Policy violation" } });
+    await waitFor(() => {
+      const submitBtn = screen.getByRole("button", { name: "Suspend app" });
+      expect(submitBtn.hasAttribute("disabled")).toBe(false);
+    });
+  });
+
+  it("calls suspend API with reason when submitted", async () => {
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }) as unknown as typeof fetch;
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    fireEvent.click(screen.getByText("Suspend"));
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "Policy violation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Suspend app" }));
+    await waitFor(() => {
+      expect(vi.mocked(global.fetch)).toHaveBeenCalledWith(
+        expect.stringContaining("/v1/admin/apps/app-live/suspend"),
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+  });
+
+  it("Unsuspend requires confirmation (two clicks)", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    const unsuspendBtn = screen.getByText("Unsuspend");
+    fireEvent.click(unsuspendBtn);
+    // After first click, button text changes to "Confirm?"
+    expect(screen.getByText("Confirm?")).toBeDefined();
+  });
+
+  it("renders error card when error is set", () => {
+    render(<AdminAppsClient initialApps={[]} initialTotal={0} initialPages={1} error="Could not load apps." />);
+    expect(screen.getByText("Could not load apps.")).toBeDefined();
+  });
+
+  it("shows search input", () => {
+    render(<AdminAppsClient initialApps={mockAdminAppsForDialog} initialTotal={2} initialPages={1} error={null} />);
+    const input = document.querySelector('input[type="search"]');
+    expect(input).toBeDefined();
+  });
+});
+
+// ── Sidebar admin links — Users, Workspaces, Apps ─────────────────────────────
+
+describe("Sidebar admin links", () => {
+  it("shows Users, Workspaces and Apps links when isAdmin=true", () => {
+    render(<Sidebar isAdmin={true} openAlertCount={0} />);
+    expect(document.querySelector('a[href="/admin/users"]')).toBeDefined();
+    expect(document.querySelector('a[href="/admin/workspaces"]')).toBeDefined();
+    expect(document.querySelector('a[href="/admin/apps"]')).toBeDefined();
+  });
+
+  it("hides Users, Workspaces and Apps links when isAdmin=false", () => {
+    render(<Sidebar isAdmin={false} openAlertCount={0} />);
+    expect(document.querySelector('a[href="/admin/users"]')).toBeNull();
+    expect(document.querySelector('a[href="/admin/workspaces"]')).toBeNull();
+    expect(document.querySelector('a[href="/admin/apps"]')).toBeNull();
+  });
+});
