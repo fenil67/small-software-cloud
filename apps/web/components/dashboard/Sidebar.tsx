@@ -75,6 +75,24 @@ export function Sidebar({ isAdmin = false, openAlertCount = 0 }: SidebarProps) {
             badge={openAlertCount > 0 ? openAlertCount : undefined}
           />
           <NavItem
+            href="/admin/users"
+            active={pathname.startsWith("/admin/users")}
+            icon={<PeopleIcon />}
+            label="Users"
+          />
+          <NavItem
+            href="/admin/workspaces"
+            active={pathname.startsWith("/admin/workspaces")}
+            icon={<WorkspacesIcon />}
+            label="Workspaces"
+          />
+          <NavItem
+            href="/admin/apps"
+            active={pathname.startsWith("/admin/apps")}
+            icon={<AppsIcon />}
+            label="Apps"
+          />
+          <NavItem
             href="/admin/activity"
             active={pathname.startsWith("/admin/activity")}
             icon={<WaveformIcon />}
@@ -508,6 +526,28 @@ function ShieldIcon() {
   return (
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
       <path d="M8 1.5L2 4v4c0 3 2.5 5.5 6 6 3.5-.5 6-3 6-6V4L8 1.5z" />
+    </svg>
+  );
+}
+
+function PeopleIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="9" cy="7" r="4" />
+      <path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+      <path d="M21 21v-2a4 4 0 0 0-3-3.85" />
+    </svg>
+  );
+}
+
+function WorkspacesIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="7" height="9" rx="1.5" />
+      <rect x="14" y="3" width="7" height="5" rx="1.5" />
+      <rect x="14" y="12" width="7" height="9" rx="1.5" />
+      <rect x="3" y="16" width="7" height="5" rx="1.5" />
     </svg>
   );
 }

@@ -142,6 +142,41 @@ export interface AdminApp {
   traffic_bytes_24h: number | null;
 }
 
+export interface AdminUser {
+  id: string;
+  email: string;
+  created_at: string;
+  workspace_count: number;
+  app_count: number;
+}
+
+export interface AdminWorkspace {
+  id: string;
+  name: string;
+  clerk_org_id: string;
+  created_at: string;
+  deleted_at: string | null;
+  deleted: boolean;
+  member_count: number;
+  app_count: number;
+}
+
+export interface AdminListResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  pages: number;
+}
+
+export interface AdminAppsPagedResponse {
+  apps: AdminApp[];
+  total: number;
+  page: number;
+  limit: number;
+  pages: number;
+}
+
 export interface ActivityEvent {
   id: string;
   event_type: string;
