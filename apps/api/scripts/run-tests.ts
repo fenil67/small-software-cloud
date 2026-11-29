@@ -37,6 +37,22 @@ import { PassThrough } from "stream";
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
+// NODE_PATH entry that makes @ssc/client resolvable when tsx runs packages/cli
+// or packages/mcp source directly.  pnpm's isolated linker keeps @ssc/client
+// only in the virtual store; npm ci (used for apps/api to match Dockerfile)
+// overwrites pnpm's tsx shim — which set this automatically — with a plain
+// symlink.  Injected ONLY into CLI/MCP child-process envs; the API server and
+// all other spawns must NOT receive it so that missing deps in apps/api are
+// still caught.
+const PNPM_VIRTUAL_NODE_PATH = path.join(__dirname, "../../../node_modules/.pnpm/node_modules");
+function withCliNodePath(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const existing = env.NODE_PATH;
+  return {
+    ...env,
+    NODE_PATH: existing ? `${PNPM_VIRTUAL_NODE_PATH}${path.delimiter}${existing}` : PNPM_VIRTUAL_NODE_PATH,
+  };
+}
+
 // ── ANSI helpers ──────────────────────────────────────────────────────────────
 const G = (s: string) => `\x1b[32m${s}\x1b[0m`;
 const R = (s: string) => `\x1b[31m${s}\x1b[0m`;
@@ -2963,7 +2979,7 @@ async function main(): Promise<void> {
 
         const y2Result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
           const child = require("child_process").spawn(tsx, [cliPath, "login"], {
-            env: { ...process.env, HOME: tmpHome, SSC_API_URL: BASE_URL },
+            env: withCliNodePath({ ...process.env, HOME: tmpHome, SSC_API_URL: BASE_URL }),
             stdio: ["pipe", "pipe", "pipe"],
           });
           let stdout = "";
@@ -3731,7 +3747,7 @@ async function main(): Promise<void> {
           const cliPath = path.join(__dirname, "../../../packages/cli/src/index.ts");
           const aa5Result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
             const child = require("child_process").spawn(tsx, [cliPath, "login"], {
-              env: { ...process.env, HOME: tmpHome, SSC_API_URL: BASE_URL },
+              env: withCliNodePath({ ...process.env, HOME: tmpHome, SSC_API_URL: BASE_URL }),
               stdio: ["pipe", "pipe", "pipe"],
             });
             let stdout = "";
@@ -5277,12 +5293,12 @@ async function main(): Promise<void> {
       new Promise((resolve) => {
         const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "ssc-ad-"));
         const child = require("child_process").spawn(tsx, [cliPath, ...args], {
-          env: {
+          env: withCliNodePath({
             ...process.env,
             HOME: tmpHome,
             SSC_API_URL: BASE_URL,
             SSC_API_KEY: keyA,
-          },
+          }),
           stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";
@@ -6081,6 +6097,10 @@ async function main(): Promise<void> {
         FLY_API_TOKEN: "test-token",
         FLY_ORG_SLUG: "test-org",
         CLERK_SECRET_KEY: "sk_test_fake",
+        // A properly-formatted but fake publishable key so clerkMiddleware() does
+        // not throw "Publishable key is missing." on every request (including /health).
+        // Format: pk_test_<base64("clerk.localhost$")>
+        CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsubG9jYWxob3N0JA",
         PROXY_IMAGE: `registry.fly.io/ssc-proxy@sha256:${"a".repeat(64)}`,
         API_PUBLIC_URL: `http://localhost:${port}`,
         WEB_URL: `http://localhost:${port}`,
@@ -6092,6 +6112,7 @@ async function main(): Promise<void> {
     }
 
     // Helper: spawn dist/index.js and poll /health until 200 (or timeout/exit)
+    // On failure, prints the last 40 lines of combined stdout+stderr (secrets scrubbed).
     async function spawnAndPollHealth(
       port: number,
       env: NodeJS.ProcessEnv,
@@ -6099,16 +6120,36 @@ async function main(): Promise<void> {
     ): Promise<{ healthy: boolean; stderr: string; exitCode: number | null }> {
       return new Promise((resolve) => {
         let resolved = false;
+        let combined = "";
         let stderr = "";
+        const scrubOutput = (s: string) => {
+          let out = s;
+          for (const [k, v] of Object.entries(env)) {
+            if (!v || v.length < 8) continue;
+            if (/TOKEN|KEY|SECRET|PASSWORD|DATABASE_URL/i.test(k)) {
+              out = out.split(v).join("[REDACTED]");
+            }
+          }
+          return out;
+        };
         const done = (healthy: boolean, exitCode: number | null) => {
-          if (!resolved) { resolved = true; resolve({ healthy, stderr, exitCode }); }
+          if (!resolved) {
+            resolved = true;
+            if (!healthy) {
+              const lines = scrubOutput(combined).split("\n");
+              const tail = lines.slice(-40).join("\n");
+              console.error(`\n[spawnAndPollHealth] port=${port} exitCode=${exitCode ?? "timeout"} last output:\n${tail}\n`);
+            }
+            resolve({ healthy, stderr, exitCode });
+          }
         };
         const child = require("child_process").spawn(process.execPath, [distEntry], {
           cwd: path.join(__dirname, ".."),
           env,
-          stdio: ["ignore", "ignore", "pipe"],
+          stdio: ["ignore", "pipe", "pipe"],
         });
-        child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+        child.stdout.on("data", (d: Buffer) => { combined += d.toString(); });
+        child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); combined += d.toString(); });
         child.on("close", (code: number | null) => done(false, code));
         // Poll health every 300 ms
         let attempts = 0;
@@ -7461,11 +7502,11 @@ async function main(): Promise<void> {
     const runCli = (...args: string[]): Promise<CliResult> =>
       new Promise((resolve) => {
         const child = require("child_process").spawn(tsx, [cliPath, ...args], {
-          env: {
+          env: withCliNodePath({
             ...process.env,
             SSC_API_URL: BASE_URL,
             SSC_API_KEY: keyA,
-          },
+          }),
           stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";
@@ -7487,11 +7528,11 @@ async function main(): Promise<void> {
     ): Promise<McpResult> {
       return new Promise((resolve, reject) => {
         const child = require("child_process").spawn(tsx, [mcpPath], {
-          env: {
+          env: withCliNodePath({
             ...process.env,
             SSC_API_URL: BASE_URL,
             SSC_API_KEY: keyA,
-          },
+          }),
           stdio: ["pipe", "pipe", "pipe"],
         });
 
@@ -9009,6 +9050,7 @@ async function main(): Promise<void> {
             FLY_API_TOKEN: "test-token",
             FLY_ORG_SLUG: "test-org",
             CLERK_SECRET_KEY: "sk_test_fake",
+            CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsubG9jYWxob3N0JA",
             PROXY_IMAGE: `registry.fly.io/ssc-proxy@sha256:${"a".repeat(64)}`,
             API_PUBLIC_URL: `http://localhost:${port}`,
             WEB_URL: `http://localhost:${port}`,
@@ -9054,16 +9096,36 @@ async function main(): Promise<void> {
           try {
             const aj5c = await new Promise<{ healthy: boolean; stderr: string; exitCode: number | null }>((resolve) => {
               let resolved = false;
+              let combined = "";
               let stderr = "";
+              const scrubAj5c = (s: string) => {
+                let out = s;
+                for (const [k, v] of Object.entries(aj5cEnv)) {
+                  if (!v || v.length < 8) continue;
+                  if (/TOKEN|KEY|SECRET|PASSWORD|DATABASE_URL/i.test(k)) {
+                    out = out.split(v).join("[REDACTED]");
+                  }
+                }
+                return out;
+              };
               const done = (healthy: boolean, exitCode: number | null) => {
-                if (!resolved) { resolved = true; resolve({ healthy, stderr, exitCode }); }
+                if (!resolved) {
+                  resolved = true;
+                  if (!healthy) {
+                    const lines = scrubAj5c(combined).split("\n");
+                    const tail = lines.slice(-40).join("\n");
+                    console.error(`\n[AJ5c] port=14112 exitCode=${exitCode ?? "timeout"} last output:\n${tail}\n`);
+                  }
+                  resolve({ healthy, stderr, exitCode });
+                }
               };
               const child = require("child_process").spawn(process.execPath, [distEntry], {
                 cwd: path.join(__dirname, ".."),
                 env: aj5cEnv,
-                stdio: ["ignore", "ignore", "pipe"],
+                stdio: ["ignore", "pipe", "pipe"],
               });
-              child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+              child.stdout.on("data", (d: Buffer) => { combined += d.toString(); });
+              child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); combined += d.toString(); });
               child.on("close", (code: number | null) => done(false, code));
               let attempts = 0;
               const poll = () => {
