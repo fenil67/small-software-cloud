@@ -66,6 +66,10 @@ builds from repo root with Railpack (Node 20, pnpm 9, `pnpm install --frozen-loc
 
 ## The gate (run all, report each with counts)
 
+GitHub Actions runs the full gate automatically on push to `main`, `staging`, and `ci/**` branches, and on PRs to `main`/`staging` (`.github/workflows/ci.yml`). Still run it locally before marking work done.
+CI secrets rule: the Clerk keys (`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`) are passed ONLY to the web build step, never to typecheck, lint or tests (tests use fakes). They must be the Clerk development instance keys (the test keys), never the production (live) keys. The API job gets no secrets.
+CI setup (api job): pnpm install --frozen-lockfile at root (workspace packages + apps/api deps), then pnpm --filter @ssc/client build (section J needs dist/zip.js), then flyctl 0.5.1 installed to ~/.local/bin with SHA-256 verification (section P + AF startup check at src/index.ts:38).
+
 ```
 pnpm --filter web build
 pnpm --filter web exec vitest run          # web tests (count must go up when web code changes)
@@ -80,6 +84,7 @@ git status                                  # only files for this task
 - Run ONE suite at a time, in the foreground. Never start suites in the background or in parallel (they fight over port 4099).
 - If the suite hangs, check `docker info` first; a hung Docker Desktop stalls everything.
 - Local `tsc` with incremental can hide errors; always use `--incremental false`. The production web build also type-checks test files.
+- **Always verify CI changes in a fresh clone**: `git clone ~/dev/small-software-cloud /tmp/ssc-ci-repro && cd /tmp/ssc-ci-repro && git switch ci/run-tests` then run the exact CI steps. Never commit or push from /tmp/ssc-ci-repro; delete it when done.
 
 ## Strict rules
 
@@ -144,8 +149,9 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-11-28. Tests: API 1391, web 437.
+- Last updated: 2026-11-29 (ci/run-tests fourth pass). Tests: API 1391, web 437.
 - Live: auth (Google, GitHub, email code), workspaces (create, switch, delete with full cleanup), apps, sharing with invite emails, API keys with scopes, account settings (profile, emails, connected accounts, sessions, reverification, delete account), admin overview and activity, kill switch, watchdog, staging environment. Workspace members and roles (feat/workspace-members, merged to staging). UI polish (feat/ui-polish, merged to staging). Build logs (feat/app-logs, merged to staging). Environment variables (feat/app-env, merged to staging).
+- Branch ci/run-tests: `.github/workflows/ci.yml` (fourth pass). `api` job: pnpm workspace install + `npm ci` in apps/api + `pnpm --filter @ssc/client build` + flyctl 0.5.1 SHA-256 → typecheck → `run-suite.sh`. `run-tests.ts` `callMcpTool` crash guard (`crashed: true`). Two fresh-clone fixes: (1) `withCliNodePath()` helper adds `node_modules/.pnpm/node_modules` to `NODE_PATH` ONLY in CLI/MCP child process envs (Y2, AA5, AD `run()`, AH `runCli`, AH `callMcpTool`) — `npm ci` overwrites pnpm's tsx shim (which set NODE_PATH) with a plain symlink, breaking `@ssc/client` resolution; NODE_PATH is NOT exported globally so the API under test cannot load pnpm-store-only packages; (2) `makeProdEnv`/`makeAjEnv` now set `CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsubG9jYWxob3N0JA"` — without it clerkMiddleware throws 500 on /health, causing AF0/AF1b/AJ5c to timeout. Mutation proof: `require("commander")` inside health.ts handler (pnpm-store-only) → suite fails with "Cannot find module 'commander'" from test-server.ts (which imports healthRouter), confirming no NODE_PATH leak to API. `spawnAndPollHealth` and AJ5c inline spawn capture stdout+stderr and print last 40 lines on failure. Fresh-clone gate: API 1391/0, web 437/0, typecheck clean, lint clean.
 - Branch fix/unique-workspace-names: `OnboardingClient.handleCreate` calls `checkDuplicateName` (paged `getOrganizationMemberships`, `pageSize`/`initialPage`/`total_count`) before `createOrganization`. Duplicate (trimmed, case-insensitive) → "You already have a workspace with this name." error; membership load failure → "Could not load your workspaces." error. No other create/rename path exists in app code (confirmed: `createOrganization` only in `OnboardingClient`; `updateOrganization` only in Clerk node_modules). Tests: 5 new (exact match, different case + spaces, page-2 duplicate, unique name proceeds, membership fail). Mutation: remove duplicate check → 4 tests fail.
 - Repo search: `createOrganization` in app source: only `apps/web/app/(onboarding)/onboarding/OnboardingClient.tsx`. `updateOrganization`/rename: not present in app source.
 - Next (see Notion Work Board): admin users/workspaces/apps → utir.dev landing, Privacy, Terms, Docs → weeks 5-6 security (CI scans, integration suite in CI, internal red team) → closed beta.
