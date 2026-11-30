@@ -20258,9 +20258,8 @@ async function main(): Promise<void> {
     // RL-19a: Every one of the 15 real fixture lines → platform (per-line, by message).
     //         All accepted, none malformed or dropped.
     //
-    // RL-19b: Seven customer "app" lines stay source='app' even when provider='app'
-    //         and message contains words like "fdaa:", "app container stopped responding",
-    //         "INFO Stopping VMM pool in my code", "Machine learning job started in 5ms".
+    // RL-19b: Eight customer "app" lines stay source='app' even when provider='app'
+    //         (includes "ERROR payment failed" to guard against over-broad ERROR patterns).
     //
     // RL-19c: Default read excludes platform; ?include_platform=1 includes both;
     //         rows ordered ts ASC (earlier ts first) when inserted out of order.
@@ -20271,6 +20270,8 @@ async function main(): Promise<void> {
     // RL-19e: ANSI codes stripped from stored line (uses real fixture line 11).
     //
     // RL-19f: fdaa: address masked in platform lines but NOT in app lines.
+    //
+    // RL-19g: pidfd_send_signal pattern — ANSI-prefixed and plain variants both → platform.
     //
     // RL-M10a: mutation — classify by provider only (remove pattern loop) →
     //          per-line RL-19a fixture test fails (14 lines stored as 'app').
@@ -20367,6 +20368,7 @@ async function main(): Promise<void> {
           "the app container stopped responding",
           "INFO Stopping VMM pool in my code",
           "Machine learning job started in 5ms",
+          "ERROR payment failed",
         ];
         const appEvents = customerMessages.map((msg) => ({
           event: { provider: "app" },
@@ -20378,9 +20380,9 @@ async function main(): Promise<void> {
           headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
         });
         const b19b = r19b.body as { accepted?: number };
-        b19b.accepted === 7
-          ? ok("RL-19b: all 7 customer lines accepted")
-          : fail("RL-19b: not all 7 accepted", JSON.stringify(b19b));
+        b19b.accepted === 8
+          ? ok("RL-19b: all 8 customer lines accepted")
+          : fail("RL-19b: not all 8 accepted", JSON.stringify(b19b));
 
         const r19bRows = (await pool.query<{ line: string; source: string }>(
           "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY id ASC",
@@ -20526,6 +20528,54 @@ async function main(): Promise<void> {
         r19fRows[1]?.line === "Starting server on [fdaa:0:1::2]:8080"
           ? ok("RL-19f: fdaa: NOT masked in app line")
           : fail("RL-19f: fdaa wrongly masked in app line", JSON.stringify(r19fRows[1]?.line));
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19g: pidfd_send_signal — ANSI-prefixed and plain both → platform ──
+      // The message arrives with \u001b[31m ERROR\u001b[0m prefix (like INFO/WARN lines).
+      // After ANSI strip the trimmed message starts with "ERROR pidfd_send_signal failed"
+      // which matches /^ERROR pidfd_send_signal failed/i.
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+
+        const pidfdAnsiMsg = "\u001b[31m ERROR\u001b[0m pidfd_send_signal failed: No such process (os error 3)";
+        const pidfdPlainMsg = " ERROR pidfd_send_signal failed: No such process (os error 3)";
+        const pidfdExpected = " ERROR pidfd_send_signal failed: No such process (os error 3)";
+
+        const pidfdEvents = [pidfdAnsiMsg, pidfdPlainMsg].map((msg, i) => ({
+          event: { provider: "app" },
+          fly: { app: { instance: `pid-inst-${i}`, name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "error" }, message: msg,
+          timestamp: new Date(`2026-11-30T09:00:0${i}.000Z`).toISOString(),
+        }));
+        const r19g = await request("POST", "/internal/logs/ingest", {
+          body: pidfdEvents,
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b19g = r19g.body as { accepted?: number; dropped?: number; malformed?: number };
+        r19g.status === 200 && b19g.accepted === 2 && b19g.dropped === 0 && b19g.malformed === 0
+          ? ok("RL-19g: 2 pidfd events accepted=2, dropped=0, malformed=0")
+          : fail("RL-19g: unexpected counts", JSON.stringify(b19g));
+
+        const r19gRows = (await pool.query<{ line: string; source: string }>(
+          "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY id ASC",
+          [rlPlatAppId],
+        )).rows;
+        // Both rows should have the same stripped line and source='platform'
+        r19gRows.length === 2
+          ? ok("RL-19g: 2 rows stored")
+          : fail("RL-19g: expected 2 rows", String(r19gRows.length));
+        for (const [i, row] of r19gRows.entries()) {
+          const label = i === 0 ? "ANSI-prefixed" : "plain";
+          row.line === pidfdExpected
+            ? ok(`RL-19g: ${label} variant stored as "${pidfdExpected.slice(0, 50)}"`)
+            : fail(`RL-19g: ${label} variant stored as "${row.line.slice(0, 60)}"`, `expected "${pidfdExpected}"`);
+          row.source === "platform"
+            ? ok(`RL-19g: ${label} variant source='platform'`)
+            : fail(`RL-19g: ${label} variant source='${row.source}' (expected platform)`);
+        }
+
         await request("POST", "/test/reset-ingest-state");
       }
 
