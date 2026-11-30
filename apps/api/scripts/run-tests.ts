@@ -3249,6 +3249,14 @@ async function main(): Promise<void> {
     df.includes("sha256sum")
       ? ok("X4: Dockerfile verifies flyctl download with sha256sum")
       : fail("X4: no sha256sum check of flyctl download in Dockerfile");
+
+    // X5: Dockerfile must write wire_guard_websockets: true to the runtime app
+    // user's flyctl config so deployRunner can tunnel WireGuard over WebSockets
+    // in Railway containers.  Config key verified from: flyctl wireguard
+    // websockets enable → ~/.fly/config.yml shows "wire_guard_websockets: true".
+    (df.includes("wire_guard_websockets: true") && df.includes("/home/app/.fly/config.yml"))
+      ? ok("X5: Dockerfile writes wire_guard_websockets: true to app user flyctl config")
+      : fail("X5: Dockerfile missing wire_guard_websockets setup for /home/app/.fly/config.yml");
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -17732,6 +17740,43 @@ async function main(): Promise<void> {
         : fail("SR-4: expected spawn count=1", String(sr4Count));
     }
 
+    // ── SR-5: silent pre-build → succeeds, spawned once ──────────────────────
+    // Fake flyctl is silent for 2 s (> stallSilenceMs=400 ms), then prints a
+    // build start line and exits 0.  With the fix the stall watcher is not
+    // armed during the silent phase, so the deploy succeeds without a retry.
+    {
+      console.log(DIM("\n  SR-5: silent pre-build (2 s silence → build line → exit 0) → succeeds"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 400, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "silent_then_success" } });
+      await resetSpawnLog();
+
+      const sr5Form = new FormData();
+      sr5Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr5Form.append("app_name", "sr5-app");
+      const sr5Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr5Form,
+      });
+      sr5Intake.status === 202
+        ? ok("SR-5: intake accepted (202)")
+        : fail("SR-5: intake should 202", `got ${sr5Intake.status} ${JSON.stringify(sr5Intake.body)}`);
+
+      const { deployment_id: sr5DepId } = sr5Intake.body as Record<string, string>;
+
+      // Wait for stream to close (should succeed after ~2 s)
+      await streamRequest(`/v1/deployments/${sr5DepId}/stream`, authHeaders(srKey));
+
+      const sr5Poll = await pollDeployment(sr5DepId, srKey, 10000);
+      sr5Poll.status === "success"
+        ? ok("SR-5: deployment=success — silent pre-build not misclassified as stall")
+        : fail("SR-5: expected status=success (stall fired too early)", sr5Poll.status);
+
+      const sr5Count = await getSpawnCount();
+      sr5Count === 1
+        ? ok("SR-5: flyctl spawned exactly once — no retry needed")
+        : fail("SR-5: expected spawn count=1", String(sr5Count));
+    }
+
     // Cleanup
     await pool.query("DELETE FROM orgs WHERE id=$1", [srOrgId]);
   }
@@ -18078,6 +18123,139 @@ async function main(): Promise<void> {
         fs.unlinkSync(bakPath);
         startServer();
         await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M4 (.bak): arm stall watch from spawn → SR-5 (silent pre-build) fails ─
+  // Remove the `if (!buildOutputStarted) return;` guard from the stall watcher.
+  // With silent_then_success mode (2 s silence, stallSilenceMs=400), the stall
+  // fires during the silent phase → deployment fails instead of succeeding.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_GUARD =
+      `        if (!buildOutputStarted) return; // silent pre-build — not a stall yet\n`;
+    const MUTATED_GUARD =
+      `        // MUTATED — arm stall watch from spawn (pre-build guard removed)\n`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_GUARD, MUTATED_GUARD);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M4 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm4OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm4','SRM4 Org','srm4-org') RETURNING id",
+        );
+        const srm4OrgId = srm4OrgRows[0].id;
+        const { fullKey: srm4Key, keyPrefix: srm4KP, keyHash: srm4KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm4-key',$2,$3,'{read,deploy,manage}')`,
+          [srm4OrgId, srm4KP, srm4KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 400, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "silent_then_success" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm4Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm4-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm4Form = new FormData();
+        srm4Form.append("code", srm4Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm4Form.append("app_name", "srm4-app");
+        const srm4Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm4Key), formData: srm4Form,
+        });
+        const { deployment_id: srm4DepId } = srm4Intake.body as Record<string, string>;
+
+        await streamRequest(`/v1/deployments/${srm4DepId}/stream`, authHeaders(srm4Key));
+        const srm4Poll = await pollDeployment(srm4DepId, srm4Key, 15000);
+
+        (srm4Poll.status === "failed" && srm4Poll.failure_stage === "timeout")
+          ? ok('SR-M4 (.bak): pre-build guard removed → stall fires during silence → failed/timeout → "SR-5: deployment=success" FAILS — mutation killed')
+          : fail("SR-M4 (.bak): unexpected state — expected failed/timeout",
+              `status=${srm4Poll.status} stage=${srm4Poll.failure_stage}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm4OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M5 (.bak): remove websockets step from Dockerfile → X5 fails ────────
+  // Verifies X5 is not vacuous: removing the wire_guard_websockets config step
+  // from the Dockerfile makes X5 report failure.  Pure text check; no server
+  // restart needed.
+  {
+    const dfPath = path.join(__dirname, "..", "Dockerfile");
+    const bakPath = dfPath + ".bak";
+    const originalDf = fs.readFileSync(dfPath, "utf8");
+
+    const ORIGINAL_WG = `    printf 'wire_guard_websockets: true\\n' > /home/app/.fly/config.yml && \\\n`;
+    const MUTATED_WG  = `    # MUTATED — wire_guard_websockets line removed\n`;
+    const mutatedDf = originalDf.replace(ORIGINAL_WG, MUTATED_WG);
+
+    if (mutatedDf === originalDf) {
+      fail("SR-M5 (.bak): mutation target not found in Dockerfile — cannot apply");
+    } else {
+      try {
+        fs.writeFileSync(bakPath, originalDf);
+        fs.writeFileSync(dfPath, mutatedDf);
+
+        const df = fs.readFileSync(dfPath, "utf8");
+        const x5Pass = df.includes("wire_guard_websockets: true") && df.includes("/home/app/.fly/config.yml");
+        !x5Pass
+          ? ok('SR-M5 (.bak): wire_guard_websockets removed → X5 check fails — mutation killed')
+          : fail("SR-M5 (.bak): X5 still passes after removing wire_guard_websockets — mutation not effective");
+      } finally {
+        fs.writeFileSync(dfPath, originalDf);
+        fs.unlinkSync(bakPath);
       }
     }
   }
