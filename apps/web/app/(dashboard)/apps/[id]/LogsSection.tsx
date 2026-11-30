@@ -91,8 +91,11 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const [olderError, setOlderError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showPlatform, setShowPlatform] = useState(false);
+  const [newLinesCount, setNewLinesCount] = useState(0);
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // true while user is at or within 40 px of the bottom; starts true so initial backfill jumps
+  const atBottomRef = useRef<boolean>(true);
   // These refs are only accessed in callbacks/effects, never during render
   const highWaterRef = useRef<string | null>(null);
   const pausedRef = useRef(false);
@@ -204,6 +207,9 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
                   });
                   return next.length > 2000 ? next.slice(next.length - 2000) : next;
                 });
+                if (!atBottomRef.current) {
+                  setNewLinesCount((c) => c + 1);
+                }
               }
             } catch { /* ignore malformed */ }
           } else if (eventName === "done") {
@@ -268,12 +274,30 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [connect]);
 
-  // Auto-scroll to bottom when new lines arrive (unless paused)
+  // Instant scroll to bottom when lines arrive — only when already at bottom; never smooth
   useEffect(() => {
-    if (!paused && bottomRef.current && typeof bottomRef.current.scrollIntoView === "function") {
-      bottomRef.current.scrollIntoView({ behavior: "smooth" });
+    if (paused) return;
+    const el = containerRef.current;
+    if (!el) return;
+    if (atBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [lines, paused]);
+
+  function handleScroll(): void {
+    const el = containerRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+    atBottomRef.current = nearBottom;
+    if (nearBottom) setNewLinesCount(0);
+  }
+
+  function jumpToBottom(): void {
+    const el = containerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    atBottomRef.current = true;
+    setNewLinesCount(0);
+  }
 
   function handlePauseResume() {
     if (paused) {
@@ -387,6 +411,8 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
           type="button"
           onClick={() => {
             highWaterRef.current = null;
+            atBottomRef.current = true;
+            setNewLinesCount(0);
             setLines([]);
             setNextBefore(null);
             setShowPlatform((v) => !v);
@@ -424,6 +450,9 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
 
       {/* Log output */}
       <div
+        ref={containerRef}
+        data-testid="log-container"
+        onScroll={handleScroll}
         style={{
           flex: 1,
           overflow: "auto",
@@ -432,6 +461,7 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
           fontSize: "12px",
           lineHeight: "1.6",
           color: "var(--fg)",
+          position: "relative",
         }}
       >
         {olderError && (
@@ -442,6 +472,28 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         )}
         {lines.length === 0 && status !== "reconnecting" && status !== "idle" && (
           <p style={{ margin: 0, color: "var(--fg-3)" }}>No runtime logs yet.</p>
+        )}
+        {newLinesCount > 0 && !paused && (
+          <div style={{ position: "sticky", top: 0, display: "flex", justifyContent: "center", pointerEvents: "none", zIndex: 1 }}>
+            <button
+              type="button"
+              data-testid="new-lines-btn"
+              onClick={jumpToBottom}
+              style={{
+                pointerEvents: "auto",
+                height: "24px",
+                padding: "0 10px",
+                borderRadius: "12px",
+                border: "1px solid var(--line-strong)",
+                background: "var(--surface-2, var(--line))",
+                color: "var(--fg-2)",
+                fontSize: "11px",
+                cursor: "pointer",
+              }}
+            >
+              ↓ {newLinesCount} new {newLinesCount === 1 ? "line" : "lines"}
+            </button>
+          </div>
         )}
         {lines.map((entry) => {
           const isPlatform = entry.source === "platform";
@@ -484,7 +536,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
             </div>
           );
         })}
-        <div ref={bottomRef} />
       </div>
     </div>
   );
