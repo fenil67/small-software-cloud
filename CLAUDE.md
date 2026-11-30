@@ -159,6 +159,7 @@ git status                                  # only files for this task
 - Branch fix/unique-workspace-names: duplicate workspace name guard. Gate: API 1412/0, web 459/0.
 - Branch feat/admin-lists: admin list endpoints + web. Gate: API 1412/0, web 459/0.
 - Branch chore/npm-0.2.0: bumped @utir/ssc and @utir/ssc-mcp to 0.2.0. Gate: API 1391/0, web 437/0.
+- Branch feat/runtime-logs: runtime log streaming (SSE). Server: "newest wins" eviction + double-release guard + heartbeat failure slot release. Client: single stream per tab, exponential backoff (1s→30s+jitter), abort on hidden, reconnect on visible, 429 error message. Root cause of server crash: `const pingTimer/pollTimer/timeoutTimer` declared after `await pool.query(backfill)` had TDZ; fixed by declaring as `let` before `cleanup()`. cleanup() body wrapped in try/catch (logs via safeErr, never rethrows). Backfill delay test hook (`RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE`) forces the race; RL-TDZ regression test verifies server survives. RL-M8 mutation removes "newest wins" → RL-9b fails. Gate: API 1477/0, web 471/0, web build clean, typecheck clean, lint clean. Mutations all pass.
 - Next (see Notion Work Board): utir.dev landing, Privacy, Terms, Docs → weeks 5-6 security (CI scans, integration suite in CI, internal red team) → closed beta.
 - Open: book the external pen test.
 

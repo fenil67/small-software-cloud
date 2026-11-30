@@ -18095,65 +18095,210 @@ async function main(): Promise<void> {
       await request("POST", "/test/reset-ingest-state");
     }
 
-    // ── RL-8d: SSE concurrent cap — 5 open + 6th → 429 (RL-M5 killer) ────────
+    // Shared helper: opens a stream on a given appId and resolves once status is known.
+    // Does NOT destroy the connection — caller must call close().
+    const openAndHoldOnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> => {
+      return new Promise((resolve) => {
+        let resolved = false;
+        const req2 = http.get(
+          `${BASE_URL}/v1/apps/${targetAppId}/runtime-logs/stream`,
+          { headers: rlClerkHeaders },
+          (resp) => {
+            const status = resp.statusCode ?? 0;
+            const close = () => { req2.destroy(); };
+            if (!resolved) { resolved = true; resolve({ status, close }); }
+          },
+        );
+        req2.on("error", () => {
+          if (!resolved) { resolved = true; resolve({ status: 0, close: () => {} }); }
+        });
+        setTimeout(() => {
+          if (!resolved) { resolved = true; resolve({ status: 0, close: () => { req2.destroy(); } }); }
+        }, 5_000);
+      });
+    };
+
+    // ── RL-8d: SSE concurrent cap — different apps, cap=3, 4th app → 429 (RL-M5 killer) ──
     {
       // Reduce cap to 3 for speed; restore after
       await request("POST", "/test/set-stream-max-concurrent", { body: { max: 3 } });
       await request("POST", "/test/reset-ingest-state");
 
-      /**
-       * Opens a stream and resolves once the status code is known.
-       * Does NOT destroy the connection — caller must call close().
-       */
-      const openAndHold = (): Promise<{ status: number; close: () => void }> => {
-        return new Promise((resolve) => {
-          let resolved = false;
-          const req2 = http.get(
-            `${BASE_URL}/v1/apps/${rlAppId}/runtime-logs/stream`,
-            { headers: rlClerkHeaders },
-            (resp) => {
-              const status = resp.statusCode ?? 0;
-              const close = () => { req2.destroy(); };
-              if (!resolved) { resolved = true; resolve({ status, close }); }
-            },
-          );
-          req2.on("error", () => {
-            if (!resolved) { resolved = true; resolve({ status: 0, close: () => {} }); }
-          });
-          setTimeout(() => {
-            if (!resolved) { resolved = true; resolve({ status: 0, close: () => { req2.destroy(); } }); }
-          }, 5_000);
-        });
-      };
+      // Create 2 extra apps (rlAppId is already 1) for cross-app cap test
+      const rl8dApp2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app2', 'rl-8d-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app2-${Date.now()}`],
+      )).rows[0].id;
+      const rl8dApp3 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app3', 'rl-8d-app3', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app3-${Date.now() + 1}`],
+      )).rows[0].id;
+      const rl8dApp4 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app4', 'rl-8d-app4', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app4-${Date.now() + 2}`],
+      )).rows[0].id;
 
-      // Open cap connections and hold them open
+      // Open one stream per app — 3 slots used (all different apps)
       const held: Array<{ status: number; close: () => void }> = [];
-      for (let i = 0; i < 3; i++) {
-        const c = await openAndHold();
-        held.push(c);
+      for (const id of [rlAppId, rl8dApp2, rl8dApp3]) {
+        held.push(await openAndHoldOnApp(id));
       }
 
-      // 4th (over cap=3) → 429
-      const r8d = await openAndHold();
+      // 4th stream on a 4th different app → 429 (at cap=3, all slots taken by different apps)
+      const r8d = await openAndHoldOnApp(rl8dApp4);
       r8d.status === 429
-        ? ok("RL-8d: 6th stream over cap → 429 (RL-M5 killer)")
-        : fail("RL-8d: expected 429 for stream over cap", String(r8d.status));
+        ? ok("RL-8d: 4th stream on different app → 429 when at cross-app cap (RL-M5 killer)")
+        : fail("RL-8d: expected 429 for stream over cross-app cap", String(r8d.status));
       r8d.close();
 
       // ── RL-8e: closing frees a slot ────────────────────────────────────────
-      // Close one held connection; wait for the server to process the close event
       held[0].close();
       await new Promise<void>((r) => setTimeout(r, 200));
 
-      const r8e = await openAndHold();
+      const r8e = await openAndHoldOnApp(rl8dApp4);
       r8e.status === 200
         ? ok("RL-8e: closing a stream frees a slot (new connection → 200)")
         : fail("RL-8e: expected 200 after freeing slot", String(r8e.status));
 
-      // Clean up all open connections
       for (const c of held.slice(1)) c.close();
       r8e.close();
 
+      await pool.query("DELETE FROM apps WHERE id = ANY($1)", [[rl8dApp2, rl8dApp3, rl8dApp4]]);
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-9: newest wins — same user + same app, 2nd stream evicts 1st ──────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+
+      // Create a second app to test cross-app cap still holds after newest-wins
+      const rl9App2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-9-app2', 'rl-9-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-9-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Stream A on rlAppId — occupies the 1 slot
+      const r9a = await openAndHoldOnApp(rlAppId);
+      r9a.status === 200
+        ? ok("RL-9a: first stream opens (200)")
+        : fail("RL-9a: first stream expected 200", String(r9a.status));
+
+      // Stream B on SAME app — should evict stream A and return 200 (not 429)
+      const r9b = await openAndHoldOnApp(rlAppId);
+      r9b.status === 200
+        ? ok("RL-9b: second stream on same app → 200 (newest wins, not 429)")
+        : fail("RL-9b: expected 200 for newest-wins (same app)", String(r9b.status));
+
+      // Wait for stream A's close event to settle
+      await new Promise<void>((r) => setTimeout(r, 300));
+
+      // Stream B still occupies the 1 slot; different app must get 429 (RL-M6 killer)
+      const r9c = await openAndHoldOnApp(rl9App2);
+      r9c.status === 429
+        ? ok("RL-9c: different app still blocked after newest-wins — slot freed exactly once (RL-M6 killer)")
+        : fail("RL-9c: expected 429 for different app after newest-wins", String(r9c.status));
+
+      r9b.close();
+      r9c.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rl9App2]);
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-10: heartbeat failure releases slot (RL-M7 killer) ────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: 80 } });
+      await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: true } });
+
+      // Create a second app so r10b uses a different app — avoids "newest wins"
+      // triggering regardless of whether heartbeat failure was handled.
+      const rl10App2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-10-app2', 'rl-10-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-10-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Open stream on rlAppId — occupies the 1 slot; heartbeat will fire and simulate failure
+      const r10a = await openAndHoldOnApp(rlAppId);
+      r10a.status === 200
+        ? ok("RL-10a: stream opens before heartbeat fires")
+        : fail("RL-10a: expected 200", String(r10a.status));
+
+      // Wait for heartbeat to fire and trigger cleanup
+      await new Promise<void>((r) => setTimeout(r, 400));
+
+      // Slot should be freed; a NEW DIFFERENT APP should get 200 (not "newest wins")
+      const r10b = await openAndHoldOnApp(rl10App2);
+      r10b.status === 200
+        ? ok("RL-10b: slot freed after heartbeat failure (RL-M7 killer)")
+        : fail("RL-10b: slot not freed after heartbeat failure", String(r10b.status));
+
+      r10a.close();
+      r10b.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rl10App2]);
+      await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: false } });
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: null } });
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-TDZ: TDZ regression — eviction during backfill cannot crash server ──
+    //
+    // Before the TDZ fix, cleanup() referenced const-declared timers that were
+    // only initialized AFTER the backfill await. If "newest wins" evicted a stream
+    // while its backfill was still pending, cleanup() threw ReferenceError, which
+    // crashed the process via uncaughtException. The backfill delay forces this race.
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 2 } });
+      await request("POST", "/test/set-backfill-delay-ms", { body: { ms: 300 } });
+
+      const rlTdzApp2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-tdz-app2', 'rl-tdz-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-tdz-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Stream A: starts (backfill will sleep 300 ms — timers NOT yet set)
+      const rTdza = await openAndHoldOnApp(rlAppId);
+      rTdza.status === 200
+        ? ok("RL-TDZ-a: stream A opens (200)")
+        : fail("RL-TDZ-a: expected 200", String(rTdza.status));
+
+      // Stream B: same app → "newest wins" evicts A while A's backfill is still pending
+      const rTdzb = await openAndHoldOnApp(rlAppId);
+      rTdzb.status === 200
+        ? ok("RL-TDZ-b: stream B → 200 (newest wins while A in backfill)")
+        : fail("RL-TDZ-b: expected 200", String(rTdzb.status));
+
+      // Wait for A's delayed backfill + timer setup to complete
+      await new Promise<void>((r) => setTimeout(r, 500));
+
+      // Server must still be alive (the old code would have crashed here)
+      const rHealth = await request("GET", "/health");
+      rHealth.status === 200
+        ? ok("RL-TDZ-c: /health → 200 — server survived eviction during backfill")
+        : fail("RL-TDZ-c: server crashed after eviction during backfill", String(rHealth.status));
+
+      // Slot management must still be intact (new different-app stream gets 200)
+      const rTdzd = await openAndHoldOnApp(rlTdzApp2);
+      rTdzd.status === 200
+        ? ok("RL-TDZ-d: new stream on different app → 200 — slot state intact")
+        : fail("RL-TDZ-d: expected 200 after backfill eviction", String(rTdzd.status));
+
+      rTdza.close();
+      rTdzb.close();
+      rTdzd.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rlTdzApp2]);
+      await request("POST", "/test/set-backfill-delay-ms", { body: { ms: null } });
       await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
       await request("POST", "/test/reset-ingest-state");
     }
@@ -18730,17 +18875,17 @@ async function main(): Promise<void> {
       }
     }
 
-    // ── RL-M5: mutation — remove 6th-stream cap → RL-8d 429 test fails ────────
+    // ── RL-M5: mutation — remove cross-app cap → RL-8d 429 test fails ───────────
     {
       const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
       const bakPath = targetPath + ".bak";
       let mutated = false;
       try {
         const original = fs.readFileSync(targetPath, "utf8");
-        // Remove the cap check so every connection is accepted
+        // Remove the cap check so every new-app connection is accepted
         const mutated2 = original.replace(
-          "  if (current >= maxConcurrent) {\n    res.status(429).json({ error: \"too_many_streams\" });\n    return;\n  }",
-          "  // MUTATION: concurrent cap removed\n  if (false) {\n    res.status(429).json({ error: \"too_many_streams\" });\n    return;\n  }",
+          "    const currentSlots = _countStreams(streamKey);\n    if (currentSlots >= maxConcurrent) {\n      res.status(429).json({ error: \"too_many_streams\" });\n      return;\n    }",
+          "    const currentSlots = _countStreams(streamKey);\n    // MUTATION: concurrent cap removed\n    if (false && currentSlots >= maxConcurrent) {\n      res.status(429).json({ error: \"too_many_streams\" });\n      return;\n    }",
         );
         if (mutated2 === original) {
           fail("RL-M5: could not find concurrent cap check to mutate in apps.ts");
@@ -18756,12 +18901,29 @@ async function main(): Promise<void> {
           await request("POST", "/test/set-stream-max-concurrent", { body: { max: 3 } });
           await request("POST", "/test/reset-ingest-state");
 
-          // Open 3 connections (over cap=3 with mutation cap removed)
-          const openM5 = (): Promise<{ status: number; close: () => void }> => {
-            return new Promise((resolve2) => {
+          // Create extra apps for the cross-app cap test (use different apps since
+          // same-app streams now use "newest wins" and never get 429)
+          const m5App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app2', 'rl-m5-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app2-${Date.now()}`],
+          )).rows[0].id;
+          const m5App3 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app3', 'rl-m5-app3', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app3-${Date.now() + 1}`],
+          )).rows[0].id;
+          const m5App4 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app4', 'rl-m5-app4', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app4-${Date.now() + 2}`],
+          )).rows[0].id;
+
+          const openM5OnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> =>
+            new Promise((resolve2) => {
               let resolved2 = false;
               const req2 = http.get(
-                `${BASE_URL}/v1/apps/${rlAppId}/runtime-logs/stream`,
+                `${BASE_URL}/v1/apps/${targetAppId}/runtime-logs/stream`,
                 { headers: rlClerkHeaders },
                 (resp) => {
                   if (!resolved2) {
@@ -18777,22 +18939,235 @@ async function main(): Promise<void> {
                 if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => { req2.destroy(); } }); }
               }, 5_000);
             });
-          };
 
           const heldM5: Array<{ close: () => void }> = [];
-          for (let i = 0; i < 3; i++) {
-            const c = await openM5();
-            heldM5.push(c);
+          for (const id of [rlAppId, m5App2, m5App3]) {
+            heldM5.push(await openM5OnApp(id));
           }
 
-          // 4th (which would be 429 without mutation) — with mutation it should get 200
-          const r4th = await openM5();
+          // 4th on a different app — with cap removed, should get 200 instead of 429
+          const r4th = await openM5OnApp(m5App4);
           heldM5.push(r4th);
           r4th.status !== 429
             ? ok(`RL-M5 (.bak): mutation removes cap → 4th stream gets ${r4th.status} instead of 429 — mutation killed RL-8d`)
             : fail("RL-M5 (.bak): 4th stream still gets 429 after removing cap — mutation did not kill test");
 
           for (const c of heldM5) c.close();
+          await pool.query("DELETE FROM apps WHERE id = ANY($1)", [[m5App2, m5App3, m5App4]]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M6: mutation — remove double-release guard → RL-9c fails ─────────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the double-release guard so cleanup() can run twice
+        const mutated2 = original.replace(
+          "    if (_cleaned) return;\n    _cleaned = true;",
+          "    // MUTATION: double-release guard removed",
+        );
+        if (mutated2 === original) {
+          fail("RL-M6: could not find double-release guard to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/reset-ingest-state");
+
+          const rlM6App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m6-app2', 'rl-m6-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m6-app2-${Date.now()}`],
+          )).rows[0].id;
+
+          const openM6OnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> =>
+            openAndHoldOnApp(targetAppId);
+
+          // Stream A on rlAppId
+          const rM6a = await openM6OnApp(rlAppId);
+          // Stream B on same app — newest-wins: stream A's cleanup fires (and req.on("close") also fires)
+          const rM6b = await openM6OnApp(rlAppId);
+          // Wait for A's events to settle — without the guard, cleanup fires twice → slot count underflows
+          await new Promise<void>((r) => setTimeout(r, 400));
+
+          // Different app: without guard, cleanup fires twice (newest-wins + req.close),
+          // decrementing slot count to 0 → 200 instead of 429.
+          const rM6c = await openM6OnApp(rlM6App2);
+          rM6c.status !== 429
+            ? ok(`RL-M6 (.bak): mutation removes guard → different app gets ${rM6c.status} not 429 — mutation killed RL-9c`)
+            : fail("RL-M6 (.bak): different app still gets 429 after removing guard — mutation did not kill RL-9c");
+
+          rM6a.close();
+          rM6b.close();
+          rM6c.close();
+          await pool.query("DELETE FROM apps WHERE id = $1", [rlM6App2]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M7: mutation — remove heartbeat fail handling → RL-10b fails ─────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the heartbeat failure handler so slot is never freed on write error
+        const mutated2 = original.replace(
+          "    if (testOverride(\"RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE\") !== null) {\n      // Test-only: simulate a heartbeat write failure to verify slot release\n      cleanup();\n      res.end();\n      return;\n    }\n    try {\n      res.write(\": ping\\n\\n\");\n    } catch {\n      cleanup();\n      res.end();\n    }",
+          "    res.write(\": ping\\n\\n\");",
+        );
+        if (mutated2 === original) {
+          fail("RL-M7: could not find heartbeat fail handler to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/set-stream-ping-ms", { body: { ms: 80 } });
+          await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: true } });
+          await request("POST", "/test/reset-ingest-state");
+
+          // Use a different app for rM7b — without mutation, heartbeat frees the slot
+          // so a different app gets 200; with mutation, slot is never freed → 429.
+          const rlM7App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m7-app2', 'rl-m7-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m7-app2-${Date.now()}`],
+          )).rows[0].id;
+
+          const rM7a = await openAndHoldOnApp(rlAppId);
+          await new Promise<void>((r) => setTimeout(r, 400));
+
+          // With mutation: heartbeat failure is NOT handled → slot not freed → 429
+          const rM7b = await openAndHoldOnApp(rlM7App2);
+          rM7b.status !== 200
+            ? ok(`RL-M7 (.bak): mutation removes heartbeat fail handling → slot not freed → ${rM7b.status} instead of 200 — mutation killed RL-10b`)
+            : fail("RL-M7 (.bak): slot still freed after removing heartbeat fail handler — mutation did not kill RL-10b");
+
+          rM7a.close();
+          rM7b.close();
+          await pool.query("DELETE FROM apps WHERE id = $1", [rlM7App2]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: false } });
+        await request("POST", "/test/set-stream-ping-ms", { body: { ms: null } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M8: mutation — remove "newest wins" → RL-9b (same-app 2nd stream) gets 429 ─
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the "newest wins" branch so same-app 2nd stream goes through the
+        // cross-app cap check and gets 429 instead of 200.
+        const newestWinsBlock =
+          "  if (appClosers.length > 0) {\n" +
+          "    // \"Newest wins\": evict the oldest stream on this (user, app) pair.\n" +
+          "    // Remove before calling so the old stream's cleanup finds nothing to remove (no double-free).\n" +
+          "    const oldest = appClosers.shift()!;\n" +
+          "    oldest(); // calls old stream's cleanup (decrements _streamSlotCount) + res.end\n" +
+          "    // Re-increment for the new stream (net: slot count unchanged)\n" +
+          "    _streamSlotCount.set(streamKey, (_streamSlotCount.get(streamKey) ?? 0) + 1);\n" +
+          "    // oldest's cleanup may have deleted the appId key; restore so new stream can register\n" +
+          "    if (!_streamConnections.has(streamKey)) _streamConnections.set(streamKey, userAppMap);\n" +
+          "    if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);\n" +
+          "  } else {\n" +
+          "    // New app slot: check overall cap across all apps for this user/key\n" +
+          "    const currentSlots = _countStreams(streamKey);\n" +
+          "    if (currentSlots >= maxConcurrent) {\n" +
+          "      res.status(429).json({ error: \"too_many_streams\" });\n" +
+          "      return;\n" +
+          "    }\n" +
+          "    _streamSlotCount.set(streamKey, currentSlots + 1);\n" +
+          "  }";
+        const withoutNewestWins =
+          "  {\n" +
+          "    // New app slot: check overall cap across all apps for this user/key\n" +
+          "    const currentSlots = _countStreams(streamKey);\n" +
+          "    if (currentSlots >= maxConcurrent) {\n" +
+          "      res.status(429).json({ error: \"too_many_streams\" });\n" +
+          "      return;\n" +
+          "    }\n" +
+          "    _streamSlotCount.set(streamKey, currentSlots + 1);\n" +
+          "  }";
+        const mutated2 = original.replace(newestWinsBlock, withoutNewestWins);
+        if (mutated2 === original) {
+          fail("RL-M8: could not find 'newest wins' block to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/reset-ingest-state");
+
+          // With mutation: same-app 2nd stream goes through cap check → 429 (not "newest wins")
+          const rM8a = await openAndHoldOnApp(rlAppId);
+          const rM8b = await openAndHoldOnApp(rlAppId);
+          rM8b.status !== 200
+            ? ok(`RL-M8 (.bak): mutation removes "newest wins" → same-app 2nd stream gets ${rM8b.status} instead of 200 — mutation killed RL-9b`)
+            : fail("RL-M8 (.bak): same-app 2nd stream still 200 after removing newest wins — mutation did not kill RL-9b");
+
+          rM8a.close();
+          rM8b.close();
         }
       } finally {
         killPort4099();
@@ -18824,6 +19199,22 @@ async function main(): Promise<void> {
 
     {
       const distEntry2 = path.resolve(__dirname, "../dist/index.js");
+
+      // Create extra apps for RL-TG: each slot must be a DIFFERENT app to avoid
+      // "newest wins" (which keeps slot count at 1 regardless of stream count).
+      // We need 5 different apps for 5 slots + 1 more to trigger the cap (6th).
+      const rlTgApps: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const tgApp = (await pool.query<{ id: string }>(
+          `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+           VALUES ($1, $2, $3, 'zip', $4) RETURNING id`,
+          [orgAId, `rl-tg-app${i + 1}`, `rl-tg-app${i + 1}`, `ssc-rl-tg-app${i + 1}-${Date.now() + i}`],
+        )).rows[0].id;
+        rlTgApps.push(tgApp);
+      }
+      // rlTgApps[0..3] + rlAppId for 5 slots; rlTgApps[4] for the 6th (cap test)
+      const rlTgSlotApps = [rlAppId, ...rlTgApps.slice(0, 4)];
+      const rlTgCapApp = rlTgApps[4];
 
       // ── RL-TG1: prod-start — override ignored when SSC_TEST != "1" ─────────
       if (!fs.existsSync(distEntry2)) {
@@ -18880,13 +19271,15 @@ async function main(): Promise<void> {
           } else {
             ok("RL-TG1: prod server started without SSC_TEST");
 
-            // Open cap connections with the real API key (rlKeyAData); hold them open
+            // Open cap connections with the real API key (rlKeyAData); hold them open.
+            // Each stream must be on a DIFFERENT app — same-app triggers "newest wins"
+            // which keeps slot count at 1 regardless of stream count.
             const tgApiHeaders = { Authorization: `Bearer ${rlKeyAData.fullKey}` };
-            const openStreamProd = (): Promise<{ status: number; close: () => void }> => {
+            const openStreamProd = (appId: string): Promise<{ status: number; close: () => void }> => {
               return new Promise((resolve2) => {
                 let resolved2 = false;
                 const req2 = http.get(
-                  `http://localhost:${tgPort}/v1/apps/${rlAppId}/runtime-logs/stream`,
+                  `http://localhost:${tgPort}/v1/apps/${appId}/runtime-logs/stream`,
                   { headers: tgApiHeaders },
                   (resp) => {
                     if (!resolved2) {
@@ -18904,15 +19297,15 @@ async function main(): Promise<void> {
               });
             };
 
-            // Open 5 (production default cap), hold all open
+            // Open 5 on different apps (production default cap), hold all open
             const tgHeld: Array<{ close: () => void }> = [];
             for (let i = 0; i < 5; i++) {
-              const c = await openStreamProd();
+              const c = await openStreamProd(rlTgSlotApps[i]);
               tgHeld.push(c);
             }
 
-            // 6th: override=100 would allow this, but guard must block it at prod default=5
-            const r6th = await openStreamProd();
+            // 6th on a 6th different app: override=100 would allow this, but guard must block it
+            const r6th = await openStreamProd(rlTgCapApp);
             r6th.status === 429
               ? ok("RL-TG1: 6th stream on prod server (override=100 ignored) → 429 (RL-TG-M killer)")
               : fail("RL-TG1: expected 429 — override leaked to prod (got " + r6th.status + ")");
@@ -18933,11 +19326,11 @@ async function main(): Promise<void> {
         // Set an invalid (non-numeric) override — testOverride must return null
         await request("POST", "/test/set-stream-max-concurrent", { body: { max: "abc" } });
 
-        const openHoldTg2 = (): Promise<{ status: number; close: () => void }> => {
+        const openHoldTg2 = (appId: string): Promise<{ status: number; close: () => void }> => {
           return new Promise((resolve2) => {
             let resolved2 = false;
             const req2 = http.get(
-              `${BASE_URL}/v1/apps/${rlAppId}/runtime-logs/stream`,
+              `${BASE_URL}/v1/apps/${appId}/runtime-logs/stream`,
               { headers: rlClerkHeaders },
               (resp) => {
                 if (!resolved2) {
@@ -18955,12 +19348,13 @@ async function main(): Promise<void> {
           });
         };
 
+        // Each stream on a different app to avoid "newest wins" keeping slot count at 1
         const tg2Held: Array<{ close: () => void }> = [];
         for (let i = 0; i < 5; i++) {
-          const c = await openHoldTg2();
+          const c = await openHoldTg2(rlTgSlotApps[i]);
           tg2Held.push(c);
         }
-        const tg2R6 = await openHoldTg2();
+        const tg2R6 = await openHoldTg2(rlTgCapApp);
         tg2R6.status === 429
           ? ok("RL-TG2: SSC_TEST=1 + override='abc' → non-numeric rejected → default cap=5 → 429")
           : fail("RL-TG2: expected 429 with non-numeric override", String(tg2R6.status));
@@ -19051,11 +19445,11 @@ async function main(): Promise<void> {
                 fail("RL-TG-M (.bak): mutated prod server did not start");
               } else {
                 const tgmHeaders = { Authorization: `Bearer ${rlKeyAData.fullKey}` };
-                const openStreamMut = (): Promise<{ status: number; close: () => void }> => {
+                const openStreamMut = (appId: string): Promise<{ status: number; close: () => void }> => {
                   return new Promise((resolve2) => {
                     let resolved2 = false;
                     const req2 = http.get(
-                      `http://localhost:${tgmPort}/v1/apps/${rlAppId}/runtime-logs/stream`,
+                      `http://localhost:${tgmPort}/v1/apps/${appId}/runtime-logs/stream`,
                       { headers: tgmHeaders },
                       (resp) => {
                         if (!resolved2) {
@@ -19073,12 +19467,13 @@ async function main(): Promise<void> {
                   });
                 };
 
+                // Each stream on a different app to avoid "newest wins" keeping slot count at 1
                 const tgmHeld: Array<{ close: () => void }> = [];
                 for (let i = 0; i < 5; i++) {
-                  const c = await openStreamMut();
+                  const c = await openStreamMut(rlTgSlotApps[i]);
                   tgmHeld.push(c);
                 }
-                const tgmR6 = await openStreamMut();
+                const tgmR6 = await openStreamMut(rlTgCapApp);
                 tgmR6.status !== 429
                   ? ok(`RL-TG-M (.bak): mutation removes SSC_TEST guard → 6th stream gets ${tgmR6.status} instead of 429 — mutation killed RL-TG1`)
                   : fail("RL-TG-M (.bak): 6th stream still 429 after removing guard — mutation did not kill test");
@@ -19109,6 +19504,9 @@ async function main(): Promise<void> {
           } catch {}
         }
       }
+
+      // Clean up extra apps created for RL-TG tests
+      await pool.query("DELETE FROM apps WHERE id = ANY($1)", [rlTgApps]);
     }
 
     // Clean up ingest token after all RL tests

@@ -225,8 +225,10 @@ const RUNTIME_LOG_STREAM_PING_MS = 15_000;
 const RUNTIME_LOG_STREAM_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
 const RUNTIME_LOG_STREAM_MAX_CONCURRENT = 5;
 
-// per-user SSE connection counter: internalUserId|apiKeyId → count
-const _streamConnections = new Map<string, number>();
+// per-user SSE connection tracker: streamKey → appId → list of closeThisStream callbacks (oldest first)
+const _streamConnections = new Map<string, Map<string, Array<() => void>>>();
+// per-user slot count (for overall cap enforcement): streamKey → count
+const _streamSlotCount = new Map<string, number>();
 
 function _streamKey(req: Request): string {
   const auth = req.sscAuth!;
@@ -234,9 +236,14 @@ function _streamKey(req: Request): string {
   return `u:${auth.clerkUserId ?? "unknown"}`;
 }
 
+function _countStreams(streamKey: string): number {
+  return _streamSlotCount.get(streamKey) ?? 0;
+}
+
 /** Exported for test reset. */
 export function _resetStreamConnectionsForTest(): void {
   _streamConnections.clear();
+  _streamSlotCount.clear();
 }
 
 // GET /v1/apps/:id/runtime-logs
@@ -300,12 +307,32 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
   // Concurrency cap per user/key (test-harness override only — SSC_TEST=1 required)
   const maxConcurrent = testOverride("RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE") ?? RUNTIME_LOG_STREAM_MAX_CONCURRENT;
   const streamKey = _streamKey(req);
-  const current = _streamConnections.get(streamKey) ?? 0;
-  if (current >= maxConcurrent) {
-    res.status(429).json({ error: "too_many_streams" });
-    return;
+
+  let userAppMap = _streamConnections.get(streamKey);
+  if (!userAppMap) { userAppMap = new Map(); _streamConnections.set(streamKey, userAppMap); }
+
+  const appClosers = userAppMap.get(appId) ?? [];
+  if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);
+
+  if (appClosers.length > 0) {
+    // "Newest wins": evict the oldest stream on this (user, app) pair.
+    // Remove before calling so the old stream's cleanup finds nothing to remove (no double-free).
+    const oldest = appClosers.shift()!;
+    oldest(); // calls old stream's cleanup (decrements _streamSlotCount) + res.end
+    // Re-increment for the new stream (net: slot count unchanged)
+    _streamSlotCount.set(streamKey, (_streamSlotCount.get(streamKey) ?? 0) + 1);
+    // oldest's cleanup may have deleted the appId key; restore so new stream can register
+    if (!_streamConnections.has(streamKey)) _streamConnections.set(streamKey, userAppMap);
+    if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);
+  } else {
+    // New app slot: check overall cap across all apps for this user/key
+    const currentSlots = _countStreams(streamKey);
+    if (currentSlots >= maxConcurrent) {
+      res.status(429).json({ error: "too_many_streams" });
+      return;
+    }
+    _streamSlotCount.set(streamKey, currentSlots + 1);
   }
-  _streamConnections.set(streamKey, current + 1);
 
   const afterRaw = req.query.after;
   const afterId = typeof afterRaw === "string" && /^\d+$/.test(afterRaw) ? parseInt(afterRaw, 10) : null;
@@ -323,20 +350,62 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
     res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
   }
 
+  // Declared before cleanup so they are initialized (to undefined) before any
+  // async suspension point. Using let avoids a TDZ ReferenceError if cleanup()
+  // is called (e.g. via "newest wins" eviction) before the timers are set up.
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let pingTimer: ReturnType<typeof setInterval> | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Declared before use in cleanup; assigned immediately below.
+  let closeThisStream!: () => void;
+
+  let _cleaned = false;
   function cleanup(): void {
-    clearInterval(pingTimer);
-    clearInterval(pollTimer);
-    clearTimeout(timeoutTimer);
-    const n = _streamConnections.get(streamKey) ?? 1;
-    if (n <= 1) {
-      _streamConnections.delete(streamKey);
-    } else {
-      _streamConnections.set(streamKey, n - 1);
+    if (_cleaned) return;
+    _cleaned = true;
+    try {
+      clearInterval(pollTimer);
+      clearInterval(pingTimer);
+      clearTimeout(timeoutTimer);
+      // Remove this stream's closer from the connections map
+      const appMapC = _streamConnections.get(streamKey);
+      if (appMapC) {
+        const closers = appMapC.get(appId) ?? [];
+        const idx = closers.indexOf(closeThisStream);
+        if (idx !== -1) closers.splice(idx, 1);
+        if (closers.length === 0) appMapC.delete(appId);
+        if (appMapC.size === 0) _streamConnections.delete(streamKey);
+      }
+      const n = _streamSlotCount.get(streamKey) ?? 1;
+      if (n <= 1) { _streamSlotCount.delete(streamKey); }
+      else { _streamSlotCount.set(streamKey, n - 1); }
+    } catch (err) {
+      // Should never happen — log but never rethrow so the process cannot be
+      // brought down by an unexpected cleanup error.
+      console.error("[stream cleanup] unexpected error (bug)", safeErr(err));
     }
   }
 
+  closeThisStream = function (): void {
+    cleanup();
+    res.end();
+  };
+
+  appClosers.push(closeThisStream);
+
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
+
   // Backfill
   try {
+    // Test-only: artificial delay to force "newest wins" eviction to race against
+    // an in-progress backfill (TDZ regression — SSC_TEST=1 required)
+    const backfillDelayMs = testOverride("RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE");
+    if (backfillDelayMs !== null) {
+      await new Promise<void>((r) => setTimeout(r, backfillDelayMs));
+    }
     const backfillRows = await pool.query<{
       id: string;
       ts: string;
@@ -369,7 +438,7 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
 
   // Poll interval (test-harness override only — SSC_TEST=1 required)
   const pollMs = testOverride("RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE") ?? 1_000;
-  const pollTimer = setInterval(async () => {
+  pollTimer = setInterval(async () => {
     try {
       const { rows } = await pool.query<{
         id: string;
@@ -399,18 +468,25 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
 
   // Heartbeat interval (test-harness override only — SSC_TEST=1 required)
   const pingMs = testOverride("RUNTIME_LOG_STREAM_PING_MS_OVERRIDE") ?? RUNTIME_LOG_STREAM_PING_MS;
-  const pingTimer = setInterval(() => {
-    res.write(": ping\n\n");
+  pingTimer = setInterval(() => {
+    if (testOverride("RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE") !== null) {
+      // Test-only: simulate a heartbeat write failure to verify slot release
+      cleanup();
+      res.end();
+      return;
+    }
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      cleanup();
+      res.end();
+    }
   }, pingMs);
 
   // 30-minute hard timeout
-  const timeoutTimer = setTimeout(() => {
+  timeoutTimer = setTimeout(() => {
     sendEvent("done", { reason: "timeout" });
     cleanup();
     res.end();
   }, RUNTIME_LOG_STREAM_TIMEOUT_MS);
-
-  req.on("close", () => {
-    cleanup();
-  });
 }));
