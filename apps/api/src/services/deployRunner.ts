@@ -397,7 +397,7 @@ export async function runFlyctlDeploy(
 
   const buildTimeoutMs = getDeployBuildTimeoutMs();
   const stallSilenceMs = getDeployStallSilenceMs();
-  const flyArgs = ["deploy", "--remote-only", "--ha=false", "--app", appName, "--yes"];
+  const flyArgs = ["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"];
   // Stall check interval: fast in tests (SSC_TEST=1), 1 s in production.
   const stallCheckMs = process.env.SSC_TEST === "1" ? 50 : 1_000;
 
