@@ -46,10 +46,11 @@ Run from the repo root.
    unset LOG_INGEST_TOKEN
    ```
 
-4. Deploy:
+4. Deploy. Run it from `infra/log-shipper/`: fly resolves `[[files]] local_path` from the
+   current directory, not from the config file's directory.
 
    ```
-   fly deploy --config infra/log-shipper/fly.toml --app utir-log-shipper-staging
+   cd infra/log-shipper && fly deploy --config fly.toml --app utir-log-shipper-staging
    ```
 
 5. Verify: `fly logs --app utir-log-shipper-staging` should show Vector starting

@@ -1,7 +1,7 @@
 app = "utir-log-shipper"
 
 [build]
-  image = "REPLACE_WITH_PINNED_DIGEST"
+  image = "ghcr.io/superfly/fly-log-shipper@sha256:844d084753fa29f2f45e3fa37711615793816859929727fb4f01a11c62a3c642"
 
 # No [http_service] or [[services]] — this machine has no public ports.
 
