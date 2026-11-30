@@ -2071,4 +2071,140 @@ describe("LogsSection", () => {
     fireEvent.click(screen.getByRole("tab", { name: /build/i }));
     expect(screen.getByText(/no deployments yet/i)).toBeDefined();
   });
+
+  it("429 response shows 'Too many open log views' error message", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        return Promise.resolve(new Response(JSON.stringify({ error: "too_many_streams" }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await waitFor(() => {
+      expect(screen.queryByText(/too many open log views/i)).not.toBeNull();
+    }, { timeout: 2000 });
+  });
+
+  it("reconnect uses backoff delay, not immediate retry (RL-web-M2 killer)", async () => {
+    vi.useFakeTimers();
+    const connectTimes: number[] = [];
+
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        connectTimes.push(Date.now());
+        return Promise.resolve(new Response(JSON.stringify({ error: "too_many_streams" }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+
+    // Let the initial fetch resolve
+    await act(async () => { await Promise.resolve(); });
+    expect(connectTimes).toHaveLength(1);
+
+    // No immediate retry — still 1 connect after microtasks
+    await act(async () => { await Promise.resolve(); });
+    expect(connectTimes).toHaveLength(1);
+
+    // Advance past first backoff (1s + up to 1s jitter → ≤ 2s)
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+    expect(connectTimes.length).toBeGreaterThanOrEqual(2);
+
+    // First delay ≥ 1s
+    expect(connectTimes[1] - connectTimes[0]).toBeGreaterThanOrEqual(1_000);
+
+    vi.useRealTimers();
+  });
+
+  it("unmount aborts active stream (RL-web-M1 killer)", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        if (opts?.signal) signals.push(opts.signal as AbortSignal);
+        const stream = new ReadableStream({ start() {} });
+        return Promise.resolve(new Response(stream, { status: 200 }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    const { unmount } = render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    expect(signals.length).toBeGreaterThanOrEqual(1);
+    expect(signals[0].aborted).toBe(false);
+
+    unmount();
+    expect(signals[0].aborted).toBe(true);
+  });
+
+  it("hidden tab aborts stream (RL-web-M3 killer)", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        if (opts?.signal) signals.push(opts.signal as AbortSignal);
+        const stream = new ReadableStream({ start() {} });
+        return Promise.resolve(new Response(stream, { status: 200 }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    expect(signals.length).toBeGreaterThanOrEqual(1);
+    expect(signals[0].aborted).toBe(false);
+
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(signals[0].aborted).toBe(true);
+
+    // Restore
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+  });
+
+  it("visible tab reconnects after hidden", async () => {
+    const fetchSpy = vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const stream = new ReadableStream({ start() {} });
+        return Promise.resolve(new Response(stream, { status: 200 }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+    const callsBeforeHide = fetchSpy.mock.calls.filter(
+      (c: unknown[]) => typeof c[0] === "string" && (c[0] as string).includes("/runtime-logs/stream"),
+    ).length;
+
+    // Hide tab
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+
+    // Show tab → triggers reconnect
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+
+    const callsAfterShow = fetchSpy.mock.calls.filter(
+      (c: unknown[]) => typeof c[0] === "string" && (c[0] as string).includes("/runtime-logs/stream"),
+    ).length;
+    expect(callsAfterShow).toBeGreaterThan(callsBeforeHide);
+
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+  });
 });

@@ -1383,6 +1383,28 @@ app.post("/test/set-stream-max-concurrent", (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /test/set-backfill-delay-ms { ms: number | null } — slows backfill to race against eviction (TDZ regression)
+app.post("/test/set-backfill-delay-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-heartbeat-fail { fail: boolean } — makes next heartbeat act as if write failed
+app.post("/test/set-stream-heartbeat-fail", (req, res) => {
+  const { fail } = req.body as { fail?: boolean };
+  if (fail) {
+    process.env.RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE = "1";
+  } else {
+    delete process.env.RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE;
+  }
+  res.json({ ok: true });
+});
+
 // POST /test/set-rate-limit-max-lines { max: number | null } — configures rate limit for tests
 app.post("/test/set-rate-limit-max-lines", (req, res) => {
   const { max } = req.body as { max?: number | null };

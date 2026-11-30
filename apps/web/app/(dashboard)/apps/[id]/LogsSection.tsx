@@ -89,6 +89,7 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   // These refs are only accessed in callbacks/effects, never during render
@@ -96,13 +97,35 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const pausedRef = useRef(false);
   const pendingRef = useRef<RuntimeLogEntry[]>([]);
   const connectRef = useRef<(() => Promise<void>) | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const backoffMsRef = useRef(1_000);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamOpenAtRef = useRef<number | null>(null);
 
   // Sync paused state to ref (effect runs after render, not during)
   useEffect(() => {
     pausedRef.current = paused;
   });
 
+  function scheduleReconnect(): void {
+    const jitter = Math.floor(Math.random() * 1_000);
+    const delay = backoffMsRef.current + jitter;
+    backoffMsRef.current = Math.min(backoffMsRef.current * 2, 30_000);
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void connectRef.current?.();
+    }, delay);
+  }
+
   const connect = useCallback(async () => {
+    // Clear any pending reconnect timer
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    // Abort any existing connection
+    abortRef.current?.abort();
+
     const token = await getToken().catch(() => null);
     if (!token) return;
 
@@ -112,18 +135,26 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     const url = `${API_URL}/v1/apps/${appId}/runtime-logs/stream${afterParam}`;
 
     const ctrl = new AbortController();
+    abortRef.current = ctrl;
 
     fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal: ctrl.signal,
     }).then(async (res) => {
-      if (!res.ok || !res.body) {
+      if (res.status === 429) {
+        setErrorMsg("Too many open log views. Close other tabs showing logs.");
         setStatus("reconnecting");
-        setTimeout(() => { void connectRef.current?.(); }, 3_000);
+        scheduleReconnect();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        scheduleReconnect();
         return;
       }
 
       setStatus("live");
+      setErrorMsg(null);
+      streamOpenAtRef.current = Date.now();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -171,12 +202,14 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         }
       }
 
+      // Stream ended: reset backoff if it was open long enough
+      const openMs = Date.now() - (streamOpenAtRef.current ?? 0);
+      if (openMs >= 60_000) backoffMsRef.current = 1_000;
       setStatus("reconnecting");
-      setTimeout(() => { void connectRef.current?.(); }, 2_000);
+      scheduleReconnect();
     }).catch((err: unknown) => {
       if ((err as { name?: string }).name === "AbortError") return;
-      setStatus("reconnecting");
-      setTimeout(() => { void connectRef.current?.(); }, 3_000);
+      scheduleReconnect();
     });
 
   }, [appId, getToken]);
@@ -186,8 +219,38 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     connectRef.current = connect;
   }, [connect]);
 
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { void connect(); }, [connect]);
+  // Connect on mount/appId change; abort and cancel timer on cleanup
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void connect();
+    return () => {
+      if (reconnectTimerRef.current !== null) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [connect]);
+
+  // Abort stream when tab is hidden; reconnect when visible again
+  useEffect(() => {
+    function onVisibility() {
+      if (document.hidden) {
+        if (reconnectTimerRef.current !== null) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setStatus("idle");
+      } else {
+        void connect();
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [connect]);
 
   // Auto-scroll to bottom when new lines arrive (unless paused)
   useEffect(() => {
@@ -324,6 +387,9 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
       >
         {olderError && (
           <p role="alert" style={{ margin: "0 0 4px", color: "var(--red)", fontSize: "12px" }}>{olderError}</p>
+        )}
+        {errorMsg && (
+          <p role="alert" style={{ margin: "0 0 4px", color: "var(--red)", fontSize: "12px" }}>{errorMsg}</p>
         )}
         {lines.length === 0 && status !== "reconnecting" && status !== "idle" && (
           <p style={{ margin: 0, color: "var(--fg-3)" }}>No runtime logs yet.</p>
