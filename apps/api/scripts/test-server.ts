@@ -602,6 +602,8 @@ app.post("/test/set-flyctl-mode", (req, res) => {
   } else if (mode === "stall") {
     // Prints a few lines, writes PID, then sleeps forever.
     // SR tests: used for "stall twice → fail" and "hard cap" scenarios.
+    // "Building image with Docker" matches isBuildStartLine() so the stall watcher
+    // is armed and fires when the subsequent sleep produces no output.
     try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
     const stallScript = `#!/bin/sh
 echo "$@" > ${_flyctlArgvFile}
@@ -610,7 +612,7 @@ if [ "$1" = "secrets" ]; then
   cat > ${_flyctlStdinFile}
   exit 0
 fi
-echo "==> Building image"
+echo "==> Building image with Docker"
 echo "==> Pushing image layers"
 echo $$ > ${_flyctlPidFile}
 sleep 999
@@ -632,7 +634,7 @@ fi
 if [ -f ${_stallDoneFile} ]; then
   exit 0
 fi
-echo "==> Building image"
+echo "==> Building image with Docker"
 echo "==> Pushing image layers"
 echo $$ > ${_flyctlPidFile}
 touch ${_stallDoneFile}
@@ -640,6 +642,23 @@ sleep 999
 exit 1
 `;
     fs.writeFileSync(_fakeFlyctlBin, stallOnceScript, { mode: 0o755 });
+  } else if (mode === "silent_then_success") {
+    // Silent for 2 s (no output at all), then prints a build start line and exits 0.
+    // SR-5: verifies the stall watcher is NOT armed during the silent pre-build phase.
+    // With the fix (arm after build output), the 2 s silence does not trigger a stall.
+    // SR-M3 mutation (arm from spawn) makes the stall fire during the silence → fail.
+    const silentScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+sleep 2
+echo "==> Building image with Docker"
+exit 0
+`;
+    fs.writeFileSync(_fakeFlyctlBin, silentScript, { mode: 0o755 });
   } else {
     writeFlyctlScript(0);
   }

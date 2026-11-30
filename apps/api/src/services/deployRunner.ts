@@ -367,7 +367,8 @@ async function cloneRepo(githubUrl: string, deploymentId: string): Promise<strin
 
 /**
  * Scans already-scrubbed outputLines for the most actionable build-failure line.
- * Priority: "npm ERR!" > TypeScript error > "Error:" > "ERR_" > "failed to solve" > "ERROR".
+ * Priority: "npm ERR!" > TypeScript error > "Error:" > "ERR_" > "failed to solve" >
+ *   "remote builder" > "WireGuard" > "ERROR".
  * Returns the first matching line trimmed to 200 chars, or null if no pattern matches
  * (caller falls back to its own message).
  */
@@ -378,6 +379,8 @@ export function extractBuildFailureLine(lines: string[]): string | null {
     /Error:/,
     /ERR_/,
     /failed to solve/i,
+    /remote builder/i,
+    /WireGuard/i,
     /ERROR/,
   ];
   for (const pat of patterns) {
@@ -385,6 +388,23 @@ export function extractBuildFailureLine(lines: string[]): string | null {
     if (hit) return hit.trim().slice(0, 200);
   }
   return null;
+}
+
+/**
+ * Returns true when a scrubbed flyctl output line signals that the actual
+ * Docker/image build has begun.  The stall watcher is only armed after one
+ * such line is seen, so a slow builder wake-up (silent before first build
+ * output) is not misclassified as a stall.
+ *
+ * Patterns match real flyctl / BuildKit output:
+ *   "#1 [internal] load build definition…"  (BuildKit step)
+ *   "==> Building image with Docker"
+ *   "==> Pushing image layers"
+ */
+export function isBuildStartLine(line: string): boolean {
+  if (line.startsWith("#")) return true;
+  const lc = line.toLowerCase();
+  return lc.includes("building image with") || lc.includes("pushing layer");
 }
 
 // Exported for unit testing (fake flyctl binary on PATH).
@@ -428,6 +448,9 @@ export async function runFlyctlDeploy(
 
       let lastOutputAt = Date.now();
       let _resolved = false;
+      // True once a line matching isBuildStartLine() is seen.  The stall watcher
+      // returns early until then — a silent builder wake-up is not a stall.
+      let buildOutputStarted = false;
 
       // Declare first so each timer can clear the other.
       let buildTimer!: ReturnType<typeof setTimeout>;
@@ -435,6 +458,7 @@ export async function runFlyctlDeploy(
 
       stallWatcher = setInterval(() => {
         if (_resolved) return;
+        if (!buildOutputStarted) return; // silent pre-build — not a stall yet
         if (Date.now() - lastOutputAt < stallSilenceMs) return;
         _resolved = true;
         clearInterval(stallWatcher);
@@ -468,6 +492,9 @@ export async function runFlyctlDeploy(
           const scrubbed = scrubSecrets(line);
           outputLines.push(scrubbed);
           log(deploymentId, scrubbed);
+          if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
+            buildOutputStarted = true;
+          }
         }
         lastOutputAt = Date.now();
       };
