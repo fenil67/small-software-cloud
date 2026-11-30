@@ -17333,6 +17333,641 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  // SR: Stall detection and retry logic
+  //
+  // Uses real deployRunner with the stall / stall_once fake flyctl modes and a
+  // short DEPLOY_STALL_SILENCE_MS (600 ms) so tests complete in a few seconds.
+  //
+  // SR-1: stall_once → deployment succeeds after one retry; flyctl spawned twice;
+  //        first process group killed; SSE has the "stalled" retry log line.
+  // SR-2: stall twice → deployment fails; stage=timeout; "did not respond";
+  //        destroyFlyApp called (first deploy).
+  // SR-3: normal failure (exit 1) → deployment fails; flyctl spawned exactly once,
+  //        no retry; stage=deploy.
+  // SR-4: hard cap fires before stall timeout → deployment fails; stage=timeout;
+  //        flyctl spawned exactly once.
+  // ════════════════════════════════════════════════════════════════════════════
+  section("SR: Stall detection and retry logic");
+  {
+    type SrFlyCall = { fn: string; arg: string; body?: Record<string, unknown> };
+    const getSrFlyLog = async (): Promise<SrFlyCall[]> =>
+      ((await request("GET", "/test/fly-call-log")).body as { calls?: SrFlyCall[] }).calls ?? [];
+    const resetSrFlyLog = () => request("POST", "/test/reset-fly-call-log");
+    const resetSpawnLog = () => request("POST", "/test/reset-flyctl-spawn-log");
+    const getSpawnCount = async (): Promise<number> =>
+      ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+
+    // Fresh org + API key for all SR sub-tests
+    const { rows: srOrgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_sr','SR Org','sr-org') RETURNING id",
+    );
+    const srOrgId = srOrgRows[0].id;
+    const { fullKey: srKey, keyPrefix: srKP, keyHash: srKH } = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+       VALUES ($1,'sr-key',$2,$3,'{read,deploy,manage}')`,
+      [srOrgId, srKP, srKH],
+    );
+
+    // Minimal valid zip shared across all SR deploys
+    const srZip = await buildZip({
+      "package.json": JSON.stringify({
+        name: "sr-test-app",
+        version: "1.0.0",
+        scripts: { start: "node index.js" },
+      }),
+      "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+    });
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+
+    // ── SR-1: stall_once → success after retry ──────────────────────────────
+    {
+      console.log(DIM("\n  SR-1: stall_once → deployment succeeds after retry"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+      await resetSpawnLog();
+      await resetSrFlyLog();
+
+      const sr1Form = new FormData();
+      sr1Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr1Form.append("app_name", "sr1-app");
+      const sr1Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr1Form,
+      });
+      sr1Intake.status === 202
+        ? ok("SR-1: intake accepted (202)")
+        : fail("SR-1: intake should 202", `got ${sr1Intake.status} ${JSON.stringify(sr1Intake.body)}`);
+
+      const { deployment_id: sr1DepId } = sr1Intake.body as Record<string, string>;
+
+      // Open SSE stream before the stall fires
+      const sr1StreamPromise = streamRequest(
+        `/v1/deployments/${sr1DepId}/stream`,
+        authHeaders(srKey),
+      );
+
+      // Poll for PID written by the stalling flyctl (up to 4 s)
+      let sr1Pid: number | null = null;
+      const sr1PidDeadline = Date.now() + 4000;
+      while (sr1Pid === null && Date.now() < sr1PidDeadline) {
+        const pr = await request("GET", "/test/flyctl-hang-pid");
+        sr1Pid = (pr.body as { pid?: number | null }).pid ?? null;
+        if (sr1Pid === null) await new Promise<void>((r) => setTimeout(r, 100));
+      }
+      sr1Pid !== null
+        ? ok("SR-1: stalling flyctl wrote PID file")
+        : fail("SR-1: stalling flyctl never wrote PID file");
+
+      // Wait for stream to close (stall → retry → success)
+      const sr1Events = await sr1StreamPromise;
+      const sr1Parsed = sr1Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE must contain the retry log line
+      sr1Parsed.some((e) => e.type === "log" && typeof e.message === "string" && (e.message as string).includes("stalled"))
+        ? ok("SR-1: SSE has 'stalled' retry log line")
+        : fail("SR-1: SSE missing retry log line", JSON.stringify(sr1Parsed.filter((e) => e.type === "log").slice(-6)));
+
+      // Deployment should succeed
+      const sr1Poll = await pollDeployment(sr1DepId, srKey, 8000);
+      sr1Poll.status === "success"
+        ? ok("SR-1: deployment=success after stall_once retry")
+        : fail("SR-1: expected status=success", sr1Poll.status);
+
+      // flyctl spawned exactly twice
+      const sr1Count = await getSpawnCount();
+      sr1Count === 2
+        ? ok("SR-1: flyctl spawned exactly twice")
+        : fail("SR-1: expected spawn count=2", String(sr1Count));
+
+      // First process group must be dead (SIGINT was sent in stall watcher)
+      if (sr1Pid !== null) {
+        let sr1PidAlive = true;
+        const sr1KillDeadline = Date.now() + 500;
+        while (sr1PidAlive && Date.now() < sr1KillDeadline) {
+          const ar = await request("GET", `/test/is-pid-alive/${sr1Pid}`);
+          sr1PidAlive = (ar.body as { alive?: boolean }).alive ?? true;
+          if (sr1PidAlive) await new Promise<void>((r) => setTimeout(r, 50));
+        }
+        !sr1PidAlive
+          ? ok("SR-1: first flyctl process group killed after stall")
+          : fail("SR-1: first flyctl still alive — SIGINT did not reach process group");
+      }
+    }
+
+    // ── SR-2: stall twice → fail stage=timeout, destroyFlyApp called ─────────
+    {
+      console.log(DIM("\n  SR-2: stall twice → fail stage=timeout, destroyFlyApp called"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall" } });
+      await resetSpawnLog();
+      await resetSrFlyLog();
+
+      const sr2Form = new FormData();
+      sr2Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr2Form.append("app_name", "sr2-app");
+      const sr2Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr2Form,
+      });
+      sr2Intake.status === 202
+        ? ok("SR-2: intake accepted (202)")
+        : fail("SR-2: intake should 202", `got ${sr2Intake.status} ${JSON.stringify(sr2Intake.body)}`);
+
+      const { deployment_id: sr2DepId, app_id: sr2AppId } = sr2Intake.body as Record<string, string>;
+
+      // Stream closes on failure
+      const sr2Events = await streamRequest(`/v1/deployments/${sr2DepId}/stream`, authHeaders(srKey));
+      const sr2Parsed = sr2Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE error event with stage=timeout
+      sr2Parsed.some((e) => e.type === "error" && e.stage === "timeout")
+        ? ok("SR-2: SSE has error event with stage=timeout")
+        : fail("SR-2: SSE missing timeout error event", JSON.stringify(sr2Parsed.slice(-4)));
+
+      // failure_message contains "did not respond"
+      const sr2ErrEvt = sr2Parsed.find((e) => e.type === "error" && e.stage === "timeout");
+      (sr2ErrEvt?.message as string | undefined ?? "").includes("did not respond")
+        ? ok("SR-2: SSE error message contains 'did not respond'")
+        : fail("SR-2: unexpected SSE error message", String(sr2ErrEvt?.message));
+
+      // DB
+      const sr2Poll = await pollDeployment(sr2DepId, srKey, 8000);
+      sr2Poll.status === "failed"
+        ? ok("SR-2: deployment=failed")
+        : fail("SR-2: expected status=failed", sr2Poll.status);
+      sr2Poll.failure_stage === "timeout"
+        ? ok("SR-2: failure_stage=timeout")
+        : fail("SR-2: expected failure_stage=timeout", String(sr2Poll.failure_stage));
+      (sr2Poll.failure_message ?? "").includes("did not respond")
+        ? ok("SR-2: failure_message contains 'did not respond'")
+        : fail("SR-2: unexpected failure_message in DB", String(sr2Poll.failure_message));
+
+      // flyctl spawned exactly twice (both stalled)
+      const sr2Count = await getSpawnCount();
+      sr2Count === 2
+        ? ok("SR-2: flyctl spawned exactly twice (both stalled)")
+        : fail("SR-2: expected spawn count=2", String(sr2Count));
+
+      // destroyFlyApp called — this was a first deploy
+      await new Promise<void>((r) => setTimeout(r, 600));
+      const sr2Log = await getSrFlyLog();
+      sr2Log.some((c) => c.fn === "destroyFlyApp")
+        ? ok("SR-2: destroyFlyApp called — first-deploy Fly app cleaned up after double stall")
+        : fail("SR-2: destroyFlyApp not called", JSON.stringify(sr2Log.map((c) => c.fn)));
+
+      // fly_app_id cleared in DB
+      const { rows: sr2AppRows } = await pool.query<{ fly_app_id: string | null }>(
+        "SELECT fly_app_id FROM apps WHERE id=$1", [sr2AppId],
+      );
+      sr2AppRows[0]?.fly_app_id === null
+        ? ok("SR-2: fly_app_id=NULL after double-stall first deploy")
+        : fail("SR-2: fly_app_id should be NULL", sr2AppRows[0]?.fly_app_id ?? "");
+    }
+
+    // ── SR-3: normal failure → spawned once, no retry ─────────────────────────
+    {
+      console.log(DIM("\n  SR-3: normal failure → spawned once, no retry"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+      await resetSpawnLog();
+
+      const sr3Form = new FormData();
+      sr3Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr3Form.append("app_name", "sr3-app");
+      const sr3Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr3Form,
+      });
+      sr3Intake.status === 202
+        ? ok("SR-3: intake accepted (202)")
+        : fail("SR-3: intake should 202", `got ${sr3Intake.status} ${JSON.stringify(sr3Intake.body)}`);
+
+      const { deployment_id: sr3DepId } = sr3Intake.body as Record<string, string>;
+
+      // Stream closes on failure
+      await streamRequest(`/v1/deployments/${sr3DepId}/stream`, authHeaders(srKey));
+
+      // failure_stage should be "deploy" (not retried → not "timeout")
+      const sr3Poll = await pollDeployment(sr3DepId, srKey, 5000);
+      sr3Poll.status === "failed"
+        ? ok("SR-3: deployment=failed on normal failure")
+        : fail("SR-3: expected status=failed", sr3Poll.status);
+      sr3Poll.failure_stage === "deploy"
+        ? ok("SR-3: failure_stage=deploy (not timeout — no retry)")
+        : fail("SR-3: expected failure_stage=deploy", String(sr3Poll.failure_stage));
+
+      // flyctl spawned exactly once
+      const sr3Count = await getSpawnCount();
+      sr3Count === 1
+        ? ok("SR-3: flyctl spawned exactly once — no retry on normal failure")
+        : fail("SR-3: expected spawn count=1", String(sr3Count));
+    }
+
+    // ── SR-4: hard cap fires before stall timeout ──────────────────────────────
+    {
+      console.log(DIM("\n  SR-4: hard cap fires before stall timeout"));
+
+      // stallSilenceMs=10 000 ms (long), hardCapMs=800 ms (fires well before stall)
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 10000, buildMs: 20000, hardCapMs: 800 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall" } });
+      await resetSpawnLog();
+
+      const sr4Form = new FormData();
+      sr4Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr4Form.append("app_name", "sr4-app");
+      const sr4Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr4Form,
+      });
+      sr4Intake.status === 202
+        ? ok("SR-4: intake accepted (202)")
+        : fail("SR-4: intake should 202", `got ${sr4Intake.status} ${JSON.stringify(sr4Intake.body)}`);
+
+      const { deployment_id: sr4DepId } = sr4Intake.body as Record<string, string>;
+
+      // Stream closes when hard cap fires
+      const sr4Events = await streamRequest(`/v1/deployments/${sr4DepId}/stream`, authHeaders(srKey));
+      const sr4Parsed = sr4Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE error stage=timeout
+      sr4Parsed.some((e) => e.type === "error" && e.stage === "timeout")
+        ? ok("SR-4: SSE has error stage=timeout from hard cap")
+        : fail("SR-4: SSE missing timeout event", JSON.stringify(sr4Parsed.slice(-4)));
+
+      // DB: failed / timeout
+      const sr4Poll = await pollDeployment(sr4DepId, srKey, 5000);
+      sr4Poll.status === "failed"
+        ? ok("SR-4: deployment=failed from hard cap")
+        : fail("SR-4: expected status=failed", sr4Poll.status);
+      sr4Poll.failure_stage === "timeout"
+        ? ok("SR-4: failure_stage=timeout from hard cap")
+        : fail("SR-4: expected failure_stage=timeout", String(sr4Poll.failure_stage));
+
+      // flyctl spawned exactly once — hard cap prevented retry
+      const sr4Count = await getSpawnCount();
+      sr4Count === 1
+        ? ok("SR-4: flyctl spawned exactly once — hard cap prevented retry")
+        : fail("SR-4: expected spawn count=1", String(sr4Count));
+    }
+
+    // Cleanup
+    await pool.query("DELETE FROM orgs WHERE id=$1", [srOrgId]);
+  }
+
+  // ── SR-M1 (.bak mutation): remove retry → SR-1 stall-then-success fails ───
+  // Mutate deployRunner.ts to throw immediately on the first stall instead of
+  // retrying.  With stall_once mode, the deployment will fail (stage=timeout)
+  // instead of succeeding, and flyctl will only be spawned once.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    // Remove the retry block — replace it with an immediate throw
+    // Replace only the retry call+check — the existing throw on the next line stays,
+    // so the deployment fails with stage=timeout immediately on the first stall.
+    const ORIGINAL_RETRY =
+      `  const retryResult = await runOnce();\n` +
+      `  if (retryResult === "success") return;`;
+    const MUTATED_RETRY = `  // MUTATED \u2014 retry removed`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_RETRY, MUTATED_RETRY);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm1OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm1','SRM1 Org','srm1-org') RETURNING id",
+        );
+        const srm1OrgId = srm1OrgRows[0].id;
+        const { fullKey: srm1Key, keyPrefix: srm1KP, keyHash: srm1KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm1-key',$2,$3,'{read,deploy,manage}')`,
+          [srm1OrgId, srm1KP, srm1KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm1Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm1-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm1Form = new FormData();
+        srm1Form.append("code", srm1Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm1Form.append("app_name", "srm1-app");
+        const srm1Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm1Key), formData: srm1Form,
+        });
+        const { deployment_id: srm1DepId } = srm1Intake.body as Record<string, string>;
+
+        // Stream closes after the (now immediate) stall fail
+        await streamRequest(`/v1/deployments/${srm1DepId}/stream`, authHeaders(srm1Key));
+
+        // Spawn count should be 1 (no retry attempted)
+        const srm1Count = ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+        const srm1Poll = await pollDeployment(srm1DepId, srm1Key, 5000);
+
+        (srm1Poll.status === "failed" && srm1Count === 1)
+          ? ok('SR-M1 (.bak): no retry → spawn count=1 and deployment=failed → "SR-1: flyctl spawned exactly twice" FAILS — mutation killed')
+          : fail("SR-M1 (.bak): unexpected state — expected failed+count=1",
+              `status=${srm1Poll.status} spawnCount=${srm1Count}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm1OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M2 (.bak mutation): retry on every failure → SR-3 no-retry fails ───
+  // Mutate the close handler in runOnce() to resolve("stalled") on any non-zero
+  // exit, not just reject with DeployError.  mode=failure (exit 1) will then
+  // trigger a retry, making flyctl spawn twice instead of once.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_REJECT =
+      `          const failureLine = extractBuildFailureLine(outputLines);\n` +
+      `          const detail = failureLine ?? \`Last output:\\n\${outputLines.slice(-20).join("\\n")}\`;\n` +
+      `          reject(new DeployError("deploy", \`Build or deploy failed. \${detail}\`));\n` +
+      `          return;`;
+    const MUTATED_REJECT =
+      `          resolve("stalled"); // MUTATED \u2014 treat every failure as stall \u2192 retry on every failure\n` +
+      `          return;`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_REJECT, MUTATED_REJECT);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M2 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm2OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm2','SRM2 Org','srm2-org') RETURNING id",
+        );
+        const srm2OrgId = srm2OrgRows[0].id;
+        const { fullKey: srm2Key, keyPrefix: srm2KP, keyHash: srm2KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm2-key',$2,$3,'{read,deploy,manage}')`,
+          [srm2OrgId, srm2KP, srm2KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm2Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm2-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm2Form = new FormData();
+        srm2Form.append("code", srm2Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm2Form.append("app_name", "srm2-app");
+        const srm2Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm2Key), formData: srm2Form,
+        });
+        const { deployment_id: srm2DepId } = srm2Intake.body as Record<string, string>;
+
+        // Stream closes after the two "stalled" resolutions → DeployError("timeout")
+        await streamRequest(`/v1/deployments/${srm2DepId}/stream`, authHeaders(srm2Key));
+
+        // With the mutation, failure (exit 1) is treated as a stall → retry → spawn twice
+        const srm2Count = ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+
+        srm2Count >= 2
+          ? ok('SR-M2 (.bak): failure treated as stall → spawn count≥2 → "SR-3: flyctl spawned exactly once" FAILS — mutation killed')
+          : fail("SR-M2 (.bak): unexpected spawn count — mutation may not have applied",
+              `spawnCount=${srm2Count}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm2OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M3 (.bak mutation): skip killing first process → SR-1 PID-dead fails ─
+  // Mutate the stall watcher to remove the SIGINT call.  stall_once mode will
+  // still resolve "stalled" and retry, but the first process group is left alive.
+  // SR-1's "first flyctl process group killed" check then finds the PID alive.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    // Remove the SIGINT call from the stall watcher
+    const ORIGINAL_SIGINT =
+      `          try { process.kill(-pid, "SIGINT"); } catch { /* already dead */ }\n` +
+      `          setTimeout(() => {`;
+    const MUTATED_SIGINT =
+      `          // MUTATED \u2014 skip SIGINT to first process group\n` +
+      `          setTimeout(() => {`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_SIGINT, MUTATED_SIGINT);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M3 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm3OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm3','SRM3 Org','srm3-org') RETURNING id",
+        );
+        const srm3OrgId = srm3OrgRows[0].id;
+        const { fullKey: srm3Key, keyPrefix: srm3KP, keyHash: srm3KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm3-key',$2,$3,'{read,deploy,manage}')`,
+          [srm3OrgId, srm3KP, srm3KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm3Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm3-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm3Form = new FormData();
+        srm3Form.append("code", srm3Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm3Form.append("app_name", "srm3-app");
+        const srm3Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm3Key), formData: srm3Form,
+        });
+        const { deployment_id: srm3DepId } = srm3Intake.body as Record<string, string>;
+
+        // Open stream — will close on success (stall_once: stall → retry → succeed)
+        const srm3StreamPromise = streamRequest(
+          `/v1/deployments/${srm3DepId}/stream`,
+          authHeaders(srm3Key),
+        );
+
+        // Poll for PID from the stalling flyctl
+        let srm3Pid: number | null = null;
+        const srm3PidDeadline = Date.now() + 4000;
+        while (srm3Pid === null && Date.now() < srm3PidDeadline) {
+          const pr = await request("GET", "/test/flyctl-hang-pid");
+          srm3Pid = (pr.body as { pid?: number | null }).pid ?? null;
+          if (srm3Pid === null) await new Promise<void>((r) => setTimeout(r, 100));
+        }
+
+        // Wait for stream to close
+        await srm3StreamPromise;
+
+        if (srm3Pid !== null) {
+          // Brief wait for any async cleanup
+          await new Promise<void>((r) => setTimeout(r, 300));
+          const ar = await request("GET", `/test/is-pid-alive/${srm3Pid}`);
+          const srm3PidAlive = (ar.body as { alive?: boolean }).alive ?? false;
+
+          srm3PidAlive
+            ? ok('SR-M3 (.bak): first PID still alive (SIGINT skipped) → "SR-1: first flyctl process group killed" FAILS — mutation killed')
+            : fail("SR-M3 (.bak): expected PID still alive but it died — mutation not effective or PID reused");
+
+          // Clean up the orphaned process
+          try { process.kill(srm3Pid, "SIGKILL"); } catch { /* already gone */ }
+        } else {
+          fail("SR-M3 (.bak): stalling flyctl never wrote PID file — cannot verify mutation");
+        }
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm3OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   // AU: Admin lists — users, workspaces, apps search/paging
   // ════════════════════════════════════════════════════════════════════════════
   section("AU: Admin lists — users, workspaces, apps search/paging");

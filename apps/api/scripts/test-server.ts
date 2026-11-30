@@ -107,8 +107,10 @@ const _flyctlStdinFile = path.join(_fakeFlyctlDir, "flyctl-stdin");
 // Full calls log — APPENDED on every invocation so argv from every call is visible,
 // not just the last one.  One line per invocation (space-joined args).
 const _flyctlArgvLog = path.join(_fakeFlyctlDir, "flyctl-argv-log");
-// Hang mode: fake flyctl writes its PID here then sleeps forever.
+// Hang/stall mode: fake flyctl writes its PID here then sleeps forever.
 const _flyctlPidFile = path.join(_fakeFlyctlDir, "flyctl-hang-pid");
+// Stall-once mode: created on first stall invocation so the second invocation succeeds.
+const _stallDoneFile = path.join(_fakeFlyctlDir, "flyctl-stall-done");
 
 function writeFlyctlScript(exitCode: number, stdoutCmd?: string, hangMode = false): void {
   // The "secrets" branch always exits 0 — failure modes only apply to other
@@ -597,6 +599,47 @@ app.post("/test/set-flyctl-mode", (req, res) => {
     // Used by DT tests to verify that the build timeout kills the process.
     try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
     writeFlyctlScript(0, undefined, true);
+  } else if (mode === "stall") {
+    // Prints a few lines, writes PID, then sleeps forever.
+    // SR tests: used for "stall twice → fail" and "hard cap" scenarios.
+    try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
+    const stallScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+echo "==> Building image"
+echo "==> Pushing image layers"
+echo $$ > ${_flyctlPidFile}
+sleep 999
+exit 1
+`;
+    fs.writeFileSync(_fakeFlyctlBin, stallScript, { mode: 0o755 });
+  } else if (mode === "stall_once") {
+    // Stalls only on the first deploy call; succeeds on the second.
+    // SR tests: used for "stall then success" scenario.
+    try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
+    try { fs.unlinkSync(_stallDoneFile); } catch { /* not present yet */ }
+    const stallOnceScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+if [ -f ${_stallDoneFile} ]; then
+  exit 0
+fi
+echo "==> Building image"
+echo "==> Pushing image layers"
+echo $$ > ${_flyctlPidFile}
+touch ${_stallDoneFile}
+sleep 999
+exit 1
+`;
+    fs.writeFileSync(_fakeFlyctlBin, stallOnceScript, { mode: 0o755 });
   } else {
     writeFlyctlScript(0);
   }
@@ -640,16 +683,36 @@ app.get("/test/is-pid-alive/:pid", (req, res) => {
   }
 });
 
-// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs? }
-// Sets deploy timeout env vars at runtime so DT tests can use short values
+// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs?, stallSilenceMs? }
+// Sets deploy timeout env vars at runtime so DT/SR tests can use short values
 // without restarting the server.  Resets are the caller's responsibility.
 app.post("/test/set-deploy-timeouts", (req, res) => {
-  const { buildMs, hardCapMs, verifyMs } = req.body as {
-    buildMs?: number; hardCapMs?: number; verifyMs?: number;
+  const { buildMs, hardCapMs, verifyMs, stallSilenceMs } = req.body as {
+    buildMs?: number; hardCapMs?: number; verifyMs?: number; stallSilenceMs?: number;
   };
   if (typeof buildMs === "number") process.env.DEPLOY_BUILD_TIMEOUT_MS = String(buildMs);
   if (typeof hardCapMs === "number") process.env.DEPLOY_HARD_CAP_MS = String(hardCapMs);
   if (typeof verifyMs === "number") process.env.SSC_VERIFY_TIMEOUT_MS = String(verifyMs);
+  if (typeof stallSilenceMs === "number") process.env.DEPLOY_STALL_SILENCE_MS = String(stallSilenceMs);
+  res.json({ ok: true });
+});
+
+// GET /test/flyctl-deploy-spawn-count
+// Returns the number of times the fake flyctl has been invoked with "deploy" as the
+// first arg (counts lines in _flyctlArgvLog that start with "deploy ").
+app.get("/test/flyctl-deploy-spawn-count", (_req, res) => {
+  try {
+    const log = fs.readFileSync(_flyctlArgvLog, "utf8");
+    const count = log.split("\n").filter((l) => l.startsWith("deploy ")).length;
+    res.json({ count });
+  } catch {
+    res.json({ count: 0 });
+  }
+});
+
+// POST /test/reset-flyctl-spawn-log — truncates _flyctlArgvLog to zero bytes.
+app.post("/test/reset-flyctl-spawn-log", (_req, res) => {
+  try { fs.writeFileSync(_flyctlArgvLog, "", "utf8"); } catch { /* ignore */ }
   res.json({ ok: true });
 });
 
