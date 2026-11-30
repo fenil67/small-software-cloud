@@ -247,7 +247,7 @@ export function _resetStreamConnectionsForTest(): void {
 }
 
 // GET /v1/apps/:id/runtime-logs
-// Cursor-based, newest first. ?before=<id>&limit=<n>
+// Cursor-based, newest first. ?before=<id>&limit=<n>&include_platform=1
 appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
   const orgId = await getOrgId(req);
   if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
@@ -267,6 +267,17 @@ appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (re
     RUNTIME_LOG_MAX_LIMIT,
   );
 
+  const includePlatform = req.query.include_platform === "1";
+
+  const params: unknown[] = [req.params.id, limit];
+  let extraClauses = "";
+  if (before !== null) {
+    extraClauses += ` AND id < $${params.push(before)}`;
+  }
+  if (!includePlatform) {
+    extraClauses += ` AND source = $${params.push("app")}`;
+  }
+
   const { rows } = await pool.query<{
     id: string;
     ts: string;
@@ -274,14 +285,15 @@ appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (re
     region: string | null;
     level: string | null;
     line: string;
+    source: string;
   }>(
-    `SELECT id::text, ts, instance, region, level, line
+    `SELECT id::text, ts, instance, region, level, line, source
      FROM app_runtime_logs
      WHERE app_id = $1
-       ${before !== null ? "AND id < $3" : ""}
-     ORDER BY id DESC
+       ${extraClauses}
+     ORDER BY ts DESC, id DESC
      LIMIT $2`,
-    before !== null ? [req.params.id, limit, before] : [req.params.id, limit],
+    params,
   );
 
   // next_before is the id of the oldest row in this page (for the next cursor)
@@ -291,7 +303,7 @@ appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (re
 }));
 
 // GET /v1/apps/:id/runtime-logs/stream
-// SSE tail. ?after=<id> to skip backfill rows already seen.
+// SSE tail. ?after=<id> to skip backfill rows already seen. ?include_platform=1 for platform lines.
 appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
   const orgId = await getOrgId(req);
   if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
@@ -303,6 +315,7 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
   if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
 
   const appId = req.params.id;
+  const includePlatform = req.query.include_platform === "1";
 
   // Concurrency cap per user/key (test-harness override only — SSC_TEST=1 required)
   const maxConcurrent = testOverride("RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE") ?? RUNTIME_LOG_STREAM_MAX_CONCURRENT;
@@ -406,6 +419,14 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
     if (backfillDelayMs !== null) {
       await new Promise<void>((r) => setTimeout(r, backfillDelayMs));
     }
+    const backfillParams: unknown[] = [appId, RUNTIME_LOG_STREAM_BACKFILL];
+    let backfillExtra = "";
+    if (afterId !== null) {
+      backfillExtra += ` AND id > $${backfillParams.push(afterId)}`;
+    }
+    if (!includePlatform) {
+      backfillExtra += ` AND source = $${backfillParams.push("app")}`;
+    }
     const backfillRows = await pool.query<{
       id: string;
       ts: string;
@@ -413,16 +434,15 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
       region: string | null;
       level: string | null;
       line: string;
+      source: string;
     }>(
-      `SELECT id::text, ts, instance, region, level, line
+      `SELECT id::text, ts, instance, region, level, line, source
        FROM app_runtime_logs
        WHERE app_id = $1
-         ${afterId !== null ? "AND id > $3" : ""}
+         ${backfillExtra}
        ORDER BY id DESC
        LIMIT $2`,
-      afterId !== null
-        ? [appId, RUNTIME_LOG_STREAM_BACKFILL, afterId]
-        : [appId, RUNTIME_LOG_STREAM_BACKFILL],
+      backfillParams,
     );
 
     // Send oldest→newest
@@ -440,6 +460,14 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
   const pollMs = testOverride("RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE") ?? 1_000;
   pollTimer = setInterval(async () => {
     try {
+      const pollParams: unknown[] = [appId];
+      let pollExtra = "";
+      if (highWaterMark !== null) {
+        pollExtra += ` AND id > $${pollParams.push(highWaterMark)}`;
+      }
+      if (!includePlatform) {
+        pollExtra += ` AND source = $${pollParams.push("app")}`;
+      }
       const { rows } = await pool.query<{
         id: string;
         ts: string;
@@ -447,14 +475,15 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
         region: string | null;
         level: string | null;
         line: string;
+        source: string;
       }>(
-        `SELECT id::text, ts, instance, region, level, line
+        `SELECT id::text, ts, instance, region, level, line, source
          FROM app_runtime_logs
          WHERE app_id = $1
-           ${highWaterMark !== null ? "AND id > $2" : ""}
+           ${pollExtra}
          ORDER BY id ASC
          LIMIT 500`,
-        highWaterMark !== null ? [appId, highWaterMark] : [appId],
+        pollParams,
       );
       for (const row of rows) {
         sendEvent("log", row);

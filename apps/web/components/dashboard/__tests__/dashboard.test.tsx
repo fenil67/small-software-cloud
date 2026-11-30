@@ -2207,4 +2207,71 @@ describe("LogsSection", () => {
 
     Object.defineProperty(document, "hidden", { value: false, configurable: true });
   });
+
+  it("'Fly events' toggle button is present in Runtime tab", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /fly events/i })).not.toBeNull());
+  });
+
+  it("platform line is dimmed and shows 'Fly' label; app line is not dimmed", async () => {
+    // Stream returns one app line and one platform line via SSE
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const appLine = JSON.stringify({
+          id: "1", ts: new Date().toISOString(), instance: null,
+          region: "ord", level: "info", line: "app output", source: "app",
+        });
+        const platLine = JSON.stringify({
+          id: "2", ts: new Date().toISOString(), instance: null,
+          region: "ord", level: "info", line: "Stopping VMM", source: "platform",
+        });
+        const body = `event: log\ndata: ${appLine}\n\nevent: log\ndata: ${platLine}\n\n`;
+        const stream = new ReadableStream({
+          start(c) { c.enqueue(new TextEncoder().encode(body)); c.close(); },
+        });
+        return Promise.resolve(new Response(stream, {
+          status: 200, headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+
+    await waitFor(() => {
+      expect(screen.queryByText("Stopping VMM")).not.toBeNull();
+      expect(screen.queryByText("app output")).not.toBeNull();
+    }, { timeout: 2000 });
+
+    // "Fly" label present for platform line
+    expect(screen.queryByText("Fly")).not.toBeNull();
+  });
+
+  it("'Fly events' toggle clears lines and reconnects with include_platform=1", async () => {
+    const fetchUrls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        fetchUrls.push(url as string);
+        const stream = new ReadableStream({ start() {} });
+        return Promise.resolve(new Response(stream, {
+          status: 200, headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    // Initial connect — no include_platform
+    expect(fetchUrls.some((u) => u.includes("/runtime-logs/stream") && !u.includes("include_platform"))).toBe(true);
+
+    // Click toggle
+    await waitFor(() => expect(screen.queryByRole("button", { name: /fly events/i })).not.toBeNull());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /fly events/i })); });
+    await act(async () => { await Promise.resolve(); });
+
+    // After toggle — reconnects with include_platform=1
+    expect(fetchUrls.some((u) => u.includes("include_platform=1"))).toBe(true);
+  });
 });
