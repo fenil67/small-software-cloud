@@ -18383,6 +18383,44 @@ async function main(): Promise<void> {
         : fail("RL-17: expected 200 for suspended app", String(r17g.status));
     }
 
+    // ── RL-18: Vector json-codec batch shape accepted ─────────────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      // Vector HTTP sink with encoding.codec=json sends a JSON array where each
+      // event may include an "event.provider" field not in our ParsedLine schema.
+      // The parser must accept this gracefully (extra fields are ignored).
+      const vectorBatch = [
+        {
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "fly-vm-abc",
+          "fly.region": "iad",
+          "log.level": "info",
+          "message": "hello from vector",
+          "timestamp": new Date().toISOString(),
+          "event.provider": "fly_log_shipper",
+        },
+        {
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "fly-vm-abc",
+          "fly.region": "iad",
+          "log.level": "warn",
+          "message": "second vector event",
+          "timestamp": new Date().toISOString(),
+          "event.provider": "fly_log_shipper",
+        },
+      ];
+      const r18 = await request("POST", "/internal/logs/ingest", {
+        body: vectorBatch,
+        headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+      });
+      const b18 = r18.body as { accepted?: number; dropped?: number; malformed?: number };
+      r18.status === 200 && b18.accepted === 2 && b18.malformed === 0
+        ? ok(`RL-18: Vector json-codec batch accepted (accepted=${b18.accepted})`)
+        : fail("RL-18: Vector batch not accepted", JSON.stringify(b18));
+
+      await request("POST", "/test/reset-ingest-state");
+    }
+
     // ── RL-9: reaper — age-based deletion ────────────────────────────────────
     {
       // Insert a row older than 30 days directly in the DB

@@ -5,6 +5,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { loadConfig } from './config';
 import { SessionStore } from './session';
 import { AccessCache } from './access';
+import { log as proxyLog, logError } from './logger';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -541,7 +542,7 @@ async function handleRequest(
   // Reject any request whose URL doesn't start with /
   if (!rawUrl.startsWith('/')) {
     sendHtml(res, 400, '<h1>400 Bad Request</h1>');
-    log(method, rawUrl, 400, start);
+    accessLog(method, rawUrl, 400, start);
     return;
   }
 
@@ -551,22 +552,22 @@ async function handleRequest(
     // ── Reserved /__ssc/* paths ──────────────────────────────────────────────
     if (pathname === '/__ssc/health') {
       handleHealth(res);
-      log(method, rawUrl, 200, start);
+      accessLog(method, rawUrl, 200, start);
       return;
     }
     if (pathname === '/__ssc/callback' && method === 'GET') {
       await handleCallback(req, res);
-      log(method, rawUrl, res.statusCode, start);
+      accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
     if (pathname === '/__ssc/logout' && method === 'GET') {
       handleLogout(req, res);
-      log(method, rawUrl, res.statusCode, start);
+      accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
     if (pathname.startsWith('/__ssc/')) {
       sendHtml(res, 404, '<h1>404 Not Found</h1>');
-      log(method, rawUrl, 404, start);
+      accessLog(method, rawUrl, 404, start);
       return;
     }
 
@@ -577,7 +578,7 @@ async function handleRequest(
 
     if (!session) {
       handleUnauth(req, res);
-      log(method, rawUrl, res.statusCode, start);
+      accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
 
@@ -590,20 +591,20 @@ async function handleRequest(
       // Expire the cookie
       res.setHeader('Set-Cookie', EXPIRED_COOKIE);
       handleUnauth(req, res);
-      log(method, rawUrl, res.statusCode, start);
+      accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
 
     // ── Forward ──────────────────────────────────────────────────────────────
     forwardRequest(req, res, session.userId, session.email);
     // Status is logged after the response finishes (pipe ends)
-    res.on('finish', () => log(method, rawUrl, res.statusCode, start));
+    res.on('finish', () => accessLog(method, rawUrl, res.statusCode, start));
   } catch (err) {
-    console.error('[proxy] unhandled error:', err);
+    logError(`[proxy] unhandled error: ${String(err)}`);
     if (!res.headersSent) {
       sendHtml(res, 500, '<h1>500 Internal Server Error</h1>');
     }
-    log(method, rawUrl, res.statusCode, start);
+    accessLog(method, rawUrl, res.statusCode, start);
   }
 }
 
@@ -627,7 +628,7 @@ async function handleUpgrade(
         'HTTP/1.1 401 Unauthorized\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
       );
       socket.destroy();
-      log('UPGRADE', rawUrl, 401, start);
+      accessLog('UPGRADE', rawUrl, 401, start);
       return;
     }
 
@@ -638,14 +639,14 @@ async function handleUpgrade(
         'HTTP/1.1 401 Unauthorized\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
       );
       socket.destroy();
-      log('UPGRADE', rawUrl, 401, start);
+      accessLog('UPGRADE', rawUrl, 401, start);
       return;
     }
 
     tunnelWebSocket(req, socket, head, session.userId, session.email);
-    log('UPGRADE', rawUrl, 101, start);
+    accessLog('UPGRADE', rawUrl, 101, start);
   } catch (err) {
-    console.error('[proxy] upgrade error:', err);
+    logError(`[proxy] upgrade error: ${String(err)}`);
     socket.write(
       'HTTP/1.1 500 Internal Server Error\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
     );
@@ -655,19 +656,19 @@ async function handleUpgrade(
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 
-function log(method: string, path: string, status: number, start: number): void {
+function accessLog(method: string, path: string, status: number, start: number): void {
   // Scrub anything that looks like a code or session from the logged path
   const safePath = path
     .replace(/([?&]code=)[^&]*/gi, '$1[redacted]')
     .replace(/([?&]state=)[^&]*/gi, '$1[redacted]');
-  console.log(`[proxy] ${method} ${safePath} ${status} ${Date.now() - start}ms`);
+  proxyLog(`${method} ${safePath} ${status} ${Date.now() - start}ms`);
 }
 
 // ── Server ────────────────────────────────────────────────────────────────────
 
 const server = http.createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
-    console.error('[proxy] fatal handler error:', err);
+    logError(`[proxy] fatal handler error: ${String(err)}`);
     if (!res.headersSent) {
       res.writeHead(500, proxyHeaders());
       res.end();
@@ -677,11 +678,11 @@ const server = http.createServer((req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   handleUpgrade(req, socket as net.Socket, head).catch((err) => {
-    console.error('[proxy] fatal upgrade error:', err);
+    logError(`[proxy] fatal upgrade error: ${String(err)}`);
     (socket as net.Socket).destroy();
   });
 });
 
 server.listen(config.LISTEN_PORT, '0.0.0.0', () => {
-  console.log(`[proxy] listening on :${config.LISTEN_PORT}`);
+  proxyLog(`[proxy] listening on :${config.LISTEN_PORT}`);
 });

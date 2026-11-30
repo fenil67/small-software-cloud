@@ -1,0 +1,13 @@
+[sinks.utir_http]
+type     = "http"
+inputs   = ["log_json"]
+uri      = "${UTIR_INGEST_URL}"
+encoding.codec = "json"
+
+[sinks.utir_http.auth]
+strategy = "bearer"
+token    = "${LOG_INGEST_TOKEN}"
+
+[sinks.utir_http.batch]
+max_bytes     = 1048576
+timeout_secs  = 2
