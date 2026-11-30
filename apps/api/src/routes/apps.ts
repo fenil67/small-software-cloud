@@ -7,6 +7,7 @@ import { asyncHandler } from "../lib/asyncHandler";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
 import { ensureOrg } from "../lib/clerkSync";
 import { ActivityEventType, recordActivityInTx } from "../lib/activityLog";
+import { testOverride } from "../lib/testOverride";
 
 export const appsRouter = Router();
 appsRouter.use(requireAuth);
@@ -213,4 +214,203 @@ appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Reque
   }
 
   res.status(200).json({ deleted: true });
+}));
+
+// ─── Runtime logs ────────────────────────────────────────────────────────────
+
+const RUNTIME_LOG_DEFAULT_LIMIT = 200;
+const RUNTIME_LOG_MAX_LIMIT = 1000;
+const RUNTIME_LOG_STREAM_BACKFILL = 100;
+const RUNTIME_LOG_STREAM_PING_MS = 15_000;
+const RUNTIME_LOG_STREAM_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
+const RUNTIME_LOG_STREAM_MAX_CONCURRENT = 5;
+
+// per-user SSE connection counter: internalUserId|apiKeyId → count
+const _streamConnections = new Map<string, number>();
+
+function _streamKey(req: Request): string {
+  const auth = req.sscAuth!;
+  if (auth.type === "api_key") return `ak:${auth.apiKeyId ?? "unknown"}`;
+  return `u:${auth.clerkUserId ?? "unknown"}`;
+}
+
+/** Exported for test reset. */
+export function _resetStreamConnectionsForTest(): void {
+  _streamConnections.clear();
+}
+
+// GET /v1/apps/:id/runtime-logs
+// Cursor-based, newest first. ?before=<id>&limit=<n>
+appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
+  const orgId = await getOrgId(req);
+  if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
+
+  const appCheck = await pool.query<{ id: string }>(
+    "SELECT id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+    [req.params.id, orgId],
+  );
+  if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
+
+  const beforeRaw = req.query.before;
+  const before = typeof beforeRaw === "string" && /^\d+$/.test(beforeRaw) ? parseInt(beforeRaw, 10) : null;
+
+  const limitRaw = req.query.limit;
+  const limit = Math.min(
+    typeof limitRaw === "string" && /^\d+$/.test(limitRaw) ? parseInt(limitRaw, 10) : RUNTIME_LOG_DEFAULT_LIMIT,
+    RUNTIME_LOG_MAX_LIMIT,
+  );
+
+  const { rows } = await pool.query<{
+    id: string;
+    ts: string;
+    instance: string | null;
+    region: string | null;
+    level: string | null;
+    line: string;
+  }>(
+    `SELECT id::text, ts, instance, region, level, line
+     FROM app_runtime_logs
+     WHERE app_id = $1
+       ${before !== null ? "AND id < $3" : ""}
+     ORDER BY id DESC
+     LIMIT $2`,
+    before !== null ? [req.params.id, limit, before] : [req.params.id, limit],
+  );
+
+  // next_before is the id of the oldest row in this page (for the next cursor)
+  const nextBefore = rows.length === limit ? rows[rows.length - 1]?.id ?? null : null;
+
+  res.json({ logs: rows, next_before: nextBefore });
+}));
+
+// GET /v1/apps/:id/runtime-logs/stream
+// SSE tail. ?after=<id> to skip backfill rows already seen.
+appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
+  const orgId = await getOrgId(req);
+  if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
+
+  const appCheck = await pool.query<{ id: string }>(
+    "SELECT id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+    [req.params.id, orgId],
+  );
+  if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
+
+  const appId = req.params.id;
+
+  // Concurrency cap per user/key (test-harness override only — SSC_TEST=1 required)
+  const maxConcurrent = testOverride("RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE") ?? RUNTIME_LOG_STREAM_MAX_CONCURRENT;
+  const streamKey = _streamKey(req);
+  const current = _streamConnections.get(streamKey) ?? 0;
+  if (current >= maxConcurrent) {
+    res.status(429).json({ error: "too_many_streams" });
+    return;
+  }
+  _streamConnections.set(streamKey, current + 1);
+
+  const afterRaw = req.query.after;
+  const afterId = typeof afterRaw === "string" && /^\d+$/.test(afterRaw) ? parseInt(afterRaw, 10) : null;
+
+  // Backfill: send RUNTIME_LOG_STREAM_BACKFILL most-recent rows (or rows since afterId)
+  let highWaterMark: number | null = afterId;
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  function sendEvent(name: string, data: unknown): void {
+    res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
+  function cleanup(): void {
+    clearInterval(pingTimer);
+    clearInterval(pollTimer);
+    clearTimeout(timeoutTimer);
+    const n = _streamConnections.get(streamKey) ?? 1;
+    if (n <= 1) {
+      _streamConnections.delete(streamKey);
+    } else {
+      _streamConnections.set(streamKey, n - 1);
+    }
+  }
+
+  // Backfill
+  try {
+    const backfillRows = await pool.query<{
+      id: string;
+      ts: string;
+      instance: string | null;
+      region: string | null;
+      level: string | null;
+      line: string;
+    }>(
+      `SELECT id::text, ts, instance, region, level, line
+       FROM app_runtime_logs
+       WHERE app_id = $1
+         ${afterId !== null ? "AND id > $3" : ""}
+       ORDER BY id DESC
+       LIMIT $2`,
+      afterId !== null
+        ? [appId, RUNTIME_LOG_STREAM_BACKFILL, afterId]
+        : [appId, RUNTIME_LOG_STREAM_BACKFILL],
+    );
+
+    // Send oldest→newest
+    const ordered = backfillRows.rows.slice().reverse();
+    for (const row of ordered) {
+      sendEvent("log", row);
+      const rowId = parseInt(row.id, 10);
+      if (highWaterMark === null || rowId > highWaterMark) highWaterMark = rowId;
+    }
+  } catch {
+    // DB error on backfill — still continue tailing
+  }
+
+  // Poll interval (test-harness override only — SSC_TEST=1 required)
+  const pollMs = testOverride("RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE") ?? 1_000;
+  const pollTimer = setInterval(async () => {
+    try {
+      const { rows } = await pool.query<{
+        id: string;
+        ts: string;
+        instance: string | null;
+        region: string | null;
+        level: string | null;
+        line: string;
+      }>(
+        `SELECT id::text, ts, instance, region, level, line
+         FROM app_runtime_logs
+         WHERE app_id = $1
+           ${highWaterMark !== null ? "AND id > $2" : ""}
+         ORDER BY id ASC
+         LIMIT 500`,
+        highWaterMark !== null ? [appId, highWaterMark] : [appId],
+      );
+      for (const row of rows) {
+        sendEvent("log", row);
+        const rowId = parseInt(row.id, 10);
+        if (highWaterMark === null || rowId > highWaterMark) highWaterMark = rowId;
+      }
+    } catch {
+      // DB errors during polling are non-fatal — keep tailing
+    }
+  }, pollMs);
+
+  // Heartbeat interval (test-harness override only — SSC_TEST=1 required)
+  const pingMs = testOverride("RUNTIME_LOG_STREAM_PING_MS_OVERRIDE") ?? RUNTIME_LOG_STREAM_PING_MS;
+  const pingTimer = setInterval(() => {
+    res.write(": ping\n\n");
+  }, pingMs);
+
+  // 30-minute hard timeout
+  const timeoutTimer = setTimeout(() => {
+    sendEvent("done", { reason: "timeout" });
+    cleanup();
+    res.end();
+  }, RUNTIME_LOG_STREAM_TIMEOUT_MS);
+
+  req.on("close", () => {
+    cleanup();
+  });
 }));

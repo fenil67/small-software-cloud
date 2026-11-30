@@ -88,7 +88,7 @@ import { deployStreamRouter } from "../src/routes/deployStream";
 import { intakeRouter } from "../src/routes/intake";
 // apiKeysRouter loaded via require() after requireAuth patch (see below)
 import { authRouter } from "../src/routes/auth";
-import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
+import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapOldRuntimeLogs, reapRuntimeLogsBySize, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
 import { setShuttingDownForTest, activeDeployCount, runGracefulShutdown, pruneFinishedDeploys, registerDeploy, unregisterDeploy } from "../src/lib/shutdown";
 import { runReconcile, ClerkOrgCheck } from "../src/lib/reconcile";
 import { eventBus } from "../src/lib/eventBus";
@@ -479,7 +479,8 @@ flyModule.destroyFlyApp = async (appName: string) => {
 
 // Load routers that depend on requireAuth AFTER the patch above.
 // Must use require() here — import statements are hoisted before this body runs.
-const { appsRouter } = require("../src/routes/apps") as typeof import("../src/routes/apps");
+const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
+const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
 const { proxyRouter } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
@@ -550,6 +551,8 @@ const app = express();
 
 // webhook router MUST be mounted before express.json() to capture raw body
 app.use("/v1/webhooks", webhookRouter);
+// Log ingest MUST be mounted before express.json() — handles its own body accumulation
+app.use("/internal/logs/ingest", logIngestRouter);
 
 app.use(express.json());
 
@@ -1243,6 +1246,89 @@ app.post("/test/run-reap-build-logs", async (_req, res) => {
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }
+});
+
+// POST /test/run-reap-runtime-logs — runs the age-based runtime log reaper
+app.post("/test/run-reap-runtime-logs", async (_req, res) => {
+  try {
+    const deleted = await reapOldRuntimeLogs();
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// POST /test/run-reap-runtime-logs-by-size — runs the per-app 100 MB cap reaper
+app.post("/test/run-reap-runtime-logs-by-size", async (_req, res) => {
+  try {
+    const deleted = await reapRuntimeLogsBySize();
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// POST /test/reset-ingest-state — clears app cache + rate-limit map in logIngest
+app.post("/test/reset-ingest-state", (_req, res) => {
+  _resetIngestStateForTest();
+  _resetStreamConnectionsForTest();
+  res.json({ ok: true });
+});
+
+// POST /test/set-log-ingest-token { token: string | null }
+// Sets or clears LOG_INGEST_TOKEN in this process for RL tests.
+app.post("/test/set-log-ingest-token", (req, res) => {
+  const { token } = req.body as { token?: string | null };
+  if (token === null || token === undefined) {
+    delete process.env.LOG_INGEST_TOKEN;
+  } else {
+    process.env.LOG_INGEST_TOKEN = token;
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-ping-ms { ms: number | null } — configures SSE heartbeat interval for tests
+app.post("/test/set-stream-ping-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_PING_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_PING_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-poll-ms { ms: number | null } — configures SSE poll interval for tests
+app.post("/test/set-stream-poll-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-max-concurrent { max: number | null } — configures SSE concurrent cap for tests
+app.post("/test/set-stream-max-concurrent", (req, res) => {
+  const { max } = req.body as { max?: number | null };
+  if (max === null || max === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE = String(max);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-rate-limit-max-lines { max: number | null } — configures rate limit for tests
+app.post("/test/set-rate-limit-max-lines", (req, res) => {
+  const { max } = req.body as { max?: number | null };
+  if (max === null || max === undefined) {
+    delete process.env.RATE_LIMIT_MAX_LINES_OVERRIDE;
+  } else {
+    process.env.RATE_LIMIT_MAX_LINES_OVERRIDE = String(max);
+  }
+  res.json({ ok: true });
 });
 
 // GET /test/get-sent-emails — returns and clears all emails captured by MemorySender

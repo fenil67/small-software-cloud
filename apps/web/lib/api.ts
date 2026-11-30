@@ -72,3 +72,9 @@ export function isAppEnvVarArray(val: unknown): val is AppEnvVar[] {
     return typeof v.name === "string" && typeof v.updated_at === "string";
   });
 }
+
+export function isRuntimeLogsResponse(val: unknown): val is import("./api-types").RuntimeLogsResponse {
+  if (val === null || typeof val !== "object") return false;
+  const v = val as Record<string, unknown>;
+  return Array.isArray(v.logs) && (v.next_before === null || typeof v.next_before === "string");
+}
