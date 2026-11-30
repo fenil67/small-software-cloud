@@ -90,8 +90,12 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showPlatform, setShowPlatform] = useState(false);
+  const [newLinesCount, setNewLinesCount] = useState(0);
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // true while user is at or within 40 px of the bottom; starts true so initial backfill jumps
+  const atBottomRef = useRef<boolean>(true);
   // These refs are only accessed in callbacks/effects, never during render
   const highWaterRef = useRef<string | null>(null);
   const pausedRef = useRef(false);
@@ -101,6 +105,12 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const backoffMsRef = useRef(1_000);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamOpenAtRef = useRef<number | null>(null);
+  const showPlatformRef = useRef(false);
+
+  // Sync showPlatform to ref so connect() always reads latest value
+  useEffect(() => {
+    showPlatformRef.current = showPlatform;
+  });
 
   // Sync paused state to ref (effect runs after render, not during)
   useEffect(() => {
@@ -131,8 +141,10 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
 
     setStatus("reconnecting");
 
-    const afterParam = highWaterRef.current ? `?after=${highWaterRef.current}` : "";
-    const url = `${API_URL}/v1/apps/${appId}/runtime-logs/stream${afterParam}`;
+    const platformParam = showPlatformRef.current ? "include_platform=1" : "";
+    const afterPart = highWaterRef.current ? `after=${highWaterRef.current}` : "";
+    const qs = [platformParam, afterPart].filter(Boolean).join("&");
+    const url = `${API_URL}/v1/apps/${appId}/runtime-logs/stream${qs ? `?${qs}` : ""}`;
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -189,9 +201,15 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
                 setPendingCount((n) => n + 1);
               } else {
                 setLines((prev) => {
-                  const next = [...prev, entry];
+                  const next = [...prev, entry].sort((a, b) => {
+                    const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+                    return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
+                  });
                   return next.length > 2000 ? next.slice(next.length - 2000) : next;
                 });
+                if (!atBottomRef.current) {
+                  setNewLinesCount((c) => c + 1);
+                }
               }
             } catch { /* ignore malformed */ }
           } else if (eventName === "done") {
@@ -212,7 +230,11 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
       scheduleReconnect();
     });
 
-  }, [appId, getToken]);
+  // showPlatform is not read directly in the callback body (we use showPlatformRef.current
+  // to avoid stale closures), but it must be in deps so the callback re-creates on toggle,
+  // which makes the useEffect([connect]) re-run and open a new stream with the updated param.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appId, getToken, showPlatform]);
 
   // Keep connectRef pointing to latest connect function
   useEffect(() => {
@@ -252,12 +274,30 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [connect]);
 
-  // Auto-scroll to bottom when new lines arrive (unless paused)
+  // Instant scroll to bottom when lines arrive — only when already at bottom; never smooth
   useEffect(() => {
-    if (!paused && bottomRef.current && typeof bottomRef.current.scrollIntoView === "function") {
-      bottomRef.current.scrollIntoView({ behavior: "smooth" });
+    if (paused) return;
+    const el = containerRef.current;
+    if (!el) return;
+    if (atBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [lines, paused]);
+
+  function handleScroll(): void {
+    const el = containerRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+    atBottomRef.current = nearBottom;
+    if (nearBottom) setNewLinesCount(0);
+  }
+
+  function jumpToBottom(): void {
+    const el = containerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    atBottomRef.current = true;
+    setNewLinesCount(0);
+  }
 
   function handlePauseResume() {
     if (paused) {
@@ -265,7 +305,10 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
       pendingRef.current = [];
       setPendingCount(0);
       setLines((prev) => {
-        const next = [...prev, ...pending];
+        const next = [...prev, ...pending].sort((a, b) => {
+          const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+          return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
+        });
         return next.length > 2000 ? next.slice(next.length - 2000) : next;
       });
       setPaused(false);
@@ -282,15 +325,24 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     try {
       const token = await getToken();
       if (!token) { setOlderError("Not authenticated."); return; }
+      const platformQs = showPlatformRef.current ? "&include_platform=1" : "";
       const res = await fetch(
-        `${API_URL}/v1/apps/${appId}/runtime-logs?before=${cursor}&limit=200`,
+        `${API_URL}/v1/apps/${appId}/runtime-logs?before=${cursor}&limit=200${platformQs}`,
         { headers: { Authorization: `Bearer ${token}` } },
       );
       if (!res.ok) { setOlderError("Could not load older logs."); return; }
       const data = await res.json() as { logs?: RuntimeLogEntry[]; next_before?: string | null };
       if (!Array.isArray(data.logs)) { setOlderError("Unexpected response."); return; }
       setNextBefore(data.next_before ?? null);
-      setLines((prev) => [...(data.logs ?? []).slice().reverse(), ...prev]);
+      // API returns newest first; reverse to oldest first, then prepend to current list
+      const older = (data.logs ?? []).slice().reverse();
+      setLines((prev) => {
+        const next = [...older, ...prev].sort((a, b) => {
+          const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+          return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
+        });
+        return next.length > 2000 ? next.slice(next.length - 2000) : next;
+      });
     } catch {
       setOlderError("Could not load older logs.");
     } finally {
@@ -357,6 +409,29 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         )}
         <button
           type="button"
+          onClick={() => {
+            highWaterRef.current = null;
+            atBottomRef.current = true;
+            setNewLinesCount(0);
+            setLines([]);
+            setNextBefore(null);
+            setShowPlatform((v) => !v);
+          }}
+          style={{
+            height: "26px",
+            padding: "0 10px",
+            borderRadius: "6px",
+            border: "1px solid var(--line-strong)",
+            background: showPlatform ? "var(--surface-2, var(--line))" : "transparent",
+            color: showPlatform ? "var(--fg)" : "var(--fg-2)",
+            fontSize: "12px",
+            cursor: "pointer",
+          }}
+        >
+          Fly events
+        </button>
+        <button
+          type="button"
           onClick={handlePauseResume}
           style={{
             height: "26px",
@@ -375,6 +450,9 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
 
       {/* Log output */}
       <div
+        ref={containerRef}
+        data-testid="log-container"
+        onScroll={handleScroll}
         style={{
           flex: 1,
           overflow: "auto",
@@ -383,6 +461,7 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
           fontSize: "12px",
           lineHeight: "1.6",
           color: "var(--fg)",
+          position: "relative",
         }}
       >
         {olderError && (
@@ -394,20 +473,69 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         {lines.length === 0 && status !== "reconnecting" && status !== "idle" && (
           <p style={{ margin: 0, color: "var(--fg-3)" }}>No runtime logs yet.</p>
         )}
-        {lines.map((entry) => (
-          <div key={entry.id} style={{ display: "flex", gap: "8px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-            <span style={{ color: "var(--fg-3)", flexShrink: 0, userSelect: "none" }}>
-              {new Date(entry.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-            </span>
-            {entry.region && (
-              <span style={{ color: "var(--fg-3)", flexShrink: 0, userSelect: "none" }}>
-                [{entry.region}]
-              </span>
-            )}
-            <span>{entry.line}</span>
+        {newLinesCount > 0 && !paused && (
+          <div style={{ position: "sticky", top: 0, display: "flex", justifyContent: "center", pointerEvents: "none", zIndex: 1 }}>
+            <button
+              type="button"
+              data-testid="new-lines-btn"
+              onClick={jumpToBottom}
+              style={{
+                pointerEvents: "auto",
+                height: "24px",
+                padding: "0 10px",
+                borderRadius: "12px",
+                border: "1px solid var(--line-strong)",
+                background: "var(--surface-2, var(--line))",
+                color: "var(--fg-2)",
+                fontSize: "11px",
+                cursor: "pointer",
+              }}
+            >
+              ↓ {newLinesCount} new {newLinesCount === 1 ? "line" : "lines"}
+            </button>
           </div>
-        ))}
-        <div ref={bottomRef} />
+        )}
+        {lines.map((entry) => {
+          const isPlatform = entry.source === "platform";
+          return (
+            <div
+              key={entry.id}
+              style={{
+                display: "flex",
+                gap: "8px",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                opacity: isPlatform ? 0.5 : 1,
+              }}
+            >
+              <span style={{ color: "var(--fg-3)", flexShrink: 0, userSelect: "none" }}>
+                {new Date(entry.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+              </span>
+              {isPlatform && (
+                <span
+                  style={{
+                    color: "var(--fg-3)",
+                    flexShrink: 0,
+                    userSelect: "none",
+                    fontSize: "10px",
+                    border: "1px solid var(--line)",
+                    borderRadius: "3px",
+                    padding: "0 3px",
+                    lineHeight: "1.6",
+                  }}
+                >
+                  Fly
+                </span>
+              )}
+              {entry.region && (
+                <span style={{ color: "var(--fg-3)", flexShrink: 0, userSelect: "none" }}>
+                  [{entry.region}]
+                </span>
+              )}
+              <span>{entry.line}</span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

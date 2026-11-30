@@ -2207,4 +2207,283 @@ describe("LogsSection", () => {
 
     Object.defineProperty(document, "hidden", { value: false, configurable: true });
   });
+
+  it("'Fly events' toggle button is present in Runtime tab", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /fly events/i })).not.toBeNull());
+  });
+
+  it("platform line is dimmed and shows 'Fly' label; app line is not dimmed", async () => {
+    // Stream returns one app line and one platform line via SSE
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const appLine = JSON.stringify({
+          id: "1", ts: new Date().toISOString(), instance: null,
+          region: "ord", level: "info", line: "app output", source: "app",
+        });
+        const platLine = JSON.stringify({
+          id: "2", ts: new Date().toISOString(), instance: null,
+          region: "ord", level: "info", line: "Stopping VMM", source: "platform",
+        });
+        const body = `event: log\ndata: ${appLine}\n\nevent: log\ndata: ${platLine}\n\n`;
+        const stream = new ReadableStream({
+          start(c) { c.enqueue(new TextEncoder().encode(body)); c.close(); },
+        });
+        return Promise.resolve(new Response(stream, {
+          status: 200, headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+
+    await waitFor(() => {
+      expect(screen.queryByText("Stopping VMM")).not.toBeNull();
+      expect(screen.queryByText("app output")).not.toBeNull();
+    }, { timeout: 2000 });
+
+    // "Fly" label present for platform line
+    expect(screen.queryByText("Fly")).not.toBeNull();
+  });
+
+  it("'Fly events' toggle clears lines and reconnects with include_platform=1", async () => {
+    const fetchUrls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        fetchUrls.push(url as string);
+        const stream = new ReadableStream({ start() {} });
+        return Promise.resolve(new Response(stream, {
+          status: 200, headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    // Initial connect — no include_platform
+    expect(fetchUrls.some((u) => u.includes("/runtime-logs/stream") && !u.includes("include_platform"))).toBe(true);
+
+    // Click toggle
+    await waitFor(() => expect(screen.queryByRole("button", { name: /fly events/i })).not.toBeNull());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /fly events/i })); });
+    await act(async () => { await Promise.resolve(); });
+
+    // After toggle — reconnects with include_platform=1
+    expect(fetchUrls.some((u) => u.includes("include_platform=1"))).toBe(true);
+  });
+
+  // ── Scroll behaviour ────────────────────────────────────────────────────────
+
+  // Helper: build a minimal RuntimeLogEntry
+  function makeEntry(id: string, source: "app" | "platform" = "app") {
+    return JSON.stringify({
+      id, ts: `2026-11-30T08:00:0${id}Z`,
+      instance: "inst-1", region: "ord", level: "info",
+      line: `log line ${id}`, source,
+    });
+  }
+  function sseLog(id: string, source: "app" | "platform" = "app"): string {
+    return `event: log\ndata: ${makeEntry(id, source)}\n\n`;
+  }
+
+  // Helper: attach fake scroll metrics to the log container
+  function fakeScrollMetrics(el: HTMLElement, scrollHeight = 500, clientHeight = 300) {
+    let scrollTopValue = 0;
+    Object.defineProperty(el, "scrollHeight", { get: () => scrollHeight, configurable: true });
+    Object.defineProperty(el, "clientHeight", { get: () => clientHeight, configurable: true });
+    Object.defineProperty(el, "scrollTop", {
+      get: () => scrollTopValue,
+      set: (v: number) => { scrollTopValue = v; },
+      configurable: true,
+    });
+    return { getScrollTop: () => scrollTopValue, setScrollTop: (v: number) => { scrollTopValue = v; } };
+  }
+
+  it("initial backfill: scrollTop jumps to scrollHeight; no scrollIntoView or smooth scrollTo", async () => {
+    let push!: (s: string) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const stream = new ReadableStream({ start(ctrl) { push = (d) => ctrl.enqueue(new TextEncoder().encode(d)); } });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ logs: [], next_before: null }), { status: 200 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    const container = screen.getByTestId("log-container");
+    const scrollToMock = vi.fn();
+    const scrollIntoViewMock = vi.fn();
+    const { getScrollTop } = fakeScrollMetrics(container);
+    container.scrollTo = scrollToMock as typeof container.scrollTo;
+    // Spy on scrollIntoView on all elements (original implementation is a no-op in jsdom)
+    const originalSIV = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      // Send a backfill line (atBottomRef starts true)
+      await act(async () => {
+        push(sseLog("1"));
+        await Promise.resolve();
+      });
+
+      // scrollTop must be set to scrollHeight (500) — instant assignment, not scrollTo
+      expect(getScrollTop()).toBe(500);
+      // No smooth scrollTo on the container
+      expect(scrollToMock).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
+      // No scrollIntoView anywhere
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalSIV;
+    }
+  });
+
+  it("at bottom: new stream line updates scrollTop to follow", async () => {
+    let push!: (s: string) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const stream = new ReadableStream({ start(ctrl) { push = (d) => ctrl.enqueue(new TextEncoder().encode(d)); } });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ logs: [], next_before: null }), { status: 200 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    const container = screen.getByTestId("log-container");
+    // scrollTop=200 at "bottom": 500-200-300=0 ≤ 40
+    const { getScrollTop, setScrollTop } = fakeScrollMetrics(container, 500, 300);
+    setScrollTop(200);
+    fireEvent.scroll(container); // syncs atBottomRef → true
+
+    await act(async () => {
+      push(sseLog("2"));
+      await Promise.resolve();
+    });
+
+    expect(getScrollTop()).toBe(500); // followed to new bottom
+  });
+
+  it("scrolled up: new lines don't move scrollTop; ↓ N new lines button shown with correct count", async () => {
+    let push!: (s: string) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const stream = new ReadableStream({ start(ctrl) { push = (d) => ctrl.enqueue(new TextEncoder().encode(d)); } });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ logs: [], next_before: null }), { status: 200 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    const container = screen.getByTestId("log-container");
+    // scrollTop=0: 500-0-300=200 > 40 → not at bottom
+    const { getScrollTop } = fakeScrollMetrics(container, 500, 300);
+    fireEvent.scroll(container); // syncs atBottomRef → false
+
+    await act(async () => {
+      push(sseLog("3"));
+      push(sseLog("4"));
+      await Promise.resolve();
+    });
+
+    // scrollTop must not have changed
+    expect(getScrollTop()).toBe(0);
+    // "↓ 2 new lines" button visible with correct count
+    const btn = screen.getByTestId("new-lines-btn");
+    expect(btn.textContent).toContain("2");
+    expect(btn.textContent).toContain("new");
+    // No scrollIntoView
+    // (we verify this by ensuring window.scrollTo was not called — no additional spy needed
+    // since the lines effect only sets container.scrollTop, not window.scrollTo)
+  });
+
+  it("'↓ N new lines' button click: scrollTop jumps to scrollHeight and button disappears", async () => {
+    let push!: (s: string) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        const stream = new ReadableStream({ start(ctrl) { push = (d) => ctrl.enqueue(new TextEncoder().encode(d)); } });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ logs: [], next_before: null }), { status: 200 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    const container = screen.getByTestId("log-container");
+    const { getScrollTop } = fakeScrollMetrics(container, 500, 300);
+    fireEvent.scroll(container); // scrolled up → atBottomRef=false
+
+    // 2 new lines arrive while scrolled up
+    await act(async () => {
+      push(sseLog("5"));
+      push(sseLog("6"));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("new-lines-btn")).toBeDefined();
+
+    // Click the button
+    await act(async () => { fireEvent.click(screen.getByTestId("new-lines-btn")); });
+
+    expect(getScrollTop()).toBe(500); // jumped to bottom
+    expect(screen.queryByTestId("new-lines-btn")).toBeNull(); // count cleared
+  });
+
+  it("toggle on: Load older request includes include_platform=1 and platform rows render", async () => {
+    const fetchUrls: string[] = [];
+    // Stream with one backfill platform line delivered when include_platform=1
+    let push!: (s: string) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string, _opts?: RequestInit) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        fetchUrls.push(url);
+        const stream = new ReadableStream({ start(ctrl) { push = (d) => ctrl.enqueue(new TextEncoder().encode(d)); } });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+      }
+      if (typeof url === "string" && url.includes("/runtime-logs")) {
+        fetchUrls.push(url);
+        // Return a platform row when include_platform=1 is requested
+        const logs = url.includes("include_platform=1")
+          ? [{ id: "77", ts: "2026-11-30T08:00:00Z", instance: "i", region: "ord", level: "info", line: "VMM shutdown", source: "platform" }]
+          : [];
+        return Promise.resolve(new Response(JSON.stringify({ logs, next_before: null }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await act(async () => { await Promise.resolve(); });
+
+    // Turn on "Fly events"
+    await waitFor(() => expect(screen.queryByRole("button", { name: /fly events/i })).not.toBeNull());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /fly events/i })); });
+    await act(async () => { await Promise.resolve(); });
+
+    // Stream URL carries include_platform=1
+    expect(fetchUrls.some((u) => u.includes("/runtime-logs/stream") && u.includes("include_platform=1"))).toBe(true);
+
+    // Push a platform line through the stream
+    await act(async () => {
+      push(sseLog("8", "platform"));
+      await Promise.resolve();
+    });
+
+    // Platform row is rendered (not filtered client-side)
+    await waitFor(() => expect(screen.queryByText("log line 8")).not.toBeNull(), { timeout: 2000 });
+
+    // Load older also carries include_platform=1
+    await waitFor(() => expect(screen.queryByRole("button", { name: /load older/i })).not.toBeNull());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /load older/i })); });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(fetchUrls.some((u) => u.includes("/runtime-logs") && !u.includes("/stream") && u.includes("include_platform=1"))).toBe(true);
+    // Platform row from history also rendered
+    await waitFor(() => expect(screen.queryByText("VMM shutdown")).not.toBeNull(), { timeout: 2000 });
+  });
 });

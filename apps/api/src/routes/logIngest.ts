@@ -23,6 +23,65 @@ export const logIngestRouter = Router();
 /** Lines starting with this prefix come from our own proxy — drop silently. */
 export const PROXY_LOG_PREFIX = "[ssc-proxy] ";
 
+/** Strip ANSI escape sequences (colours, cursor codes, etc.) from a string. */
+export function stripAnsi(str: string): string {
+  return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+/** Replace Fly private-network IPv6 addresses (fdaa:…) with [private]. */
+function replacePrivateIpv6(str: string): string {
+  return str.replace(/\bfdaa:[0-9a-f:]+/gi, "[private]");
+}
+
+/**
+ * Platform log patterns — built from real captured events (fixtures/vector-platform-events.ndjson)
+ * and messages observed in production at first machine start.
+ * Match against the ANSI-stripped, trimmed message. All patterns are anchored (^ or ^…).
+ * fdaa: addresses do NOT classify a line; they are only masked inside already-tagged platform lines.
+ */
+const PLATFORM_PATTERNS: RegExp[] = [
+  // VMM lifecycle (Fly init)
+  /^Stopping VMM$/i,                                // "Stopping VMM"
+  /^VMM (shutdown|up)/i,                            // "VMM shutdown", "VMM up, configuring containers"
+  // Fly init service messages (leading "INFO/WARN/ERROR " after ANSI strip)
+  /^INFO Nothing else to do, stopping/i,            // " INFO Nothing else to do, stopping..."
+  /^INFO system service \w+ exited on shutdown/i,   // "INFO system service api_proxy|hallpass exited on shutdown …"
+  /^INFO Starting pilot/i,                          // " INFO Starting pilot (commit: …)"
+  /^ERROR pidfd_send_signal failed/i,               // " ERROR pidfd_send_signal failed: No such process (os error 3)"
+  // Container lifecycle (exact names only — avoids "app container stopped responding" etc.)
+  /^(app|proxy) container (stopped|started|unhealthy|healthy)$/i,
+  /^containers start sent$/i,
+  // Guest kernel log (kmesg)
+  /^\[\s*[\d.]+\]\s/,                               // "[  162.711332] reboot: …"
+  // Firecracker process (ISO-timestamp + [<id>:main] prefix, explicit)
+  /^\d{4}-\d{2}-\d{2}T[\d:.]+\s+\[\w+:main\]\s+Running Firecracker/,
+  /^\d{4}-\d{2}-\d{2}T[\d:.]+\s+\[\w+:main\]\s+Listening on API socket/,
+  // Network interface warning (Firecracker VM)
+  /^WARN could not enable checksum offload/i,
+  // Container image pull/prepare
+  /^Pulling container image/i,
+  /^Successfully prepared image/i,
+  // Firecracker config
+  /^Configuring firecracker/i,
+  // Machine timing (Fly orchestrator)
+  /^Machine created and started in \d+/i,
+  // Health check
+  /^WARN healthcheck failed.*name=proxy/i,
+  // Internal Fly services
+  /^hallpass:.*INFO SSH listening/i,
+  /^api_proxy:.*\[fly api proxy\] listening/i,
+];
+
+/** Classify a log line as 'app' or 'platform'. */
+export function classifySource(provider: string | null, strippedMsg: string): "app" | "platform" {
+  if (provider !== null && provider !== "app") return "platform";
+  const trimmed = strippedMsg.trim();
+  for (const pat of PLATFORM_PATTERNS) {
+    if (pat.test(trimmed)) return "platform";
+  }
+  return "app";
+}
+
 const MAX_LINE_BYTES = 8 * 1024; // 8 KiB
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MB
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -82,6 +141,7 @@ interface ParsedLine {
   level: string | null;
   line: string;
   bytes: number;
+  source: "app" | "platform";
 }
 
 type ParseResult =
@@ -126,8 +186,11 @@ function parseEvent(raw: unknown): ParseResult {
     return { kind: "malformed" };
   }
 
+  // Strip ANSI before any classification or storage
+  const stripped = stripAnsi(message);
+
   // Drop proxy lines silently (counted as dropped, not malformed)
-  if (message.startsWith(PROXY_LOG_PREFIX)) return { kind: "proxy" };
+  if (stripped.startsWith(PROXY_LOG_PREFIX)) return { kind: "proxy" };
 
   const rawTs = ev["timestamp"];
   let ts: Date;
@@ -149,8 +212,17 @@ function parseEvent(raw: unknown): ParseResult {
     getNestedStr(ev, "log", "level") ??
     (typeof ev["log.level"] === "string" ? ev["log.level"] as string : null);
 
+  const provider =
+    getNestedStr(ev, "event", "provider") ??
+    (typeof ev["event.provider"] === "string" ? ev["event.provider"] as string : null);
+
+  const source = classifySource(provider, stripped);
+
+  // Replace private Fly IPv6 addresses in platform lines before scrubbing
+  const sanitized = source === "platform" ? replacePrivateIpv6(stripped) : stripped;
+
   // Scrub secrets, then truncate to MAX_LINE_BYTES
-  let line = scrubSecrets(message);
+  let line = scrubSecrets(sanitized);
   if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
     // Slice to MAX_LINE_BYTES, dropping the incomplete trailing character (replace it)
     line = Buffer.from(line, "utf8").subarray(0, MAX_LINE_BYTES).toString("utf8").replace(/\uFFFD+$/, "") + " [truncated]";
@@ -166,6 +238,7 @@ function parseEvent(raw: unknown): ParseResult {
       level,
       line,
       bytes: Buffer.byteLength(line, "utf8"),
+      source,
     },
   };
 }
@@ -270,6 +343,7 @@ async function processBody(raw: Buffer, res: Response): Promise<void> {
     level: string | null;
     line: string;
     bytes: number;
+    source: "app" | "platform";
   }
 
   const byApp = new Map<string, InsertRow[]>();
@@ -296,6 +370,7 @@ async function processBody(raw: Buffer, res: Response): Promise<void> {
       level: data.level,
       line: data.line,
       bytes: data.bytes,
+      source: data.source,
     };
     if (rows) {
       rows.push(row);
@@ -314,13 +389,13 @@ async function processBody(raw: Buffer, res: Response): Promise<void> {
     const params: unknown[] = [];
     let i = 1;
     for (const r of rows) {
-      valueClauses.push(`($${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++})`);
-      params.push(r.appId, r.ts, r.instance, r.region, r.level, r.line, r.bytes);
+      valueClauses.push(`($${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++})`);
+      params.push(r.appId, r.ts, r.instance, r.region, r.level, r.line, r.bytes, r.source);
     }
 
     try {
       await pool.query(
-        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes)
+        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
          VALUES ${valueClauses.join(", ")}`,
         params,
       );
