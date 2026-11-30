@@ -263,6 +263,7 @@ export interface RuntimeLogEntry {
   region: string | null;
   level: string | null;
   line: string;
+  source: "app" | "platform";
 }
 
 export interface RuntimeLogsResponse {

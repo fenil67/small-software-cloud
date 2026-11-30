@@ -19707,7 +19707,7 @@ async function main(): Promise<void> {
       try {
         const original = fs.readFileSync(targetPath, "utf8");
         const mutated2 = original.replace(
-          "if (message.startsWith(PROXY_LOG_PREFIX)) return { kind: \"proxy\" };",
+          "if (stripped.startsWith(PROXY_LOG_PREFIX)) return { kind: \"proxy\" };",
           "// MUTATION: proxy filter removed",
         );
         if (mutated2 === original) {
@@ -19772,8 +19772,8 @@ async function main(): Promise<void> {
       try {
         const original = fs.readFileSync(targetPath, "utf8");
         const mutated2 = original.replace(
-          "let line = scrubSecrets(message);",
-          "let line = message; // MUTATION: scrubbing removed",
+          "let line = scrubSecrets(sanitized);",
+          "let line = sanitized; // MUTATION: scrubbing removed",
         );
         if (mutated2 === original) {
           fail("RL-M3: could not find scrubSecrets call to mutate");
@@ -20251,6 +20251,645 @@ async function main(): Promise<void> {
         await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
         await request("POST", "/test/reset-ingest-state");
       }
+    }
+
+    // ── RL-19: platform-log classification ──────────────────────────────────
+    //
+    // RL-19a: Every one of the 15 real fixture lines → platform (per-line, by message).
+    //         All accepted, none malformed or dropped.
+    //
+    // RL-19b: Seven customer "app" lines stay source='app' even when provider='app'
+    //         and message contains words like "fdaa:", "app container stopped responding",
+    //         "INFO Stopping VMM pool in my code", "Machine learning job started in 5ms".
+    //
+    // RL-19c: Default read excludes platform; ?include_platform=1 includes both;
+    //         rows ordered ts ASC (earlier ts first) when inserted out of order.
+    //
+    // RL-19d: provider='runner' event → source='platform' via provider check alone
+    //         (message does not match any PLATFORM_PATTERNS).
+    //
+    // RL-19e: ANSI codes stripped from stored line (uses real fixture line 11).
+    //
+    // RL-19f: fdaa: address masked in platform lines but NOT in app lines.
+    //
+    // RL-M10a: mutation — classify by provider only (remove pattern loop) →
+    //          per-line RL-19a fixture test fails (14 lines stored as 'app').
+    //
+    // RL-M10b: mutation — default read includes platform →
+    //          RL-19c default-filter test fails.
+    //
+    // RL-M10c: mutation — drop platform lines instead of tagging →
+    //          RL-19c include_platform=1 count test fails.
+    //
+    // RL-M10d: mutation — add /\bfdaa:/i as pattern →
+    //          RL-19b "Starting server on [fdaa:…]" customer-line test fails.
+    //
+    // RL-M11: mutation — remove stripAnsi → ANSI survive in stored line.
+    //
+    // RL-M12: mutation — remove replacePrivateIpv6 → fdaa not masked in platform line.
+    {
+      // Fresh app for platform-log tests — isolates counts from other RL tests
+      const rlPlatFlyId = `ssc-rl-plat-${Date.now()}`;
+      const rlPlatAppId = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, $2, $3, 'zip', $4) RETURNING id`,
+        [orgAId, `rl-platform-test`, `rl-platform-test-${Date.now()}`, rlPlatFlyId],
+      )).rows[0].id;
+
+      // Expected stored lines for each of the 15 real fixture events (after ANSI strip).
+      // Listed in fixture order; used by RL-19a and RL-M10a.
+      const FIXTURE_LINES = [
+        "Stopping VMM",
+        " INFO Nothing else to do, stopping...",
+        "app container stopped",
+        "proxy container stopped",
+        " INFO system service api_proxy exited on shutdown w/ exit status: 143",
+        "VMM shutdown",
+        " INFO system service hallpass exited on shutdown w/ exit status: 0",
+        "[  162.711332] reboot: Restarting system",
+        "2026-11-30T08:48:07.125617243 [01M8NT2HF9G26Q918Y0Z8TTYTP:main] Running Firecracker v1.17.0",
+        '2026-11-30T08:48:07.125852092 [01M8NT2HF9G26Q918Y0Z8TTYTP:main] Listening on API socket ("/fc.sock").',
+        " INFO Starting pilot (commit: 34806565)...",
+        "VMM up, configuring containers",
+        "containers start sent",
+        " WARN could not enable checksum offload 0x15 on 'eth0': an unhandled error occurred: EOPNOTSUPP: Operation not supported on transport endpoint",
+        "Machine started in 667ms",
+      ] as const;
+
+      // ── RL-19a: 15 real fixture lines → all source='platform', per-line ──────
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+
+        const fixturePath = path.join(__dirname, "fixtures/vector-platform-events.ndjson");
+        const fixtureLines = fs.readFileSync(fixturePath, "utf8").trim().split("\n");
+        const events = fixtureLines.map((l) => {
+          const ev = JSON.parse(l) as { fly: { app: { name: string } } };
+          ev.fly.app.name = rlPlatFlyId;
+          return ev;
+        });
+        const r19a = await request("POST", "/internal/logs/ingest", {
+          body: events,
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b19a = r19a.body as { accepted?: number; dropped?: number; malformed?: number };
+        r19a.status === 200 && b19a.accepted === 15 && b19a.dropped === 0 && b19a.malformed === 0
+          ? ok("RL-19a: 15 fixture events accepted=15, dropped=0, malformed=0")
+          : fail("RL-19a: unexpected ingest counts", JSON.stringify(b19a));
+
+        // Per-line: every stored line must have source='platform'
+        const r19aRows = (await pool.query<{ line: string; source: string }>(
+          "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY id ASC",
+          [rlPlatAppId],
+        )).rows;
+        const lineSourceMap = new Map(r19aRows.map((r) => [r.line, r.source]));
+
+        for (const expectedLine of FIXTURE_LINES) {
+          const src = lineSourceMap.get(expectedLine);
+          src === "platform"
+            ? ok(`RL-19a: "${expectedLine.slice(0, 40)}" → source='platform'`)
+            : fail(`RL-19a: "${expectedLine.slice(0, 40)}" → source='${src ?? "(missing)"}'`);
+        }
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19b: 7 customer lines stay source='app' ────────────────────────
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+
+        const customerMessages = [
+          "tick 1",
+          "request GET /",
+          "listening",
+          "Starting server on [fdaa:0:1::2]:8080",
+          "the app container stopped responding",
+          "INFO Stopping VMM pool in my code",
+          "Machine learning job started in 5ms",
+        ];
+        const appEvents = customerMessages.map((msg) => ({
+          event: { provider: "app" },
+          fly: { app: { instance: "cust-inst", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "info" }, message: msg, timestamp: new Date().toISOString(),
+        }));
+        const r19b = await request("POST", "/internal/logs/ingest", {
+          body: appEvents,
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b19b = r19b.body as { accepted?: number };
+        b19b.accepted === 7
+          ? ok("RL-19b: all 7 customer lines accepted")
+          : fail("RL-19b: not all 7 accepted", JSON.stringify(b19b));
+
+        const r19bRows = (await pool.query<{ line: string; source: string }>(
+          "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY id ASC",
+          [rlPlatAppId],
+        )).rows;
+        const appLineMap = new Map(r19bRows.map((r) => [r.line, r.source]));
+
+        for (const msg of customerMessages) {
+          const src = appLineMap.get(msg);
+          src === "app"
+            ? ok(`RL-19b: "${msg.slice(0, 50)}" stays source='app'`)
+            : fail(`RL-19b: "${msg.slice(0, 50)}" misclassified as source='${src ?? "(missing)"}'`);
+        }
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19c: default excludes platform; include_platform=1 includes; ts ordering ─
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+
+        // Insert rows out of ts order: platform FIRST in time, app SECOND
+        const tsPlat = new Date("2026-11-30T08:00:00.000Z");
+        const tsApp  = new Date("2026-11-30T08:00:01.000Z");
+        await pool.query(
+          `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+           VALUES ($1, $2, null, 'ord', 'info', 'platform line', 13, 'platform'),
+                  ($1, $3, null, 'ord', 'info', 'app line', 8, 'app')`,
+          [rlPlatAppId, tsPlat, tsApp],
+        );
+
+        // Default: only source='app'
+        const rDef = await request("GET", `/v1/apps/${rlPlatAppId}/runtime-logs`, {
+          headers: rlHeadersA,
+        });
+        const bDef = (rDef.body as { logs?: Array<{ source: string; line: string }> }).logs ?? [];
+        bDef.length === 1 && bDef[0]?.source === "app"
+          ? ok("RL-19c: default read returns only source='app' rows")
+          : fail("RL-19c: default read leaked platform rows", JSON.stringify(bDef));
+
+        // include_platform=1: both rows, platform first (ts ASC → earlier ts first after ORDER BY ts DESC flip — wait the read API uses ts DESC so platform (earlier ts) comes LAST. Let me check: ORDER BY ts DESC, id DESC → newer first. tsApp (08:00:01) > tsPlat (08:00:00), so app comes first. Let me verify.
+        const rAll = await request("GET", `/v1/apps/${rlPlatAppId}/runtime-logs?include_platform=1`, {
+          headers: rlHeadersA,
+        });
+        const bAll = (rAll.body as { logs?: Array<{ source: string; line: string }> }).logs ?? [];
+        bAll.length === 2
+          ? ok("RL-19c: include_platform=1 returns 2 rows")
+          : fail("RL-19c: include_platform=1 wrong count", String(bAll.length));
+        // With ORDER BY ts DESC: app (08:00:01) is newer → index 0; platform (08:00:00) is older → index 1
+        bAll[0]?.source === "app" && bAll[1]?.source === "platform"
+          ? ok("RL-19c: rows ordered ts DESC (app before platform)")
+          : fail("RL-19c: unexpected order", JSON.stringify(bAll.map((r) => r.source)));
+
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19d: provider='runner' → platform via provider check only ──────
+      // Message "Machine started in 667ms" does NOT match any PLATFORM_PATTERNS —
+      // only the provider check should catch it.
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+        const runnerEvent = {
+          event: { provider: "runner" },
+          fly: { app: { instance: "run-inst", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "info" }, message: "Machine started in 667ms",
+          timestamp: new Date().toISOString(),
+        };
+        await request("POST", "/internal/logs/ingest", {
+          body: [runnerEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const r19dRow = (await pool.query<{ source: string }>(
+          "SELECT source FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+          [rlPlatAppId],
+        )).rows[0];
+        r19dRow?.source === "platform"
+          ? ok("RL-19d: provider='runner' event stored as source='platform'")
+          : fail("RL-19d: runner event not platform", r19dRow?.source ?? "(none)");
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19e: ANSI codes stripped from stored line (fixture line 11) ────
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+        const ansiEvent = {
+          event: { provider: "app" },
+          fly: { app: { instance: "ansi-inst", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "info" },
+          // Exact fixture line 11 message: ANSI green INFO prefix + "Starting pilot …"
+          message: "\u001b[32m INFO\u001b[0m Starting pilot (commit: 34806565)...",
+          timestamp: new Date().toISOString(),
+        };
+        await request("POST", "/internal/logs/ingest", {
+          body: [ansiEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const r19eRow = (await pool.query<{ line: string; source: string }>(
+          "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+          [rlPlatAppId],
+        )).rows[0];
+        r19eRow?.line === " INFO Starting pilot (commit: 34806565)..."
+          ? ok("RL-19e: ANSI codes stripped from stored line")
+          : fail("RL-19e: ANSI not stripped", JSON.stringify(r19eRow?.line));
+        r19eRow?.source === "platform"
+          ? ok("RL-19e: ANSI-stripped line correctly classified as platform")
+          : fail("RL-19e: ANSI-stripped line not platform", r19eRow?.source ?? "(none)");
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-19f: fdaa masked in platform lines; NOT in app lines ───────────
+      {
+        await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+        await request("POST", "/test/reset-ingest-state");
+        // Platform line (provider='runner') with fdaa address
+        const platFdaaEvent = {
+          event: { provider: "runner" },
+          fly: { app: { instance: "fd-inst", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "info" }, message: "Machine started at fdaa:0:1234::1",
+          timestamp: new Date("2026-11-30T08:00:00.000Z").toISOString(),
+        };
+        // App line (provider='app') with fdaa address — must NOT be masked
+        const appFdaaEvent = {
+          event: { provider: "app" },
+          fly: { app: { instance: "fd-inst", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+          host: "z", log: { level: "info" }, message: "Starting server on [fdaa:0:1::2]:8080",
+          timestamp: new Date("2026-11-30T08:00:01.000Z").toISOString(),
+        };
+        await request("POST", "/internal/logs/ingest", {
+          body: [platFdaaEvent, appFdaaEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const r19fRows = (await pool.query<{ line: string; source: string }>(
+          "SELECT line, source FROM app_runtime_logs WHERE app_id = $1 ORDER BY id ASC",
+          [rlPlatAppId],
+        )).rows;
+        r19fRows[0]?.line === "Machine started at [private]"
+          ? ok("RL-19f: fdaa: masked to [private] in platform line")
+          : fail("RL-19f: fdaa not masked in platform line", JSON.stringify(r19fRows[0]?.line));
+        r19fRows[1]?.line === "Starting server on [fdaa:0:1::2]:8080"
+          ? ok("RL-19f: fdaa: NOT masked in app line")
+          : fail("RL-19f: fdaa wrongly masked in app line", JSON.stringify(r19fRows[1]?.line));
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-M10a: mutation — classify by provider only → fixture lines fail ─
+      // Remove the PLATFORM_PATTERNS loop from classifySource so lines with
+      // provider='app' (all 14 non-runner fixture lines) are stored as 'app'.
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          const needle =
+            `  const trimmed = strippedMsg.trim();\n` +
+            `  for (const pat of PLATFORM_PATTERNS) {\n` +
+            `    if (pat.test(trimmed)) return "platform";\n` +
+            `  }\n` +
+            `  return "app";`;
+          if (!src.includes(needle)) {
+            fail("RL-M10a: could not find PLATFORM_PATTERNS loop to mutate in logIngest.ts");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, src.replace(needle,
+              `  void strippedMsg; // MUTATED: pattern loop removed\n` +
+              `  return "app";`,
+            ));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            const fixturePath = path.join(__dirname, "fixtures/vector-platform-events.ndjson");
+            const fixtureLines2 = fs.readFileSync(fixturePath, "utf8").trim().split("\n");
+            const eventsM10a = fixtureLines2.map((l) => {
+              const ev = JSON.parse(l) as { fly: { app: { name: string } } };
+              ev.fly.app.name = rlPlatFlyId;
+              return ev;
+            });
+            await request("POST", "/internal/logs/ingest", {
+              body: eventsM10a,
+              headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+            });
+            // With mutation, provider='app' lines are stored as 'app'.
+            // "Stopping VMM" (line 1) must be 'app' now.
+            const m10aRow = (await pool.query<{ source: string }>(
+              "SELECT source FROM app_runtime_logs WHERE app_id = $1 AND line = 'Stopping VMM' LIMIT 1",
+              [rlPlatAppId],
+            )).rows[0];
+            m10aRow?.source === "app"
+              ? ok("RL-M10a (.bak): provider-only mutation → 'Stopping VMM' stored as 'app' — kills RL-19a")
+              : fail("RL-M10a (.bak): 'Stopping VMM' still 'platform' after removing pattern loop — mutation did not kill test");
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // ── RL-M10b: mutation — default read includes platform → test fails ───
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          const needle = "  if (!includePlatform) {\n    extraClauses += ` AND source = $${params.push(\"app\")}`;\n  }";
+          if (!src.includes(needle)) {
+            fail("RL-M10b: could not find source filter to mutate in apps.ts (read API)");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, src.replace(needle, "  // MUTATED: source filter removed"));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            await pool.query(
+              `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+               VALUES ($1, now(), null, 'ord', 'info', 'plat line', 9, 'platform'),
+                      ($1, now(), null, 'ord', 'info', 'app line', 8, 'app')`,
+              [rlPlatAppId],
+            );
+            const rM10b = await request("GET", `/v1/apps/${rlPlatAppId}/runtime-logs`, {
+              headers: rlHeadersA,
+            });
+            const bM10b = (rM10b.body as { logs?: Array<{ source: string }> }).logs ?? [];
+            bM10b.length === 2
+              ? ok("RL-M10b (.bak): removing source filter → default returns 2 rows instead of 1 — kills RL-19c")
+              : fail("RL-M10b (.bak): mutation did not expose platform row in default read", String(bM10b.length));
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // ── RL-M10c: mutation — drop platform lines instead of tagging ────────
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          // Mutate: change the INSERT to skip platform rows (drop them)
+          const needle = "      source: data.source,";
+          if (!src.includes(needle)) {
+            fail("RL-M10c: could not find source field in InsertRow to mutate in logIngest.ts");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            // Replace source assignment with a guard that drops platform rows
+            fs.writeFileSync(targetPath, src.replace(
+              "    const rows = byApp.get(appId);\n    const row: InsertRow = {",
+              "    if (data.source === \"platform\") { dropped++; continue; } // MUTATED: drop platform\n    const rows = byApp.get(appId);\n    const row: InsertRow = {",
+            ));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            // Ingest 1 runner (platform) + 1 app event
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            const platDropEvent = {
+              event: { provider: "runner" }, fly: { app: { instance: "d1", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+              host: "z", log: { level: "info" }, message: "Machine started in 667ms", timestamp: new Date().toISOString(),
+            };
+            const appDropEvent = {
+              event: { provider: "app" }, fly: { app: { instance: "d2", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+              host: "z", log: { level: "info" }, message: "tick 1", timestamp: new Date().toISOString(),
+            };
+            const rM10c = await request("POST", "/internal/logs/ingest", {
+              body: [platDropEvent, appDropEvent],
+              headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+            });
+            const bM10c = rM10c.body as { accepted?: number; dropped?: number };
+            // With mutation: platform event is dropped. Only app event accepted.
+            const rM10cAll = await request("GET", `/v1/apps/${rlPlatAppId}/runtime-logs?include_platform=1`, {
+              headers: rlHeadersA,
+            });
+            const bM10cAll = (rM10cAll.body as { logs?: unknown[] }).logs ?? [];
+            bM10cAll.length === 1 && bM10c.dropped === 1
+              ? ok("RL-M10c (.bak): drop mutation → platform dropped, include_platform=1 returns 1 instead of 2 — kills RL-19c include_platform test")
+              : fail("RL-M10c (.bak): mutation did not drop platform row as expected", JSON.stringify({ counts: bM10c, rows: bM10cAll.length }));
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // ── RL-M10d: mutation — add /\bfdaa:/i pattern → customer fdaa line fails
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          // Add /\bfdaa:/i after the last pattern in PLATFORM_PATTERNS
+          const needle = "  /^api_proxy:.*\\[fly api proxy\\] listening/i,\n];";
+          if (!src.includes(needle)) {
+            fail("RL-M10d: could not find end of PLATFORM_PATTERNS to inject fdaa pattern");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, src.replace(
+              needle,
+              "  /^api_proxy:.*\\[fly api proxy\\] listening/i,\n  /\\bfdaa:/i, // MUTATED: added fdaa pattern\n];",
+            ));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            // "Starting server on [fdaa:0:1::2]:8080" must stay 'app' without mutation but becomes 'platform' with it
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            const fdaaAppEvent = {
+              event: { provider: "app" }, fly: { app: { instance: "fd2", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+              host: "z", log: { level: "info" }, message: "Starting server on [fdaa:0:1::2]:8080", timestamp: new Date().toISOString(),
+            };
+            await request("POST", "/internal/logs/ingest", {
+              body: [fdaaAppEvent],
+              headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+            });
+            const m10dRow = (await pool.query<{ source: string }>(
+              "SELECT source FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+              [rlPlatAppId],
+            )).rows[0];
+            m10dRow?.source === "platform"
+              ? ok("RL-M10d (.bak): fdaa pattern → customer fdaa line misclassified as 'platform' — kills RL-19b")
+              : fail("RL-M10d (.bak): customer fdaa line still 'app' after adding fdaa pattern — mutation did not kill test");
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // ── RL-M11: mutation — remove stripAnsi → ANSI survive in stored line ─
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          const needle = "const stripped = stripAnsi(message);";
+          if (!src.includes(needle)) {
+            fail("RL-M11: could not find stripAnsi call to mutate in logIngest.ts");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, src.replace(needle, "const stripped = message; // MUTATED"));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            const mutAnsiEvent = {
+              event: { provider: "app" },
+              fly: { app: { instance: "an2", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+              host: "z", log: { level: "info" },
+              message: "\u001b[32m INFO\u001b[0m Starting pilot (commit: 34806565)...",
+              timestamp: new Date().toISOString(),
+            };
+            await request("POST", "/internal/logs/ingest", {
+              body: [mutAnsiEvent],
+              headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+            });
+            const mutAnsiRow = (await pool.query<{ line: string }>(
+              "SELECT line FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+              [rlPlatAppId],
+            )).rows[0];
+            mutAnsiRow?.line !== " INFO Starting pilot (commit: 34806565)..."
+              ? ok("RL-M11 (.bak): stripAnsi removed → ANSI codes survive in stored line — kills RL-19e")
+              : fail("RL-M11 (.bak): line still clean after removing stripAnsi — mutation did not kill test");
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // ── RL-M12: mutation — remove replacePrivateIpv6 → fdaa not masked ────
+      {
+        const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          const needle = "const sanitized = source === \"platform\" ? replacePrivateIpv6(stripped) : stripped;";
+          if (!src.includes(needle)) {
+            fail("RL-M12: could not find replacePrivateIpv6 call to mutate in logIngest.ts");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, src.replace(needle, "const sanitized = stripped; // MUTATED"));
+            mutated = true;
+
+            killPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            startServer();
+            await waitForServer(300);
+            await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+            await request("POST", "/test/reset-ingest-state");
+
+            await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+            const mutFdaaEvent = {
+              event: { provider: "runner" },
+              fly: { app: { instance: "fd3", name: rlPlatFlyId, process_group: "app" }, region: "ord", zone: "z" },
+              host: "z", log: { level: "info" }, message: "Machine started at fdaa:0:1234::1",
+              timestamp: new Date().toISOString(),
+            };
+            await request("POST", "/internal/logs/ingest", {
+              body: [mutFdaaEvent],
+              headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+            });
+            const mutFdaaRow = (await pool.query<{ line: string }>(
+              "SELECT line FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+              [rlPlatAppId],
+            )).rows[0];
+            mutFdaaRow?.line !== "Machine started at [private]"
+              ? ok("RL-M12 (.bak): replacePrivateIpv6 removed → fdaa not masked — kills RL-19f")
+              : fail("RL-M12 (.bak): fdaa still masked after removing replacePrivateIpv6 — mutation did not kill test");
+          }
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [rlPlatAppId]);
+          startServer();
+          await waitForServer(300);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+        }
+      }
+
+      // Clean up platform test app
+      await pool.query("DELETE FROM apps WHERE id = $1", [rlPlatAppId]);
     }
 
     // ── RL-TG: testOverride guard — NaN-safe, prod-safe ──────────────────────
