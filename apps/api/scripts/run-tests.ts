@@ -1437,11 +1437,12 @@ async function main(): Promise<void> {
     if (binaryOk) {
       console.log(`  flyctl deploy --help → ${helpText.split("\n").length} lines`);
 
-      // These are the exact flags deployRunner passes.  --ha=false uses the --ha
-      // flag, so we check for "--ha" without the value suffix.
+      // These are the exact flags deployRunner passes.  --ha=false and
+      // --depot=false use the flag names without the value suffix.
       const requiredFlags: string[] = [
         "--remote-only",
         "--ha",
+        "--depot",
         "--app",
         "--yes",
       ];
@@ -5875,6 +5876,12 @@ async function main(): Promise<void> {
         ? ok("AE4: proxy token NOT in any API error log")
         : fail("AE4: proxy token leaked into API error log", leakyLog.slice(0, 100));
 
+      // (e) deploy argv contains --depot=false (Depot disabled to avoid registry stalls)
+      const ae4DeployCall = calls.find((a) => a.startsWith("deploy ")) ?? "";
+      ae4DeployCall.includes("--depot=false")
+        ? ok("AE4: deploy argv contains --depot=false")
+        : fail("AE4: deploy argv missing --depot=false", ae4DeployCall.slice(0, 200));
+
       // Verify the proxy_credentials row exists in the DB
       const { rows: credRows } = await pool.query<{ app_id: string }>(
         "SELECT app_id FROM proxy_credentials WHERE app_id = $1", [ae4.app_id],
@@ -6028,6 +6035,119 @@ async function main(): Promise<void> {
       // Reset
       await request("POST", "/test/set-egress-fail", { body: { fail: false } });
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+    }
+  }
+
+  // ── AE-M1 (.bak mutation): drop --depot=false → AE4 deploy-argv check fails ─
+  // Mutate deployRunner.ts to remove --depot=false from flyArgs.  A real deploy
+  // will produce a call without the flag; AE4's (e) assertion catches it.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_ARGS = `["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"]`;
+    const MUTATED_ARGS  = `["deploy", "--remote-only", "--ha=false", "--app", appName, "--yes"] /* MUTATED — depot removed */`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_ARGS, MUTATED_ARGS);
+
+    if (mutatedSrc === originalSrc) {
+      fail("AE-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        // Fresh org + API key (re-use existing AE user)
+        const { rows: aem1OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_aem1','AEM1 Org','aem1-org') RETURNING id",
+        );
+        const aem1OrgId = aem1OrgRows[0].id;
+        const { rows: aem1UserRows } = await pool.query<{ id: string }>(
+          "SELECT id FROM users LIMIT 1",
+        );
+        const aem1UserId = aem1UserRows[0]?.id;
+        if (aem1UserId) {
+          await pool.query(
+            `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'admin')
+             ON CONFLICT DO NOTHING`,
+            [aem1OrgId, aem1UserId],
+          );
+        }
+        const { fullKey: aem1Key, keyPrefix: aem1KP, keyHash: aem1KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'aem1-key',$2,$3,'{read,deploy,manage}')`,
+          [aem1OrgId, aem1KP, aem1KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+        await request("POST", "/test/clear-flyctl-capture");
+
+        const aem1Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "aem1-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const aem1Form = new FormData();
+        aem1Form.append("code", aem1Zip, { filename: "app.zip", contentType: "application/zip" });
+        aem1Form.append("app_name", "aem1-app");
+        const aem1Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(aem1Key), formData: aem1Form,
+        });
+        const { deployment_id: aem1DepId } = aem1Intake.body as Record<string, string>;
+
+        await pollDeployment(aem1DepId, aem1Key, 15000);
+
+        const aem1Capture = await request("GET", "/test/get-flyctl-calls");
+        const { calls: aem1Calls } = aem1Capture.body as { calls: string[] };
+        const aem1DeployCall = aem1Calls.find((a) => a.startsWith("deploy ")) ?? "";
+
+        !aem1DeployCall.includes("--depot=false")
+          ? ok('AE-M1 (.bak): deploy argv missing --depot=false → "AE4: deploy argv contains --depot=false" FAILS — mutation killed')
+          : fail("AE-M1 (.bak): mutation not effective — --depot=false still present", aem1DeployCall.slice(0, 200));
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        await pool.query("DELETE FROM orgs WHERE id=$1", [aem1OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
     }
   }
 
