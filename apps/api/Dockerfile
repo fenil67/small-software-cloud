@@ -42,6 +42,14 @@ ENV PATH="/usr/local/bin:${PATH}"
 # /tmp (the OS temp dir used by deploys) is world-writable by default in Alpine.
 RUN addgroup -S app && adduser -S -G app -h /home/app app
 
+# Write flyctl WireGuard websockets config for the runtime app user so deploys
+# can tunnel WireGuard over WebSockets when raw WireGuard UDP is blocked (e.g.
+# Railway containers).  Config key verified from: flyctl wireguard websockets
+# enable → writes "wire_guard_websockets: true" to ~/.fly/config.yml.
+RUN mkdir -p /home/app/.fly && \
+    printf 'wire_guard_websockets: true\n' > /home/app/.fly/config.yml && \
+    chown -R app:app /home/app/.fly
+
 WORKDIR /app
 
 # Production deps only — no devDependencies, no TypeScript tooling

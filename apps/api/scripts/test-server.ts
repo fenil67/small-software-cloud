@@ -88,7 +88,7 @@ import { deployStreamRouter } from "../src/routes/deployStream";
 import { intakeRouter } from "../src/routes/intake";
 // apiKeysRouter loaded via require() after requireAuth patch (see below)
 import { authRouter } from "../src/routes/auth";
-import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
+import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapOldRuntimeLogs, reapRuntimeLogsBySize, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
 import { setShuttingDownForTest, activeDeployCount, runGracefulShutdown, pruneFinishedDeploys, registerDeploy, unregisterDeploy } from "../src/lib/shutdown";
 import { runReconcile, ClerkOrgCheck } from "../src/lib/reconcile";
 import { eventBus } from "../src/lib/eventBus";
@@ -107,8 +107,10 @@ const _flyctlStdinFile = path.join(_fakeFlyctlDir, "flyctl-stdin");
 // Full calls log — APPENDED on every invocation so argv from every call is visible,
 // not just the last one.  One line per invocation (space-joined args).
 const _flyctlArgvLog = path.join(_fakeFlyctlDir, "flyctl-argv-log");
-// Hang mode: fake flyctl writes its PID here then sleeps forever.
+// Hang/stall mode: fake flyctl writes its PID here then sleeps forever.
 const _flyctlPidFile = path.join(_fakeFlyctlDir, "flyctl-hang-pid");
+// Stall-once mode: created on first stall invocation so the second invocation succeeds.
+const _stallDoneFile = path.join(_fakeFlyctlDir, "flyctl-stall-done");
 
 function writeFlyctlScript(exitCode: number, stdoutCmd?: string, hangMode = false): void {
   // The "secrets" branch always exits 0 — failure modes only apply to other
@@ -479,7 +481,8 @@ flyModule.destroyFlyApp = async (appName: string) => {
 
 // Load routers that depend on requireAuth AFTER the patch above.
 // Must use require() here — import statements are hoisted before this body runs.
-const { appsRouter } = require("../src/routes/apps") as typeof import("../src/routes/apps");
+const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
+const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
 const { proxyRouter } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
@@ -550,6 +553,8 @@ const app = express();
 
 // webhook router MUST be mounted before express.json() to capture raw body
 app.use("/v1/webhooks", webhookRouter);
+// Log ingest MUST be mounted before express.json() — handles its own body accumulation
+app.use("/internal/logs/ingest", logIngestRouter);
 
 app.use(express.json());
 
@@ -594,6 +599,66 @@ app.post("/test/set-flyctl-mode", (req, res) => {
     // Used by DT tests to verify that the build timeout kills the process.
     try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
     writeFlyctlScript(0, undefined, true);
+  } else if (mode === "stall") {
+    // Prints a few lines, writes PID, then sleeps forever.
+    // SR tests: used for "stall twice → fail" and "hard cap" scenarios.
+    // "Building image with Docker" matches isBuildStartLine() so the stall watcher
+    // is armed and fires when the subsequent sleep produces no output.
+    try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
+    const stallScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+echo "==> Building image with Docker"
+echo "==> Pushing image layers"
+echo $$ > ${_flyctlPidFile}
+sleep 999
+exit 1
+`;
+    fs.writeFileSync(_fakeFlyctlBin, stallScript, { mode: 0o755 });
+  } else if (mode === "stall_once") {
+    // Stalls only on the first deploy call; succeeds on the second.
+    // SR tests: used for "stall then success" scenario.
+    try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
+    try { fs.unlinkSync(_stallDoneFile); } catch { /* not present yet */ }
+    const stallOnceScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+if [ -f ${_stallDoneFile} ]; then
+  exit 0
+fi
+echo "==> Building image with Docker"
+echo "==> Pushing image layers"
+echo $$ > ${_flyctlPidFile}
+touch ${_stallDoneFile}
+sleep 999
+exit 1
+`;
+    fs.writeFileSync(_fakeFlyctlBin, stallOnceScript, { mode: 0o755 });
+  } else if (mode === "silent_then_success") {
+    // Silent for 2 s (no output at all), then prints a build start line and exits 0.
+    // SR-5: verifies the stall watcher is NOT armed during the silent pre-build phase.
+    // With the fix (arm after build output), the 2 s silence does not trigger a stall.
+    // SR-M3 mutation (arm from spawn) makes the stall fire during the silence → fail.
+    const silentScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+sleep 2
+echo "==> Building image with Docker"
+exit 0
+`;
+    fs.writeFileSync(_fakeFlyctlBin, silentScript, { mode: 0o755 });
   } else {
     writeFlyctlScript(0);
   }
@@ -637,16 +702,36 @@ app.get("/test/is-pid-alive/:pid", (req, res) => {
   }
 });
 
-// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs? }
-// Sets deploy timeout env vars at runtime so DT tests can use short values
+// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs?, stallSilenceMs? }
+// Sets deploy timeout env vars at runtime so DT/SR tests can use short values
 // without restarting the server.  Resets are the caller's responsibility.
 app.post("/test/set-deploy-timeouts", (req, res) => {
-  const { buildMs, hardCapMs, verifyMs } = req.body as {
-    buildMs?: number; hardCapMs?: number; verifyMs?: number;
+  const { buildMs, hardCapMs, verifyMs, stallSilenceMs } = req.body as {
+    buildMs?: number; hardCapMs?: number; verifyMs?: number; stallSilenceMs?: number;
   };
   if (typeof buildMs === "number") process.env.DEPLOY_BUILD_TIMEOUT_MS = String(buildMs);
   if (typeof hardCapMs === "number") process.env.DEPLOY_HARD_CAP_MS = String(hardCapMs);
   if (typeof verifyMs === "number") process.env.SSC_VERIFY_TIMEOUT_MS = String(verifyMs);
+  if (typeof stallSilenceMs === "number") process.env.DEPLOY_STALL_SILENCE_MS = String(stallSilenceMs);
+  res.json({ ok: true });
+});
+
+// GET /test/flyctl-deploy-spawn-count
+// Returns the number of times the fake flyctl has been invoked with "deploy" as the
+// first arg (counts lines in _flyctlArgvLog that start with "deploy ").
+app.get("/test/flyctl-deploy-spawn-count", (_req, res) => {
+  try {
+    const log = fs.readFileSync(_flyctlArgvLog, "utf8");
+    const count = log.split("\n").filter((l) => l.startsWith("deploy ")).length;
+    res.json({ count });
+  } catch {
+    res.json({ count: 0 });
+  }
+});
+
+// POST /test/reset-flyctl-spawn-log — truncates _flyctlArgvLog to zero bytes.
+app.post("/test/reset-flyctl-spawn-log", (_req, res) => {
+  try { fs.writeFileSync(_flyctlArgvLog, "", "utf8"); } catch { /* ignore */ }
   res.json({ ok: true });
 });
 
@@ -1243,6 +1328,111 @@ app.post("/test/run-reap-build-logs", async (_req, res) => {
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }
+});
+
+// POST /test/run-reap-runtime-logs — runs the age-based runtime log reaper
+app.post("/test/run-reap-runtime-logs", async (_req, res) => {
+  try {
+    const deleted = await reapOldRuntimeLogs();
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// POST /test/run-reap-runtime-logs-by-size — runs the per-app 100 MB cap reaper
+app.post("/test/run-reap-runtime-logs-by-size", async (_req, res) => {
+  try {
+    const deleted = await reapRuntimeLogsBySize();
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// POST /test/reset-ingest-state — clears app cache + rate-limit map in logIngest
+app.post("/test/reset-ingest-state", (_req, res) => {
+  _resetIngestStateForTest();
+  _resetStreamConnectionsForTest();
+  res.json({ ok: true });
+});
+
+// POST /test/set-log-ingest-token { token: string | null }
+// Sets or clears LOG_INGEST_TOKEN in this process for RL tests.
+app.post("/test/set-log-ingest-token", (req, res) => {
+  const { token } = req.body as { token?: string | null };
+  if (token === null || token === undefined) {
+    delete process.env.LOG_INGEST_TOKEN;
+  } else {
+    process.env.LOG_INGEST_TOKEN = token;
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-ping-ms { ms: number | null } — configures SSE heartbeat interval for tests
+app.post("/test/set-stream-ping-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_PING_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_PING_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-poll-ms { ms: number | null } — configures SSE poll interval for tests
+app.post("/test/set-stream-poll-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-max-concurrent { max: number | null } — configures SSE concurrent cap for tests
+app.post("/test/set-stream-max-concurrent", (req, res) => {
+  const { max } = req.body as { max?: number | null };
+  if (max === null || max === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE = String(max);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-backfill-delay-ms { ms: number | null } — slows backfill to race against eviction (TDZ regression)
+app.post("/test/set-backfill-delay-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-stream-heartbeat-fail { fail: boolean } — makes next heartbeat act as if write failed
+app.post("/test/set-stream-heartbeat-fail", (req, res) => {
+  const { fail } = req.body as { fail?: boolean };
+  if (fail) {
+    process.env.RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE = "1";
+  } else {
+    delete process.env.RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE;
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-rate-limit-max-lines { max: number | null } — configures rate limit for tests
+app.post("/test/set-rate-limit-max-lines", (req, res) => {
+  const { max } = req.body as { max?: number | null };
+  if (max === null || max === undefined) {
+    delete process.env.RATE_LIMIT_MAX_LINES_OVERRIDE;
+  } else {
+    process.env.RATE_LIMIT_MAX_LINES_OVERRIDE = String(max);
+  }
+  res.json({ ok: true });
 });
 
 // GET /test/get-sent-emails — returns and clears all emails captured by MemorySender

@@ -1,0 +1,16 @@
+{
+  "event": {"provider": "app"},
+  "fly": {
+    "app": {
+      "instance": "185deddcd51268",
+      "name": "ssc-fcj6h5wz",
+      "process_group": "app"
+    },
+    "region": "ord",
+    "zone": "5cd4"
+  },
+  "host": "5cd4",
+  "log": {"level": "info"},
+  "message": "tick 110",
+  "timestamp": "2026-11-30T07:58:48.120720794Z"
+}

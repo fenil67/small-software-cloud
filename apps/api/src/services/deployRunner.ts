@@ -38,6 +38,13 @@ function getDeployHardCapMs(): number {
   return Number.isFinite(v) && v > 0 ? v : 15 * 60 * 1000; // 15 minutes
 }
 
+/** Stall timeout: if no stdout/stderr output is received for this long, treat it
+ *  as a Fly registry stall and retry once. */
+function getDeployStallSilenceMs(): number {
+  const v = parseInt(process.env.DEPLOY_STALL_SILENCE_MS ?? "", 10);
+  return Number.isFinite(v) && v > 0 ? v : 180_000; // 3 minutes default
+}
+
 // ─── Step logger ──────────────────────────────────────────────────────────────
 // Logs to console (Railway logs), never to the SSE stream.
 // No secrets — do not pass user tokens or env values as step names.
@@ -360,7 +367,8 @@ async function cloneRepo(githubUrl: string, deploymentId: string): Promise<strin
 
 /**
  * Scans already-scrubbed outputLines for the most actionable build-failure line.
- * Priority: "npm ERR!" > TypeScript error > "Error:" > "ERR_" > "failed to solve" > "ERROR".
+ * Priority: "npm ERR!" > TypeScript error > "Error:" > "ERR_" > "failed to solve" >
+ *   "remote builder" > "WireGuard" > "ERROR".
  * Returns the first matching line trimmed to 200 chars, or null if no pattern matches
  * (caller falls back to its own message).
  */
@@ -371,6 +379,8 @@ export function extractBuildFailureLine(lines: string[]): string | null {
     /Error:/,
     /ERR_/,
     /failed to solve/i,
+    /remote builder/i,
+    /WireGuard/i,
     /ERROR/,
   ];
   for (const pat of patterns) {
@@ -378,6 +388,23 @@ export function extractBuildFailureLine(lines: string[]): string | null {
     if (hit) return hit.trim().slice(0, 200);
   }
   return null;
+}
+
+/**
+ * Returns true when a scrubbed flyctl output line signals that the actual
+ * Docker/image build has begun.  The stall watcher is only armed after one
+ * such line is seen, so a slow builder wake-up (silent before first build
+ * output) is not misclassified as a stall.
+ *
+ * Patterns match real flyctl / BuildKit output:
+ *   "#1 [internal] load build definition…"  (BuildKit step)
+ *   "==> Building image with Docker"
+ *   "==> Pushing image layers"
+ */
+export function isBuildStartLine(line: string): boolean {
+  if (line.startsWith("#")) return true;
+  const lc = line.toLowerCase();
+  return lc.includes("building image with") || lc.includes("pushing layer");
 }
 
 // Exported for unit testing (fake flyctl binary on PATH).
@@ -389,83 +416,138 @@ export async function runFlyctlDeploy(
   log(deploymentId, `Deploying to Fly app: ${appName}`);
 
   const buildTimeoutMs = getDeployBuildTimeoutMs();
+  const stallSilenceMs = getDeployStallSilenceMs();
+  const flyArgs = ["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"];
+  // Stall check interval: fast in tests (SSC_TEST=1), 1 s in production.
+  const stallCheckMs = process.env.SSC_TEST === "1" ? 50 : 1_000;
+
+  // outputLines is shared across both attempts for error message extraction.
   const outputLines: string[] = [];
 
-  return new Promise<void>((resolve, reject) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const proc = require("child_process").spawn(
-      "flyctl",
-      // --remote-only: build on Fly's remote builders, not locally
-      // --ha=false:    deploy exactly one machine (avoid the default HA pair)
-      // --yes:         accept any interactive prompts non-interactively (CI-safe)
-      ["deploy", "--remote-only", "--ha=false", "--app", appName, "--yes"],
-      {
-        cwd: dir,
-        env: flyctlEnv(),
-        // detached=true gives flyctl its own process group so SIGKILL can reach
-        // all child processes (the remote builder, any background agents) at once.
-        detached: true,
-      },
-    );
+  // Run one flyctl attempt.  Resolves "success" (exit 0) or "stalled" (output
+  // silent for stallSilenceMs).  Throws DeployError for a non-stall failure.
+  const runOnce = (): Promise<"success" | "stalled"> =>
+    new Promise<"success" | "stalled">((resolve, reject) => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const proc = require("child_process").spawn(
+        "flyctl",
+        flyArgs,
+        {
+          cwd: dir,
+          env: flyctlEnv(),
+          // detached=true gives flyctl its own process group so SIGKILL reaches
+          // all child processes (the remote builder, any background agents) at once.
+          detached: true,
+        },
+      );
 
-    // Register so fail() (timeout / shutdown abort) and the reaper can kill this.
-    if (proc.pid !== undefined) {
-      _activeProcesses.set(deploymentId, () => killProcessGroup(proc.pid!));
-    }
-
-    // Build timeout: kills the process group and rejects if flyctl goes silent.
-    // Covers both the image build/push phase and machine creation/start (both run
-    // inside this single flyctl command).
-    const buildTimer = setTimeout(() => {
-      _activeProcesses.delete(deploymentId);
-      if (proc.pid !== undefined) killProcessGroup(proc.pid);
-      reject(new DeployError("timeout", "Fly did not respond in time. Please deploy again."));
-    }, buildTimeoutMs);
-
-    proc.stdout.on("data", (chunk: Buffer) => {
-      const lines = chunk.toString().split("\n").filter(Boolean);
-      for (const line of lines) {
-        const scrubbed = scrubSecrets(line);
-        outputLines.push(scrubbed);
-        log(deploymentId, scrubbed);
+      // Register so fail() (timeout / shutdown abort) and the reaper can kill this.
+      if (proc.pid !== undefined) {
+        _activeProcesses.set(deploymentId, () => killProcessGroup(proc.pid!));
       }
-    });
-    // stderr carries flyctl progress, warnings, and error messages — send it
-    // to the SSE stream the same way as stdout so users see it in real time.
-    proc.stderr.on("data", (chunk: Buffer) => {
-      const lines = chunk.toString().split("\n").filter(Boolean);
-      for (const line of lines) {
-        const scrubbed = scrubSecrets(line);
-        outputLines.push(scrubbed);
-        log(deploymentId, scrubbed);
-      }
+
+      let lastOutputAt = Date.now();
+      let _resolved = false;
+      // True once a line matching isBuildStartLine() is seen.  The stall watcher
+      // returns early until then — a silent builder wake-up is not a stall.
+      let buildOutputStarted = false;
+
+      // Declare first so each timer can clear the other.
+      let buildTimer!: ReturnType<typeof setTimeout>;
+      let stallWatcher!: ReturnType<typeof setInterval>;
+
+      stallWatcher = setInterval(() => {
+        if (_resolved) return;
+        if (!buildOutputStarted) return; // silent pre-build — not a stall yet
+        if (Date.now() - lastOutputAt < stallSilenceMs) return;
+        _resolved = true;
+        clearInterval(stallWatcher);
+        clearTimeout(buildTimer);
+        _activeProcesses.delete(deploymentId);
+        stepLog(deploymentId, "flyctl_stall_detected");
+        const pid = proc.pid;
+        if (pid !== undefined) {
+          try { process.kill(-pid, "SIGINT"); } catch { /* already dead */ }
+          setTimeout(() => {
+            try { process.kill(-pid, "SIGKILL"); } catch { /* already dead */ }
+          }, 20_000);
+        }
+        resolve("stalled");
+      }, stallCheckMs);
+
+      // Build timeout: overall hard cap for this single attempt.
+      buildTimer = setTimeout(() => {
+        if (_resolved) return;
+        _resolved = true;
+        clearInterval(stallWatcher);
+        _activeProcesses.delete(deploymentId);
+        if (proc.pid !== undefined) killProcessGroup(proc.pid);
+        reject(new DeployError("timeout", "Fly did not respond in time. Please deploy again."));
+      }, buildTimeoutMs);
+
+      const handleChunk = (chunk: Buffer) => {
+        if (_resolved) return;
+        const lines = chunk.toString().split("\n").filter(Boolean);
+        for (const line of lines) {
+          const scrubbed = scrubSecrets(line);
+          outputLines.push(scrubbed);
+          log(deploymentId, scrubbed);
+          if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
+            buildOutputStarted = true;
+          }
+        }
+        lastOutputAt = Date.now();
+      };
+
+      // stdout and stderr both carry flyctl progress — forward both to SSE.
+      proc.stdout.on("data", handleChunk);
+      proc.stderr.on("data", handleChunk);
+
+      // Without this handler, a missing flyctl binary raises ENOENT outside the
+      // Promise and the catch block in runDeploy never fires.
+      proc.on("error", (err: Error) => {
+        if (_resolved) return;
+        _resolved = true;
+        clearInterval(stallWatcher);
+        clearTimeout(buildTimer);
+        _activeProcesses.delete(deploymentId);
+        reject(err);
+      });
+
+      proc.on("close", (code: number) => {
+        if (_resolved) return;
+        _resolved = true;
+        clearInterval(stallWatcher);
+        clearTimeout(buildTimer);
+        _activeProcesses.delete(deploymentId);
+        if (code !== 0) {
+          // When flyctl gets an unrecognised flag it prints usage text; surface
+          // only the actionable "Error:" line so the message stays useful.
+          const failureLine = extractBuildFailureLine(outputLines);
+          const detail = failureLine ?? `Last output:\n${outputLines.slice(-20).join("\n")}`;
+          reject(new DeployError("deploy", `Build or deploy failed. ${detail}`));
+          return;
+        }
+        resolve("success");
+      });
     });
 
-    // Without this handler, a missing flyctl binary raises ENOENT outside the
-    // Promise and the catch block in runDeploy never fires, leaving the SSE
-    // stream stuck on keep-alive pings.
-    proc.on("error", (err: Error) => {
-      clearTimeout(buildTimer);
-      _activeProcesses.delete(deploymentId);
-      reject(err);
-    });
+  // ── First attempt ──────────────────────────────────────────────────────────
+  const firstResult = await runOnce();
+  if (firstResult === "success") return;
 
-    proc.on("close", (code: number) => {
-      clearTimeout(buildTimer);
-      _activeProcesses.delete(deploymentId);
-      if (code !== 0) {
-        // When flyctl gets an unrecognised flag it prints ~20 lines of usage
-        // text instead of a useful error.  Detect that case and surface only
-        // the single "Error:" line so the failure message stays actionable.
-        const failureLine = extractBuildFailureLine(outputLines);
-        // outputLines is already scrubbed; fall back to last 20 lines when no pattern matches.
-        const detail = failureLine ?? `Last output:\n${outputLines.slice(-20).join("\n")}`;
-        reject(new DeployError("deploy", `Build or deploy failed. ${detail}`));
-        return;
-      }
-      resolve();
-    });
-  });
+  // ── Stall detected — retry exactly once ───────────────────────────────────
+  log(deploymentId, "Fly's image registry stalled. Retrying the build once…");
+  stepLog(deploymentId, "flyctl_deploy_retry");
+
+  const retryResult = await runOnce();
+  if (retryResult === "success") return;
+
+  // ── Retry also stalled ────────────────────────────────────────────────────
+  throw new DeployError(
+    "timeout",
+    "Fly's image registry did not respond. Please deploy again.",
+  );
 }
 
 export async function runDeploy(args: RunDeployArgs): Promise<void> {

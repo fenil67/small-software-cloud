@@ -255,3 +255,17 @@ export interface AppEnvVar {
   updated_at: string;
   updated_by_email: string | null;
 }
+
+export interface RuntimeLogEntry {
+  id: string;
+  ts: string;
+  instance: string | null;
+  region: string | null;
+  level: string | null;
+  line: string;
+}
+
+export interface RuntimeLogsResponse {
+  logs: RuntimeLogEntry[];
+  next_before: string | null;
+}

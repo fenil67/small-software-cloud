@@ -88,6 +88,7 @@ function request(
   url: string,
   opts: {
     body?: unknown;
+    rawBody?: Buffer;
     headers?: Record<string, string>;
     formData?: FormData;
   } = {},
@@ -105,6 +106,10 @@ function request(
       postData = opts.formData.getBuffer();
       Object.assign(reqHeaders, opts.formData.getHeaders());
       reqHeaders["Content-Length"] = String(postData.length);
+    } else if (opts.rawBody !== undefined) {
+      postData = opts.rawBody;
+      if (!reqHeaders["Content-Type"]) reqHeaders["Content-Type"] = "application/octet-stream";
+      if (!reqHeaders["Content-Length"]) reqHeaders["Content-Length"] = String(opts.rawBody.length);
     } else if (opts.body !== undefined) {
       postData = JSON.stringify(opts.body);
       reqHeaders["Content-Type"] = "application/json";
@@ -1432,11 +1437,12 @@ async function main(): Promise<void> {
     if (binaryOk) {
       console.log(`  flyctl deploy --help → ${helpText.split("\n").length} lines`);
 
-      // These are the exact flags deployRunner passes.  --ha=false uses the --ha
-      // flag, so we check for "--ha" without the value suffix.
+      // These are the exact flags deployRunner passes.  --ha=false and
+      // --depot=false use the flag names without the value suffix.
       const requiredFlags: string[] = [
         "--remote-only",
         "--ha",
+        "--depot",
         "--app",
         "--yes",
       ];
@@ -3248,6 +3254,14 @@ async function main(): Promise<void> {
     df.includes("sha256sum")
       ? ok("X4: Dockerfile verifies flyctl download with sha256sum")
       : fail("X4: no sha256sum check of flyctl download in Dockerfile");
+
+    // X5: Dockerfile must write wire_guard_websockets: true to the runtime app
+    // user's flyctl config so deployRunner can tunnel WireGuard over WebSockets
+    // in Railway containers.  Config key verified from: flyctl wireguard
+    // websockets enable → ~/.fly/config.yml shows "wire_guard_websockets: true".
+    (df.includes("wire_guard_websockets: true") && df.includes("/home/app/.fly/config.yml"))
+      ? ok("X5: Dockerfile writes wire_guard_websockets: true to app user flyctl config")
+      : fail("X5: Dockerfile missing wire_guard_websockets setup for /home/app/.fly/config.yml");
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -5870,6 +5884,12 @@ async function main(): Promise<void> {
         ? ok("AE4: proxy token NOT in any API error log")
         : fail("AE4: proxy token leaked into API error log", leakyLog.slice(0, 100));
 
+      // (e) deploy argv contains --depot=false (Depot disabled to avoid registry stalls)
+      const ae4DeployCall = calls.find((a) => a.startsWith("deploy ")) ?? "";
+      ae4DeployCall.includes("--depot=false")
+        ? ok("AE4: deploy argv contains --depot=false")
+        : fail("AE4: deploy argv missing --depot=false", ae4DeployCall.slice(0, 200));
+
       // Verify the proxy_credentials row exists in the DB
       const { rows: credRows } = await pool.query<{ app_id: string }>(
         "SELECT app_id FROM proxy_credentials WHERE app_id = $1", [ae4.app_id],
@@ -6023,6 +6043,119 @@ async function main(): Promise<void> {
       // Reset
       await request("POST", "/test/set-egress-fail", { body: { fail: false } });
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+    }
+  }
+
+  // ── AE-M1 (.bak mutation): drop --depot=false → AE4 deploy-argv check fails ─
+  // Mutate deployRunner.ts to remove --depot=false from flyArgs.  A real deploy
+  // will produce a call without the flag; AE4's (e) assertion catches it.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_ARGS = `["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"]`;
+    const MUTATED_ARGS  = `["deploy", "--remote-only", "--ha=false", "--app", appName, "--yes"] /* MUTATED — depot removed */`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_ARGS, MUTATED_ARGS);
+
+    if (mutatedSrc === originalSrc) {
+      fail("AE-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        // Fresh org + API key (re-use existing AE user)
+        const { rows: aem1OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_aem1','AEM1 Org','aem1-org') RETURNING id",
+        );
+        const aem1OrgId = aem1OrgRows[0].id;
+        const { rows: aem1UserRows } = await pool.query<{ id: string }>(
+          "SELECT id FROM users LIMIT 1",
+        );
+        const aem1UserId = aem1UserRows[0]?.id;
+        if (aem1UserId) {
+          await pool.query(
+            `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'admin')
+             ON CONFLICT DO NOTHING`,
+            [aem1OrgId, aem1UserId],
+          );
+        }
+        const { fullKey: aem1Key, keyPrefix: aem1KP, keyHash: aem1KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'aem1-key',$2,$3,'{read,deploy,manage}')`,
+          [aem1OrgId, aem1KP, aem1KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+        await request("POST", "/test/clear-flyctl-capture");
+
+        const aem1Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "aem1-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const aem1Form = new FormData();
+        aem1Form.append("code", aem1Zip, { filename: "app.zip", contentType: "application/zip" });
+        aem1Form.append("app_name", "aem1-app");
+        const aem1Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(aem1Key), formData: aem1Form,
+        });
+        const { deployment_id: aem1DepId } = aem1Intake.body as Record<string, string>;
+
+        await pollDeployment(aem1DepId, aem1Key, 15000);
+
+        const aem1Capture = await request("GET", "/test/get-flyctl-calls");
+        const { calls: aem1Calls } = aem1Capture.body as { calls: string[] };
+        const aem1DeployCall = aem1Calls.find((a) => a.startsWith("deploy ")) ?? "";
+
+        !aem1DeployCall.includes("--depot=false")
+          ? ok('AE-M1 (.bak): deploy argv missing --depot=false → "AE4: deploy argv contains --depot=false" FAILS — mutation killed')
+          : fail("AE-M1 (.bak): mutation not effective — --depot=false still present", aem1DeployCall.slice(0, 200));
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        await pool.query("DELETE FROM orgs WHERE id=$1", [aem1OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
     }
   }
 
@@ -17328,6 +17461,811 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  // SR: Stall detection and retry logic
+  //
+  // Uses real deployRunner with the stall / stall_once fake flyctl modes and a
+  // short DEPLOY_STALL_SILENCE_MS (600 ms) so tests complete in a few seconds.
+  //
+  // SR-1: stall_once → deployment succeeds after one retry; flyctl spawned twice;
+  //        first process group killed; SSE has the "stalled" retry log line.
+  // SR-2: stall twice → deployment fails; stage=timeout; "did not respond";
+  //        destroyFlyApp called (first deploy).
+  // SR-3: normal failure (exit 1) → deployment fails; flyctl spawned exactly once,
+  //        no retry; stage=deploy.
+  // SR-4: hard cap fires before stall timeout → deployment fails; stage=timeout;
+  //        flyctl spawned exactly once.
+  // ════════════════════════════════════════════════════════════════════════════
+  section("SR: Stall detection and retry logic");
+  {
+    type SrFlyCall = { fn: string; arg: string; body?: Record<string, unknown> };
+    const getSrFlyLog = async (): Promise<SrFlyCall[]> =>
+      ((await request("GET", "/test/fly-call-log")).body as { calls?: SrFlyCall[] }).calls ?? [];
+    const resetSrFlyLog = () => request("POST", "/test/reset-fly-call-log");
+    const resetSpawnLog = () => request("POST", "/test/reset-flyctl-spawn-log");
+    const getSpawnCount = async (): Promise<number> =>
+      ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+
+    // Fresh org + API key for all SR sub-tests
+    const { rows: srOrgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_sr','SR Org','sr-org') RETURNING id",
+    );
+    const srOrgId = srOrgRows[0].id;
+    const { fullKey: srKey, keyPrefix: srKP, keyHash: srKH } = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+       VALUES ($1,'sr-key',$2,$3,'{read,deploy,manage}')`,
+      [srOrgId, srKP, srKH],
+    );
+
+    // Minimal valid zip shared across all SR deploys
+    const srZip = await buildZip({
+      "package.json": JSON.stringify({
+        name: "sr-test-app",
+        version: "1.0.0",
+        scripts: { start: "node index.js" },
+      }),
+      "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+    });
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+
+    // ── SR-1: stall_once → success after retry ──────────────────────────────
+    {
+      console.log(DIM("\n  SR-1: stall_once → deployment succeeds after retry"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+      await resetSpawnLog();
+      await resetSrFlyLog();
+
+      const sr1Form = new FormData();
+      sr1Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr1Form.append("app_name", "sr1-app");
+      const sr1Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr1Form,
+      });
+      sr1Intake.status === 202
+        ? ok("SR-1: intake accepted (202)")
+        : fail("SR-1: intake should 202", `got ${sr1Intake.status} ${JSON.stringify(sr1Intake.body)}`);
+
+      const { deployment_id: sr1DepId } = sr1Intake.body as Record<string, string>;
+
+      // Open SSE stream before the stall fires
+      const sr1StreamPromise = streamRequest(
+        `/v1/deployments/${sr1DepId}/stream`,
+        authHeaders(srKey),
+      );
+
+      // Poll for PID written by the stalling flyctl (up to 4 s)
+      let sr1Pid: number | null = null;
+      const sr1PidDeadline = Date.now() + 4000;
+      while (sr1Pid === null && Date.now() < sr1PidDeadline) {
+        const pr = await request("GET", "/test/flyctl-hang-pid");
+        sr1Pid = (pr.body as { pid?: number | null }).pid ?? null;
+        if (sr1Pid === null) await new Promise<void>((r) => setTimeout(r, 100));
+      }
+      sr1Pid !== null
+        ? ok("SR-1: stalling flyctl wrote PID file")
+        : fail("SR-1: stalling flyctl never wrote PID file");
+
+      // Wait for stream to close (stall → retry → success)
+      const sr1Events = await sr1StreamPromise;
+      const sr1Parsed = sr1Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE must contain the retry log line
+      sr1Parsed.some((e) => e.type === "log" && typeof e.message === "string" && (e.message as string).includes("stalled"))
+        ? ok("SR-1: SSE has 'stalled' retry log line")
+        : fail("SR-1: SSE missing retry log line", JSON.stringify(sr1Parsed.filter((e) => e.type === "log").slice(-6)));
+
+      // Deployment should succeed
+      const sr1Poll = await pollDeployment(sr1DepId, srKey, 8000);
+      sr1Poll.status === "success"
+        ? ok("SR-1: deployment=success after stall_once retry")
+        : fail("SR-1: expected status=success", sr1Poll.status);
+
+      // flyctl spawned exactly twice
+      const sr1Count = await getSpawnCount();
+      sr1Count === 2
+        ? ok("SR-1: flyctl spawned exactly twice")
+        : fail("SR-1: expected spawn count=2", String(sr1Count));
+
+      // First process group must be dead (SIGINT was sent in stall watcher)
+      if (sr1Pid !== null) {
+        let sr1PidAlive = true;
+        const sr1KillDeadline = Date.now() + 500;
+        while (sr1PidAlive && Date.now() < sr1KillDeadline) {
+          const ar = await request("GET", `/test/is-pid-alive/${sr1Pid}`);
+          sr1PidAlive = (ar.body as { alive?: boolean }).alive ?? true;
+          if (sr1PidAlive) await new Promise<void>((r) => setTimeout(r, 50));
+        }
+        !sr1PidAlive
+          ? ok("SR-1: first flyctl process group killed after stall")
+          : fail("SR-1: first flyctl still alive — SIGINT did not reach process group");
+      }
+    }
+
+    // ── SR-2: stall twice → fail stage=timeout, destroyFlyApp called ─────────
+    {
+      console.log(DIM("\n  SR-2: stall twice → fail stage=timeout, destroyFlyApp called"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall" } });
+      await resetSpawnLog();
+      await resetSrFlyLog();
+
+      const sr2Form = new FormData();
+      sr2Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr2Form.append("app_name", "sr2-app");
+      const sr2Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr2Form,
+      });
+      sr2Intake.status === 202
+        ? ok("SR-2: intake accepted (202)")
+        : fail("SR-2: intake should 202", `got ${sr2Intake.status} ${JSON.stringify(sr2Intake.body)}`);
+
+      const { deployment_id: sr2DepId, app_id: sr2AppId } = sr2Intake.body as Record<string, string>;
+
+      // Stream closes on failure
+      const sr2Events = await streamRequest(`/v1/deployments/${sr2DepId}/stream`, authHeaders(srKey));
+      const sr2Parsed = sr2Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE error event with stage=timeout
+      sr2Parsed.some((e) => e.type === "error" && e.stage === "timeout")
+        ? ok("SR-2: SSE has error event with stage=timeout")
+        : fail("SR-2: SSE missing timeout error event", JSON.stringify(sr2Parsed.slice(-4)));
+
+      // failure_message contains "did not respond"
+      const sr2ErrEvt = sr2Parsed.find((e) => e.type === "error" && e.stage === "timeout");
+      (sr2ErrEvt?.message as string | undefined ?? "").includes("did not respond")
+        ? ok("SR-2: SSE error message contains 'did not respond'")
+        : fail("SR-2: unexpected SSE error message", String(sr2ErrEvt?.message));
+
+      // DB
+      const sr2Poll = await pollDeployment(sr2DepId, srKey, 8000);
+      sr2Poll.status === "failed"
+        ? ok("SR-2: deployment=failed")
+        : fail("SR-2: expected status=failed", sr2Poll.status);
+      sr2Poll.failure_stage === "timeout"
+        ? ok("SR-2: failure_stage=timeout")
+        : fail("SR-2: expected failure_stage=timeout", String(sr2Poll.failure_stage));
+      (sr2Poll.failure_message ?? "").includes("did not respond")
+        ? ok("SR-2: failure_message contains 'did not respond'")
+        : fail("SR-2: unexpected failure_message in DB", String(sr2Poll.failure_message));
+
+      // flyctl spawned exactly twice (both stalled)
+      const sr2Count = await getSpawnCount();
+      sr2Count === 2
+        ? ok("SR-2: flyctl spawned exactly twice (both stalled)")
+        : fail("SR-2: expected spawn count=2", String(sr2Count));
+
+      // destroyFlyApp called — this was a first deploy
+      await new Promise<void>((r) => setTimeout(r, 600));
+      const sr2Log = await getSrFlyLog();
+      sr2Log.some((c) => c.fn === "destroyFlyApp")
+        ? ok("SR-2: destroyFlyApp called — first-deploy Fly app cleaned up after double stall")
+        : fail("SR-2: destroyFlyApp not called", JSON.stringify(sr2Log.map((c) => c.fn)));
+
+      // fly_app_id cleared in DB
+      const { rows: sr2AppRows } = await pool.query<{ fly_app_id: string | null }>(
+        "SELECT fly_app_id FROM apps WHERE id=$1", [sr2AppId],
+      );
+      sr2AppRows[0]?.fly_app_id === null
+        ? ok("SR-2: fly_app_id=NULL after double-stall first deploy")
+        : fail("SR-2: fly_app_id should be NULL", sr2AppRows[0]?.fly_app_id ?? "");
+    }
+
+    // ── SR-3: normal failure → spawned once, no retry ─────────────────────────
+    {
+      console.log(DIM("\n  SR-3: normal failure → spawned once, no retry"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+      await resetSpawnLog();
+
+      const sr3Form = new FormData();
+      sr3Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr3Form.append("app_name", "sr3-app");
+      const sr3Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr3Form,
+      });
+      sr3Intake.status === 202
+        ? ok("SR-3: intake accepted (202)")
+        : fail("SR-3: intake should 202", `got ${sr3Intake.status} ${JSON.stringify(sr3Intake.body)}`);
+
+      const { deployment_id: sr3DepId } = sr3Intake.body as Record<string, string>;
+
+      // Stream closes on failure
+      await streamRequest(`/v1/deployments/${sr3DepId}/stream`, authHeaders(srKey));
+
+      // failure_stage should be "deploy" (not retried → not "timeout")
+      const sr3Poll = await pollDeployment(sr3DepId, srKey, 5000);
+      sr3Poll.status === "failed"
+        ? ok("SR-3: deployment=failed on normal failure")
+        : fail("SR-3: expected status=failed", sr3Poll.status);
+      sr3Poll.failure_stage === "deploy"
+        ? ok("SR-3: failure_stage=deploy (not timeout — no retry)")
+        : fail("SR-3: expected failure_stage=deploy", String(sr3Poll.failure_stage));
+
+      // flyctl spawned exactly once
+      const sr3Count = await getSpawnCount();
+      sr3Count === 1
+        ? ok("SR-3: flyctl spawned exactly once — no retry on normal failure")
+        : fail("SR-3: expected spawn count=1", String(sr3Count));
+    }
+
+    // ── SR-4: hard cap fires before stall timeout ──────────────────────────────
+    {
+      console.log(DIM("\n  SR-4: hard cap fires before stall timeout"));
+
+      // stallSilenceMs=10 000 ms (long), hardCapMs=800 ms (fires well before stall)
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 10000, buildMs: 20000, hardCapMs: 800 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall" } });
+      await resetSpawnLog();
+
+      const sr4Form = new FormData();
+      sr4Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr4Form.append("app_name", "sr4-app");
+      const sr4Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr4Form,
+      });
+      sr4Intake.status === 202
+        ? ok("SR-4: intake accepted (202)")
+        : fail("SR-4: intake should 202", `got ${sr4Intake.status} ${JSON.stringify(sr4Intake.body)}`);
+
+      const { deployment_id: sr4DepId } = sr4Intake.body as Record<string, string>;
+
+      // Stream closes when hard cap fires
+      const sr4Events = await streamRequest(`/v1/deployments/${sr4DepId}/stream`, authHeaders(srKey));
+      const sr4Parsed = sr4Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // SSE error stage=timeout
+      sr4Parsed.some((e) => e.type === "error" && e.stage === "timeout")
+        ? ok("SR-4: SSE has error stage=timeout from hard cap")
+        : fail("SR-4: SSE missing timeout event", JSON.stringify(sr4Parsed.slice(-4)));
+
+      // DB: failed / timeout
+      const sr4Poll = await pollDeployment(sr4DepId, srKey, 5000);
+      sr4Poll.status === "failed"
+        ? ok("SR-4: deployment=failed from hard cap")
+        : fail("SR-4: expected status=failed", sr4Poll.status);
+      sr4Poll.failure_stage === "timeout"
+        ? ok("SR-4: failure_stage=timeout from hard cap")
+        : fail("SR-4: expected failure_stage=timeout", String(sr4Poll.failure_stage));
+
+      // flyctl spawned exactly once — hard cap prevented retry
+      const sr4Count = await getSpawnCount();
+      sr4Count === 1
+        ? ok("SR-4: flyctl spawned exactly once — hard cap prevented retry")
+        : fail("SR-4: expected spawn count=1", String(sr4Count));
+    }
+
+    // ── SR-5: silent pre-build → succeeds, spawned once ──────────────────────
+    // Fake flyctl is silent for 2 s (> stallSilenceMs=400 ms), then prints a
+    // build start line and exits 0.  With the fix the stall watcher is not
+    // armed during the silent phase, so the deploy succeeds without a retry.
+    {
+      console.log(DIM("\n  SR-5: silent pre-build (2 s silence → build line → exit 0) → succeeds"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 400, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "silent_then_success" } });
+      await resetSpawnLog();
+
+      const sr5Form = new FormData();
+      sr5Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr5Form.append("app_name", "sr5-app");
+      const sr5Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr5Form,
+      });
+      sr5Intake.status === 202
+        ? ok("SR-5: intake accepted (202)")
+        : fail("SR-5: intake should 202", `got ${sr5Intake.status} ${JSON.stringify(sr5Intake.body)}`);
+
+      const { deployment_id: sr5DepId } = sr5Intake.body as Record<string, string>;
+
+      // Wait for stream to close (should succeed after ~2 s)
+      await streamRequest(`/v1/deployments/${sr5DepId}/stream`, authHeaders(srKey));
+
+      const sr5Poll = await pollDeployment(sr5DepId, srKey, 10000);
+      sr5Poll.status === "success"
+        ? ok("SR-5: deployment=success — silent pre-build not misclassified as stall")
+        : fail("SR-5: expected status=success (stall fired too early)", sr5Poll.status);
+
+      const sr5Count = await getSpawnCount();
+      sr5Count === 1
+        ? ok("SR-5: flyctl spawned exactly once — no retry needed")
+        : fail("SR-5: expected spawn count=1", String(sr5Count));
+    }
+
+    // Cleanup
+    await pool.query("DELETE FROM orgs WHERE id=$1", [srOrgId]);
+  }
+
+  // ── SR-M1 (.bak mutation): remove retry → SR-1 stall-then-success fails ───
+  // Mutate deployRunner.ts to throw immediately on the first stall instead of
+  // retrying.  With stall_once mode, the deployment will fail (stage=timeout)
+  // instead of succeeding, and flyctl will only be spawned once.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    // Remove the retry block — replace it with an immediate throw
+    // Replace only the retry call+check — the existing throw on the next line stays,
+    // so the deployment fails with stage=timeout immediately on the first stall.
+    const ORIGINAL_RETRY =
+      `  const retryResult = await runOnce();\n` +
+      `  if (retryResult === "success") return;`;
+    const MUTATED_RETRY = `  // MUTATED \u2014 retry removed`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_RETRY, MUTATED_RETRY);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm1OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm1','SRM1 Org','srm1-org') RETURNING id",
+        );
+        const srm1OrgId = srm1OrgRows[0].id;
+        const { fullKey: srm1Key, keyPrefix: srm1KP, keyHash: srm1KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm1-key',$2,$3,'{read,deploy,manage}')`,
+          [srm1OrgId, srm1KP, srm1KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm1Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm1-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm1Form = new FormData();
+        srm1Form.append("code", srm1Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm1Form.append("app_name", "srm1-app");
+        const srm1Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm1Key), formData: srm1Form,
+        });
+        const { deployment_id: srm1DepId } = srm1Intake.body as Record<string, string>;
+
+        // Stream closes after the (now immediate) stall fail
+        await streamRequest(`/v1/deployments/${srm1DepId}/stream`, authHeaders(srm1Key));
+
+        // Spawn count should be 1 (no retry attempted)
+        const srm1Count = ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+        const srm1Poll = await pollDeployment(srm1DepId, srm1Key, 5000);
+
+        (srm1Poll.status === "failed" && srm1Count === 1)
+          ? ok('SR-M1 (.bak): no retry → spawn count=1 and deployment=failed → "SR-1: flyctl spawned exactly twice" FAILS — mutation killed')
+          : fail("SR-M1 (.bak): unexpected state — expected failed+count=1",
+              `status=${srm1Poll.status} spawnCount=${srm1Count}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm1OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M2 (.bak mutation): retry on every failure → SR-3 no-retry fails ───
+  // Mutate the close handler in runOnce() to resolve("stalled") on any non-zero
+  // exit, not just reject with DeployError.  mode=failure (exit 1) will then
+  // trigger a retry, making flyctl spawn twice instead of once.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_REJECT =
+      `          const failureLine = extractBuildFailureLine(outputLines);\n` +
+      `          const detail = failureLine ?? \`Last output:\\n\${outputLines.slice(-20).join("\\n")}\`;\n` +
+      `          reject(new DeployError("deploy", \`Build or deploy failed. \${detail}\`));\n` +
+      `          return;`;
+    const MUTATED_REJECT =
+      `          resolve("stalled"); // MUTATED \u2014 treat every failure as stall \u2192 retry on every failure\n` +
+      `          return;`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_REJECT, MUTATED_REJECT);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M2 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm2OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm2','SRM2 Org','srm2-org') RETURNING id",
+        );
+        const srm2OrgId = srm2OrgRows[0].id;
+        const { fullKey: srm2Key, keyPrefix: srm2KP, keyHash: srm2KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm2-key',$2,$3,'{read,deploy,manage}')`,
+          [srm2OrgId, srm2KP, srm2KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm2Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm2-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm2Form = new FormData();
+        srm2Form.append("code", srm2Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm2Form.append("app_name", "srm2-app");
+        const srm2Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm2Key), formData: srm2Form,
+        });
+        const { deployment_id: srm2DepId } = srm2Intake.body as Record<string, string>;
+
+        // Stream closes after the two "stalled" resolutions → DeployError("timeout")
+        await streamRequest(`/v1/deployments/${srm2DepId}/stream`, authHeaders(srm2Key));
+
+        // With the mutation, failure (exit 1) is treated as a stall → retry → spawn twice
+        const srm2Count = ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+
+        srm2Count >= 2
+          ? ok('SR-M2 (.bak): failure treated as stall → spawn count≥2 → "SR-3: flyctl spawned exactly once" FAILS — mutation killed')
+          : fail("SR-M2 (.bak): unexpected spawn count — mutation may not have applied",
+              `spawnCount=${srm2Count}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm2OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M3 (.bak mutation): skip killing first process → SR-1 PID-dead fails ─
+  // Mutate the stall watcher to remove the SIGINT call.  stall_once mode will
+  // still resolve "stalled" and retry, but the first process group is left alive.
+  // SR-1's "first flyctl process group killed" check then finds the PID alive.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    // Remove the SIGINT call from the stall watcher
+    const ORIGINAL_SIGINT =
+      `          try { process.kill(-pid, "SIGINT"); } catch { /* already dead */ }\n` +
+      `          setTimeout(() => {`;
+    const MUTATED_SIGINT =
+      `          // MUTATED \u2014 skip SIGINT to first process group\n` +
+      `          setTimeout(() => {`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_SIGINT, MUTATED_SIGINT);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M3 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm3OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm3','SRM3 Org','srm3-org') RETURNING id",
+        );
+        const srm3OrgId = srm3OrgRows[0].id;
+        const { fullKey: srm3Key, keyPrefix: srm3KP, keyHash: srm3KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm3-key',$2,$3,'{read,deploy,manage}')`,
+          [srm3OrgId, srm3KP, srm3KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_once" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm3Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm3-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm3Form = new FormData();
+        srm3Form.append("code", srm3Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm3Form.append("app_name", "srm3-app");
+        const srm3Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm3Key), formData: srm3Form,
+        });
+        const { deployment_id: srm3DepId } = srm3Intake.body as Record<string, string>;
+
+        // Open stream — will close on success (stall_once: stall → retry → succeed)
+        const srm3StreamPromise = streamRequest(
+          `/v1/deployments/${srm3DepId}/stream`,
+          authHeaders(srm3Key),
+        );
+
+        // Poll for PID from the stalling flyctl
+        let srm3Pid: number | null = null;
+        const srm3PidDeadline = Date.now() + 4000;
+        while (srm3Pid === null && Date.now() < srm3PidDeadline) {
+          const pr = await request("GET", "/test/flyctl-hang-pid");
+          srm3Pid = (pr.body as { pid?: number | null }).pid ?? null;
+          if (srm3Pid === null) await new Promise<void>((r) => setTimeout(r, 100));
+        }
+
+        // Wait for stream to close
+        await srm3StreamPromise;
+
+        if (srm3Pid !== null) {
+          // Brief wait for any async cleanup
+          await new Promise<void>((r) => setTimeout(r, 300));
+          const ar = await request("GET", `/test/is-pid-alive/${srm3Pid}`);
+          const srm3PidAlive = (ar.body as { alive?: boolean }).alive ?? false;
+
+          srm3PidAlive
+            ? ok('SR-M3 (.bak): first PID still alive (SIGINT skipped) → "SR-1: first flyctl process group killed" FAILS — mutation killed')
+            : fail("SR-M3 (.bak): expected PID still alive but it died — mutation not effective or PID reused");
+
+          // Clean up the orphaned process
+          try { process.kill(srm3Pid, "SIGKILL"); } catch { /* already gone */ }
+        } else {
+          fail("SR-M3 (.bak): stalling flyctl never wrote PID file — cannot verify mutation");
+        }
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm3OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M4 (.bak): arm stall watch from spawn → SR-5 (silent pre-build) fails ─
+  // Remove the `if (!buildOutputStarted) return;` guard from the stall watcher.
+  // With silent_then_success mode (2 s silence, stallSilenceMs=400), the stall
+  // fires during the silent phase → deployment fails instead of succeeding.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_GUARD =
+      `        if (!buildOutputStarted) return; // silent pre-build — not a stall yet\n`;
+    const MUTATED_GUARD =
+      `        // MUTATED — arm stall watch from spawn (pre-build guard removed)\n`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_GUARD, MUTATED_GUARD);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M4 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm4OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm4','SRM4 Org','srm4-org') RETURNING id",
+        );
+        const srm4OrgId = srm4OrgRows[0].id;
+        const { fullKey: srm4Key, keyPrefix: srm4KP, keyHash: srm4KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm4-key',$2,$3,'{read,deploy,manage}')`,
+          [srm4OrgId, srm4KP, srm4KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 400, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "silent_then_success" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm4Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm4-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm4Form = new FormData();
+        srm4Form.append("code", srm4Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm4Form.append("app_name", "srm4-app");
+        const srm4Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm4Key), formData: srm4Form,
+        });
+        const { deployment_id: srm4DepId } = srm4Intake.body as Record<string, string>;
+
+        await streamRequest(`/v1/deployments/${srm4DepId}/stream`, authHeaders(srm4Key));
+        const srm4Poll = await pollDeployment(srm4DepId, srm4Key, 15000);
+
+        (srm4Poll.status === "failed" && srm4Poll.failure_stage === "timeout")
+          ? ok('SR-M4 (.bak): pre-build guard removed → stall fires during silence → failed/timeout → "SR-5: deployment=success" FAILS — mutation killed')
+          : fail("SR-M4 (.bak): unexpected state — expected failed/timeout",
+              `status=${srm4Poll.status} stage=${srm4Poll.failure_stage}`);
+
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm4OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
+      }
+    }
+  }
+
+  // ── SR-M5 (.bak): remove websockets step from Dockerfile → X5 fails ────────
+  // Verifies X5 is not vacuous: removing the wire_guard_websockets config step
+  // from the Dockerfile makes X5 report failure.  Pure text check; no server
+  // restart needed.
+  {
+    const dfPath = path.join(__dirname, "..", "Dockerfile");
+    const bakPath = dfPath + ".bak";
+    const originalDf = fs.readFileSync(dfPath, "utf8");
+
+    const ORIGINAL_WG = `    printf 'wire_guard_websockets: true\\n' > /home/app/.fly/config.yml && \\\n`;
+    const MUTATED_WG  = `    # MUTATED — wire_guard_websockets line removed\n`;
+    const mutatedDf = originalDf.replace(ORIGINAL_WG, MUTATED_WG);
+
+    if (mutatedDf === originalDf) {
+      fail("SR-M5 (.bak): mutation target not found in Dockerfile — cannot apply");
+    } else {
+      try {
+        fs.writeFileSync(bakPath, originalDf);
+        fs.writeFileSync(dfPath, mutatedDf);
+
+        const df = fs.readFileSync(dfPath, "utf8");
+        const x5Pass = df.includes("wire_guard_websockets: true") && df.includes("/home/app/.fly/config.yml");
+        !x5Pass
+          ? ok('SR-M5 (.bak): wire_guard_websockets removed → X5 check fails — mutation killed')
+          : fail("SR-M5 (.bak): X5 still passes after removing wire_guard_websockets — mutation not effective");
+      } finally {
+        fs.writeFileSync(dfPath, originalDf);
+        fs.unlinkSync(bakPath);
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   // AU: Admin lists — users, workspaces, apps search/paging
   // ════════════════════════════════════════════════════════════════════════════
   section("AU: Admin lists — users, workspaces, apps search/paging");
@@ -17681,6 +18619,1967 @@ async function main(): Promise<void> {
         await waitForServer(60);
       }
     }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // RL: Runtime log ingestion, reads, SSE stream, reaper, mutations
+  // ════════════════════════════════════════════════════════════════════════════
+  section("RL: Runtime logs — ingest, read, stream, reaper, mutations");
+  {
+    // ── Shared fixtures ───────────────────────────────────────────────────────
+    const rlToken = "rl-test-ingest-token-secret";
+
+    // Set the ingest token in the test server
+    await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+    await request("POST", "/test/reset-ingest-state");
+
+    const rlIngestHeaders = { Authorization: `Bearer ${rlToken}` };
+
+    // Org A already seeded; create a dedicated app for RL tests
+    const { orgAId, orgBId, keyA, keyB } = await (async () => {
+      const userR = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id = 'clerk_user_test_seed'",
+      );
+      const userId = userR.rows[0]?.id;
+      const orgAR = await pool.query<{ id: string }>(
+        "SELECT id FROM orgs WHERE clerk_org_id = 'clerk_org_aaa'",
+      );
+      const orgBR = await pool.query<{ id: string }>(
+        "SELECT id FROM orgs WHERE clerk_org_id = 'clerk_org_bbb'",
+      );
+      const keyAR = await pool.query<{ key_prefix: string }>(
+        "SELECT key_prefix FROM api_keys WHERE org_id = $1 AND revoked_at IS NULL LIMIT 1",
+        [orgAR.rows[0].id],
+      );
+      const keyBR = await pool.query<{ key_prefix: string }>(
+        "SELECT key_prefix FROM api_keys WHERE org_id = $1 AND revoked_at IS NULL LIMIT 1",
+        [orgBR.rows[0].id],
+      );
+      return {
+        orgAId: orgAR.rows[0].id,
+        orgBId: orgBR.rows[0].id,
+        userId,
+        keyA: keyAR.rows[0]?.key_prefix, // not used directly but for reference
+        keyB: keyBR.rows[0]?.key_prefix,
+      };
+    })();
+
+    // Create a test app for org A with a fly_app_id the ingest endpoint can resolve
+    const rlFlyAppId = `ssc-rl-test-${Date.now()}`;
+    const rlAppId = (await pool.query<{ id: string }>(
+      `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+       VALUES ($1, 'rl-test-app', 'rl-test-app', 'zip', $2) RETURNING id`,
+      [orgAId, rlFlyAppId],
+    )).rows[0].id;
+
+    // Create a fresh API key for org A (read scope)
+    const rlKeyAData = generateApiKey();
+    const rlKeyBData = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes)
+       VALUES ($1, $2, $3, 'rl-read-a', ARRAY['read']::text[]),
+              ($4, $5, $6, 'rl-read-b', ARRAY['read']::text[])`,
+      [rlKeyAData.keyPrefix, rlKeyAData.keyHash, orgAId,
+       rlKeyBData.keyPrefix, rlKeyBData.keyHash, orgBId],
+    );
+    const rlHeadersA = { Authorization: `Bearer ${rlKeyAData.fullKey}` };
+    const rlHeadersB = { Authorization: `Bearer ${rlKeyBData.fullKey}` };
+
+    // ── RL-1: ingest happy path ────────────────────────────────────────────────
+    {
+      const payload = [
+        {
+          message: "app started",
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        },
+        {
+          message: "request received",
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      const r = await request("POST", "/internal/logs/ingest", {
+        body: payload,
+        headers: rlIngestHeaders,
+      });
+      r.status === 200
+        ? ok("RL-1: POST /internal/logs/ingest → 200")
+        : fail("RL-1: expected 200", String(r.status));
+      const b = r.body as { accepted?: number; dropped?: number; malformed?: number };
+      b.accepted === 2
+        ? ok("RL-1: accepted=2")
+        : fail("RL-1: expected accepted=2", JSON.stringify(b));
+      b.dropped === 0
+        ? ok("RL-1: dropped=0")
+        : fail("RL-1: expected dropped=0", JSON.stringify(b));
+      b.malformed === 0
+        ? ok("RL-1: malformed=0")
+        : fail("RL-1: expected malformed=0", JSON.stringify(b));
+    }
+
+    // ── RL-2: proxy-prefix filter — lines from proxy are dropped (RL-M2 killer) ──
+    {
+      await request("POST", "/test/reset-ingest-state");
+      const payload = [
+        {
+          message: "[ssc-proxy] health check ok",
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        },
+        {
+          message: "real app log",
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      const r = await request("POST", "/internal/logs/ingest", {
+        body: payload,
+        headers: rlIngestHeaders,
+      });
+      const b = r.body as { accepted?: number; dropped?: number; malformed?: number };
+      b.accepted === 1 && b.dropped === 1
+        ? ok("RL-2: proxy-prefix line dropped, non-proxy line accepted (RL-M2 killer)")
+        : fail("RL-2: proxy filter wrong", JSON.stringify(b));
+    }
+
+    // ── RL-3: secret scrubbing — FlyV1 token redacted in stored line (RL-M3 killer) ──
+    {
+      await request("POST", "/test/reset-ingest-state");
+      const fakeToken = "FlyV1 fm2_fakesecrettokenvalue123456";
+      const payload = [
+        {
+          message: `Connecting with token ${fakeToken}`,
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      const r = await request("POST", "/internal/logs/ingest", {
+        body: payload,
+        headers: rlIngestHeaders,
+      });
+      (r.body as { accepted?: number }).accepted === 1
+        ? ok("RL-3: scrub test line accepted")
+        : fail("RL-3: expected accepted=1", JSON.stringify(r.body));
+
+      // Read back via API and confirm the raw token is gone
+      const rRead = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, {
+        headers: rlHeadersA,
+      });
+      const rows = (rRead.body as { logs?: Array<{ line: string }> }).logs ?? [];
+      const scrubLine = rows.find((e) => e.line.includes("Connecting with token"));
+      !scrubLine?.line.includes("fm2_fakesecrettokenvalue123456")
+        ? ok("RL-3: fake FlyV1 token scrubbed from stored line (RL-M3 killer)")
+        : fail("RL-3: token leaked in stored line", String(scrubLine?.line?.slice(0, 100)));
+      scrubLine?.line.includes("[REDACTED]")
+        ? ok("RL-3: [REDACTED] marker present in stored line")
+        : fail("RL-3: [REDACTED] marker missing", String(scrubLine?.line?.slice(0, 100)));
+    }
+
+    // ── RL-4: missing ingest token → 503 ─────────────────────────────────────
+    {
+      await request("POST", "/test/set-log-ingest-token", { body: { token: null } });
+      const r = await request("POST", "/internal/logs/ingest", {
+        body: [{ message: "x", "fly.app.name": rlFlyAppId }],
+        headers: { Authorization: `Bearer ${rlToken}` },
+      });
+      r.status === 503
+        ? ok("RL-4: missing LOG_INGEST_TOKEN → 503")
+        : fail("RL-4: expected 503", String(r.status));
+      // Restore token
+      await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+    }
+
+    // ── RL-5: wrong token → 401 (RL-M1 killer) ───────────────────────────────
+    {
+      const r = await request("POST", "/internal/logs/ingest", {
+        body: [{ message: "x", "fly.app.name": rlFlyAppId }],
+        headers: { Authorization: "Bearer wrong-token-value" },
+      });
+      r.status === 401
+        ? ok("RL-5: wrong token → 401 (RL-M1 killer)")
+        : fail("RL-5: expected 401", String(r.status));
+    }
+
+    // ── RL-6: read API — cursor pagination ────────────────────────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      // Insert 5 more lines via ingest
+      for (let i = 0; i < 5; i++) {
+        await request("POST", "/internal/logs/ingest", {
+          body: [{
+            message: `pagination-line-${i}`,
+            "fly.app.name": rlFlyAppId,
+            "fly.app.instance": "inst-01",
+            "fly.region": "iad",
+            "log.level": "info",
+            timestamp: new Date().toISOString(),
+          }],
+          headers: rlIngestHeaders,
+        });
+      }
+
+      // Page 1 (limit 2, newest first)
+      const r1 = await request("GET", `/v1/apps/${rlAppId}/runtime-logs?limit=2`, {
+        headers: rlHeadersA,
+      });
+      r1.status === 200
+        ? ok("RL-6: GET /runtime-logs → 200")
+        : fail("RL-6: expected 200", String(r1.status));
+      const b1 = r1.body as { logs?: Array<{ id: string; line: string }>; next_before?: string | null };
+      Array.isArray(b1.logs) && b1.logs.length === 2
+        ? ok("RL-6: page 1 returns 2 logs")
+        : fail("RL-6: expected 2 logs", JSON.stringify(b1));
+      typeof b1.next_before === "string"
+        ? ok("RL-6: next_before cursor present for page 1")
+        : fail("RL-6: next_before should be a string", String(b1.next_before));
+
+      // Page 2 (using cursor)
+      if (b1.next_before) {
+        const r2 = await request("GET", `/v1/apps/${rlAppId}/runtime-logs?limit=2&before=${b1.next_before}`, {
+          headers: rlHeadersA,
+        });
+        r2.status === 200
+          ? ok("RL-6: page 2 (cursor) → 200")
+          : fail("RL-6: page 2 expected 200", String(r2.status));
+        const b2 = r2.body as { logs?: Array<{ id: string }>; next_before?: string | null };
+        Array.isArray(b2.logs) && b2.logs.length === 2
+          ? ok("RL-6: page 2 returns 2 logs")
+          : fail("RL-6: page 2 expected 2 logs", JSON.stringify(b2));
+        // Page 1 and page 2 should have different IDs
+        const ids1 = new Set((b1.logs ?? []).map((e) => e.id));
+        const anyOverlap = (b2.logs ?? []).some((e) => ids1.has(e.id));
+        !anyOverlap
+          ? ok("RL-6: page 1 and page 2 have disjoint ids")
+          : fail("RL-6: pages overlap", JSON.stringify(b2.logs));
+      }
+    }
+
+    // ── RL-7: org isolation — orgB key cannot read orgA app (RL-M4 killer) ────
+    {
+      const r = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, {
+        headers: rlHeadersB,
+      });
+      r.status === 404
+        ? ok("RL-7: orgB key cannot read orgA app → 404 (RL-M4 killer)")
+        : fail("RL-7: expected 404 for org isolation", String(r.status));
+    }
+
+    // ── SSE helpers ───────────────────────────────────────────────────────────
+    // Shared Clerk headers for SSE tests (re-used throughout RL-8 sub-tests)
+    const rlClerkHeaders = {
+      "x-test-clerk-user-id": "clerk_user_rl_stream",
+      "x-test-clerk-org-id": "clerk_org_aaa",
+      "x-test-clerk-org-role": "org:admin",
+    };
+
+    interface LiveCollector {
+      status: number;
+      events: Array<{ event: string; data: string }>;
+      comments: string[];
+      close: () => void;
+    }
+
+    /**
+     * Opens an SSE stream and returns as soon as the response headers arrive
+     * (i.e. after res.flushHeaders()). Collected events/comments are pushed
+     * into the returned arrays in real time. Call close() to destroy.
+     */
+    function startSseCollector(urlPath: string, hdrs: Record<string, string>): Promise<LiveCollector> {
+      return new Promise((resolve, reject) => {
+        const col: LiveCollector = { status: 0, events: [], comments: [], close: () => {} };
+        let resolved = false;
+        let buf = "";
+
+        const req2 = http.get(`${BASE_URL}${urlPath}`, { headers: hdrs }, (resp) => {
+          col.status = resp.statusCode ?? 0;
+          col.close = () => { req2.destroy(); };
+          if (!resolved) { resolved = true; resolve(col); }
+
+          resp.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const parts = buf.split("\n\n");
+            buf = parts.pop() ?? "";
+            for (const part of parts) {
+              const trimmed = part.trim();
+              if (!trimmed) continue;
+              if (trimmed.startsWith(":")) { col.comments.push(trimmed); continue; }
+              const ls = trimmed.split("\n");
+              let evName = "message";
+              let evData = "";
+              for (const l of ls) {
+                if (l.startsWith("event: ")) evName = l.slice(7).trim();
+                else if (l.startsWith("data: ")) evData = l.slice(6);
+              }
+              if (evData) col.events.push({ event: evName, data: evData });
+            }
+          });
+        });
+        req2.on("error", (e) => {
+          if (!resolved) { resolved = true; reject(e); }
+        });
+        setTimeout(() => {
+          if (!resolved) { resolved = true; reject(new Error("SSE header timeout")); }
+        }, 5_000);
+      });
+    }
+
+    // ── RL-8a: SSE backfill — seeded rows arrive immediately ─────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-poll-ms", { body: { ms: 50 } });
+
+      // Seed 3 rows via ingest
+      for (let i = 0; i < 3; i++) {
+        await request("POST", "/internal/logs/ingest", {
+          body: [{
+            message: `backfill-seed-${i}`,
+            "fly.app.name": rlFlyAppId,
+            "fly.app.instance": "inst-01",
+            "fly.region": "iad",
+            "log.level": "info",
+            timestamp: new Date().toISOString(),
+          }],
+          headers: rlIngestHeaders,
+        });
+      }
+
+      const col8a = await startSseCollector(`/v1/apps/${rlAppId}/runtime-logs/stream`, rlClerkHeaders);
+      col8a.status === 200
+        ? ok("RL-8a: SSE stream → 200")
+        : fail("RL-8a: expected 200", String(col8a.status));
+
+      // Wait for backfill events (backfill is synchronous on connect)
+      await new Promise<void>((r) => setTimeout(r, 300));
+      const backfillEvents = col8a.events.filter((e) => e.event === "log");
+      backfillEvents.length >= 3
+        ? ok(`RL-8a: backfill includes seeded rows (got ${backfillEvents.length})`)
+        : fail("RL-8a: expected ≥3 backfill events", String(backfillEvents.length));
+
+      col8a.close();
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-8b: SSE live — row ingested after connect arrives on stream ────────
+    {
+      const col8b = await startSseCollector(`/v1/apps/${rlAppId}/runtime-logs/stream`, rlClerkHeaders);
+      col8b.status === 200
+        ? ok("RL-8b: live stream connected")
+        : fail("RL-8b: expected 200", String(col8b.status));
+
+      // Wait past backfill
+      await new Promise<void>((r) => setTimeout(r, 150));
+
+      const liveMsg = `live-row-${Date.now()}`;
+      await request("POST", "/internal/logs/ingest", {
+        body: [{
+          message: liveMsg,
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        }],
+        headers: rlIngestHeaders,
+      });
+
+      // Wait for poll cycle (50ms poll + margin)
+      await new Promise<void>((r) => setTimeout(r, 300));
+
+      const found8b = col8b.events.some((e) => {
+        try { return (JSON.parse(e.data) as { line?: string }).line === liveMsg; } catch { return false; }
+      });
+      found8b
+        ? ok("RL-8b: row ingested after connect arrives on live stream")
+        : fail("RL-8b: live row not received", `events=${col8b.events.length}`);
+
+      col8b.close();
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-8c: SSE heartbeat — ping comment arrives ───────────────────────────
+    {
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: 80 } });
+
+      const col8c = await startSseCollector(`/v1/apps/${rlAppId}/runtime-logs/stream`, rlClerkHeaders);
+      await new Promise<void>((r) => setTimeout(r, 400));
+
+      col8c.comments.some((c) => c.startsWith(": ping"))
+        ? ok("RL-8c: heartbeat ': ping' comment received")
+        : fail("RL-8c: no heartbeat comment", `comments=${JSON.stringify(col8c.comments)}`);
+
+      col8c.close();
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // Shared helper: opens a stream on a given appId and resolves once status is known.
+    // Does NOT destroy the connection — caller must call close().
+    const openAndHoldOnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> => {
+      return new Promise((resolve) => {
+        let resolved = false;
+        const req2 = http.get(
+          `${BASE_URL}/v1/apps/${targetAppId}/runtime-logs/stream`,
+          { headers: rlClerkHeaders },
+          (resp) => {
+            const status = resp.statusCode ?? 0;
+            const close = () => { req2.destroy(); };
+            if (!resolved) { resolved = true; resolve({ status, close }); }
+          },
+        );
+        req2.on("error", () => {
+          if (!resolved) { resolved = true; resolve({ status: 0, close: () => {} }); }
+        });
+        setTimeout(() => {
+          if (!resolved) { resolved = true; resolve({ status: 0, close: () => { req2.destroy(); } }); }
+        }, 5_000);
+      });
+    };
+
+    // ── RL-8d: SSE concurrent cap — different apps, cap=3, 4th app → 429 (RL-M5 killer) ──
+    {
+      // Reduce cap to 3 for speed; restore after
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 3 } });
+      await request("POST", "/test/reset-ingest-state");
+
+      // Create 2 extra apps (rlAppId is already 1) for cross-app cap test
+      const rl8dApp2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app2', 'rl-8d-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app2-${Date.now()}`],
+      )).rows[0].id;
+      const rl8dApp3 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app3', 'rl-8d-app3', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app3-${Date.now() + 1}`],
+      )).rows[0].id;
+      const rl8dApp4 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-8d-app4', 'rl-8d-app4', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-8d-app4-${Date.now() + 2}`],
+      )).rows[0].id;
+
+      // Open one stream per app — 3 slots used (all different apps)
+      const held: Array<{ status: number; close: () => void }> = [];
+      for (const id of [rlAppId, rl8dApp2, rl8dApp3]) {
+        held.push(await openAndHoldOnApp(id));
+      }
+
+      // 4th stream on a 4th different app → 429 (at cap=3, all slots taken by different apps)
+      const r8d = await openAndHoldOnApp(rl8dApp4);
+      r8d.status === 429
+        ? ok("RL-8d: 4th stream on different app → 429 when at cross-app cap (RL-M5 killer)")
+        : fail("RL-8d: expected 429 for stream over cross-app cap", String(r8d.status));
+      r8d.close();
+
+      // ── RL-8e: closing frees a slot ────────────────────────────────────────
+      held[0].close();
+      await new Promise<void>((r) => setTimeout(r, 200));
+
+      const r8e = await openAndHoldOnApp(rl8dApp4);
+      r8e.status === 200
+        ? ok("RL-8e: closing a stream frees a slot (new connection → 200)")
+        : fail("RL-8e: expected 200 after freeing slot", String(r8e.status));
+
+      for (const c of held.slice(1)) c.close();
+      r8e.close();
+
+      await pool.query("DELETE FROM apps WHERE id = ANY($1)", [[rl8dApp2, rl8dApp3, rl8dApp4]]);
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-9: newest wins — same user + same app, 2nd stream evicts 1st ──────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+
+      // Create a second app to test cross-app cap still holds after newest-wins
+      const rl9App2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-9-app2', 'rl-9-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-9-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Stream A on rlAppId — occupies the 1 slot
+      const r9a = await openAndHoldOnApp(rlAppId);
+      r9a.status === 200
+        ? ok("RL-9a: first stream opens (200)")
+        : fail("RL-9a: first stream expected 200", String(r9a.status));
+
+      // Stream B on SAME app — should evict stream A and return 200 (not 429)
+      const r9b = await openAndHoldOnApp(rlAppId);
+      r9b.status === 200
+        ? ok("RL-9b: second stream on same app → 200 (newest wins, not 429)")
+        : fail("RL-9b: expected 200 for newest-wins (same app)", String(r9b.status));
+
+      // Wait for stream A's close event to settle
+      await new Promise<void>((r) => setTimeout(r, 300));
+
+      // Stream B still occupies the 1 slot; different app must get 429 (RL-M6 killer)
+      const r9c = await openAndHoldOnApp(rl9App2);
+      r9c.status === 429
+        ? ok("RL-9c: different app still blocked after newest-wins — slot freed exactly once (RL-M6 killer)")
+        : fail("RL-9c: expected 429 for different app after newest-wins", String(r9c.status));
+
+      r9b.close();
+      r9c.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rl9App2]);
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-10: heartbeat failure releases slot (RL-M7 killer) ────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: 80 } });
+      await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: true } });
+
+      // Create a second app so r10b uses a different app — avoids "newest wins"
+      // triggering regardless of whether heartbeat failure was handled.
+      const rl10App2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-10-app2', 'rl-10-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-10-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Open stream on rlAppId — occupies the 1 slot; heartbeat will fire and simulate failure
+      const r10a = await openAndHoldOnApp(rlAppId);
+      r10a.status === 200
+        ? ok("RL-10a: stream opens before heartbeat fires")
+        : fail("RL-10a: expected 200", String(r10a.status));
+
+      // Wait for heartbeat to fire and trigger cleanup
+      await new Promise<void>((r) => setTimeout(r, 400));
+
+      // Slot should be freed; a NEW DIFFERENT APP should get 200 (not "newest wins")
+      const r10b = await openAndHoldOnApp(rl10App2);
+      r10b.status === 200
+        ? ok("RL-10b: slot freed after heartbeat failure (RL-M7 killer)")
+        : fail("RL-10b: slot not freed after heartbeat failure", String(r10b.status));
+
+      r10a.close();
+      r10b.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rl10App2]);
+      await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: false } });
+      await request("POST", "/test/set-stream-ping-ms", { body: { ms: null } });
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-TDZ: TDZ regression — eviction during backfill cannot crash server ──
+    //
+    // Before the TDZ fix, cleanup() referenced const-declared timers that were
+    // only initialized AFTER the backfill await. If "newest wins" evicted a stream
+    // while its backfill was still pending, cleanup() threw ReferenceError, which
+    // crashed the process via uncaughtException. The backfill delay forces this race.
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: 2 } });
+      await request("POST", "/test/set-backfill-delay-ms", { body: { ms: 300 } });
+
+      const rlTdzApp2 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-tdz-app2', 'rl-tdz-app2', 'zip', $2) RETURNING id`,
+        [orgAId, `ssc-rl-tdz-app2-${Date.now()}`],
+      )).rows[0].id;
+
+      // Stream A: starts (backfill will sleep 300 ms — timers NOT yet set)
+      const rTdza = await openAndHoldOnApp(rlAppId);
+      rTdza.status === 200
+        ? ok("RL-TDZ-a: stream A opens (200)")
+        : fail("RL-TDZ-a: expected 200", String(rTdza.status));
+
+      // Stream B: same app → "newest wins" evicts A while A's backfill is still pending
+      const rTdzb = await openAndHoldOnApp(rlAppId);
+      rTdzb.status === 200
+        ? ok("RL-TDZ-b: stream B → 200 (newest wins while A in backfill)")
+        : fail("RL-TDZ-b: expected 200", String(rTdzb.status));
+
+      // Wait for A's delayed backfill + timer setup to complete
+      await new Promise<void>((r) => setTimeout(r, 500));
+
+      // Server must still be alive (the old code would have crashed here)
+      const rHealth = await request("GET", "/health");
+      rHealth.status === 200
+        ? ok("RL-TDZ-c: /health → 200 — server survived eviction during backfill")
+        : fail("RL-TDZ-c: server crashed after eviction during backfill", String(rHealth.status));
+
+      // Slot management must still be intact (new different-app stream gets 200)
+      const rTdzd = await openAndHoldOnApp(rlTdzApp2);
+      rTdzd.status === 200
+        ? ok("RL-TDZ-d: new stream on different app → 200 — slot state intact")
+        : fail("RL-TDZ-d: expected 200 after backfill eviction", String(rTdzd.status));
+
+      rTdza.close();
+      rTdzb.close();
+      rTdzd.close();
+      await pool.query("DELETE FROM apps WHERE id = $1", [rlTdzApp2]);
+      await request("POST", "/test/set-backfill-delay-ms", { body: { ms: null } });
+      await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // Restore poll interval to default
+    await request("POST", "/test/set-stream-poll-ms", { body: { ms: null } });
+
+    // ── RL-11: per-app rate limit — excess lines counted in dropped ───────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      await request("POST", "/test/set-rate-limit-max-lines", { body: { max: 3 } });
+
+      // Send 5 lines to the same app — only first 3 should be accepted
+      const r11 = await request("POST", "/internal/logs/ingest", {
+        body: Array.from({ length: 5 }, (_, i) => ({
+          message: `rate-limit-line-${i}`,
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        })),
+        headers: rlIngestHeaders,
+      });
+      const b11 = r11.body as { accepted?: number; dropped?: number };
+      b11.accepted === 3 && b11.dropped === 2
+        ? ok(`RL-11: rate limit max=3; sent 5 → accepted=${b11.accepted} dropped=${b11.dropped}`)
+        : fail("RL-11: unexpected rate limit counts", JSON.stringify(b11));
+
+      await request("POST", "/test/set-rate-limit-max-lines", { body: { max: null } });
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-12: NDJSON body accepted ───────────────────────────────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      const ndjsonLines = [
+        JSON.stringify({ message: "ndjson-line-0", "fly.app.name": rlFlyAppId, "fly.app.instance": "i", "fly.region": "iad", "log.level": "info", timestamp: new Date().toISOString() }),
+        JSON.stringify({ message: "ndjson-line-1", "fly.app.name": rlFlyAppId, "fly.app.instance": "i", "fly.region": "iad", "log.level": "info", timestamp: new Date().toISOString() }),
+      ].join("\n");
+
+      const r12 = await request("POST", "/internal/logs/ingest", {
+        rawBody: Buffer.from(ndjsonLines, "utf8"),
+        headers: { ...rlIngestHeaders, "Content-Type": "application/x-ndjson" },
+      });
+      const b12 = r12.body as { accepted?: number; dropped?: number; malformed?: number };
+      r12.status === 200 && b12.accepted === 2
+        ? ok(`RL-12: NDJSON body accepted (accepted=${b12.accepted})`)
+        : fail("RL-12: NDJSON not accepted", JSON.stringify(b12));
+
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-13: unknown fly app → dropped ─────────────────────────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      const r13 = await request("POST", "/internal/logs/ingest", {
+        body: [{
+          message: "log from unknown app",
+          "fly.app.name": "ssc-nonexistent-fly-app",
+          "fly.app.instance": "i",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        }],
+        headers: rlIngestHeaders,
+      });
+      const b13 = r13.body as { accepted?: number; dropped?: number };
+      b13.dropped === 1 && b13.accepted === 0
+        ? ok("RL-13: unknown fly app name → dropped")
+        : fail("RL-13: expected dropped=1", JSON.stringify(b13));
+
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-14: malformed event counted ───────────────────────────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      // Array containing one valid and one missing-fly.app.name event
+      const r14 = await request("POST", "/internal/logs/ingest", {
+        body: [
+          { message: "good line", "fly.app.name": rlFlyAppId, "fly.app.instance": "i", "fly.region": "iad", "log.level": "info", timestamp: new Date().toISOString() },
+          { missing_fly_app_name: true, "fly.region": "iad" }, // malformed: no fly.app.name
+          null,                                                  // malformed: not an object
+        ],
+        headers: rlIngestHeaders,
+      });
+      const b14 = r14.body as { accepted?: number; malformed?: number };
+      b14.accepted === 1 && b14.malformed === 2
+        ? ok(`RL-14: malformed events counted (accepted=${b14.accepted} malformed=${b14.malformed})`)
+        : fail("RL-14: unexpected malformed counts", JSON.stringify(b14));
+
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-15: line > 8 KiB truncated with [truncated] marker ────────────────
+    {
+      await request("POST", "/test/reset-ingest-state");
+      const bigLine = "x".repeat(10 * 1024); // 10 KiB — over 8 KiB limit
+      const r15 = await request("POST", "/internal/logs/ingest", {
+        body: [{
+          message: bigLine,
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "inst-01",
+          "fly.region": "iad",
+          "log.level": "info",
+          timestamp: new Date().toISOString(),
+        }],
+        headers: rlIngestHeaders,
+      });
+      (r15.body as { accepted?: number }).accepted === 1
+        ? ok("RL-15: oversized line accepted (truncated)")
+        : fail("RL-15: expected accepted=1", JSON.stringify(r15.body));
+
+      // Read back the row directly from the DB — limit=1 on the API might return a
+      // different row if another row was inserted in the same millisecond. Query by
+      // bytes column to find the one we just wrote.
+      const dbRows15 = await pool.query<{ line: string; bytes: number }>(
+        "SELECT line, bytes FROM app_runtime_logs WHERE app_id = $1 ORDER BY id DESC LIMIT 10",
+        [rlAppId],
+      );
+      const truncRow = dbRows15.rows.find((r) => r.bytes > 1000);
+      const storedLine = truncRow?.line ?? "";
+      const byteLen = Buffer.byteLength(storedLine, "utf8");
+      byteLen > 0 && byteLen <= 8 * 1024 + 20 // allow room for "[truncated]"
+        ? ok(`RL-15: stored line ≤ 8 KiB (${byteLen} bytes)`)
+        : fail("RL-15: stored line too long or missing", `${byteLen} bytes`);
+      storedLine.includes("[truncated]")
+        ? ok("RL-15: [truncated] marker present in stored line")
+        : fail("RL-15: [truncated] marker missing", storedLine.slice(0, 50));
+
+      await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-16: body > 5 MB → 413 ─────────────────────────────────────────────
+    {
+      // Send a request with Content-Length header exceeding 5 MB limit
+      const r16 = await request("POST", "/internal/logs/ingest", {
+        rawBody: Buffer.alloc(5 * 1024 * 1024 + 1),
+        headers: {
+          ...rlIngestHeaders,
+          "Content-Type": "application/json",
+          "Content-Length": String(5 * 1024 * 1024 + 1),
+        },
+      });
+      r16.status === 413
+        ? ok("RL-16: body > 5 MB → 413")
+        : fail("RL-16: expected 413", String(r16.status));
+    }
+
+    // ── RL-17: read access matrix ─────────────────────────────────────────────
+    {
+      // Create a no-scope key for org A
+      const noScopeKeyData = generateApiKey();
+      await pool.query(
+        `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes)
+         VALUES ($1, $2, $3, 'rl-no-scope', ARRAY[]::text[])`,
+        [noScopeKeyData.keyPrefix, noScopeKeyData.keyHash, orgAId],
+      );
+      const rlNoScopeHeaders = { Authorization: `Bearer ${noScopeKeyData.fullKey}` };
+
+      // 1. same-org Clerk session → 200
+      const r17a = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, { headers: rlClerkHeaders });
+      r17a.status === 200
+        ? ok("RL-17: same-org Clerk session → 200")
+        : fail("RL-17: expected 200 for Clerk session", String(r17a.status));
+
+      // 2. read-scope key → 200
+      const r17b = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, { headers: rlHeadersA });
+      r17b.status === 200
+        ? ok("RL-17: read-scope key → 200")
+        : fail("RL-17: expected 200 for read key", String(r17b.status));
+
+      // 3. no-scope key → 403
+      const r17c = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, { headers: rlNoScopeHeaders });
+      r17c.status === 403
+        ? ok("RL-17: no-scope key → 403")
+        : fail("RL-17: expected 403 for no-scope key", String(r17c.status));
+
+      // 4. other-org key → 404
+      const r17d = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, { headers: rlHeadersB });
+      r17d.status === 404
+        ? ok("RL-17: other-org key → 404")
+        : fail("RL-17: expected 404 for other org", String(r17d.status));
+
+      // 5. shared viewer from another org → 404
+      // Grant app_access to the seed user, then verify orgB key still can't read logs
+      // (app_access grants proxy access, not log access — log access is org-members only)
+      const seedUserR = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id = 'clerk_user_test_seed' LIMIT 1",
+      );
+      if (seedUserR.rows[0]) {
+        await pool.query(
+          `INSERT INTO app_access (app_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+          [rlAppId, seedUserR.rows[0].id],
+        );
+      }
+      // orgB key is still from a different org — app_access does not grant log access
+      const r17e = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, { headers: rlHeadersB });
+      r17e.status === 404
+        ? ok("RL-17: shared viewer from other org → 404 (logs not via shared access)")
+        : fail("RL-17: expected 404 for shared viewer", String(r17e.status));
+
+      // 6. deleted app → 404
+      const delApp17 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type)
+         VALUES ($1, 'rl-del17', 'rl-del17-${Date.now()}', 'zip') RETURNING id`,
+        [orgAId],
+      )).rows[0].id;
+      await pool.query("UPDATE apps SET deleted_at = now() WHERE id = $1", [delApp17]);
+      const r17f = await request("GET", `/v1/apps/${delApp17}/runtime-logs`, { headers: rlHeadersA });
+      r17f.status === 404
+        ? ok("RL-17: deleted app → 404")
+        : fail("RL-17: expected 404 for deleted app", String(r17f.status));
+
+      // 7. suspended app → 200 (logs still accessible when app is suspended)
+      const susApp17FlyId = `ssc-rl-sus17-${Date.now()}`;
+      const susApp17 = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-sus17', 'rl-sus17-${Date.now()}', 'zip', $2) RETURNING id`,
+        [orgAId, susApp17FlyId],
+      )).rows[0].id;
+      await pool.query("UPDATE apps SET suspended_at = now() WHERE id = $1", [susApp17]);
+      const r17g = await request("GET", `/v1/apps/${susApp17}/runtime-logs`, { headers: rlHeadersA });
+      r17g.status === 200
+        ? ok("RL-17: suspended app → 200 (logs still readable)")
+        : fail("RL-17: expected 200 for suspended app", String(r17g.status));
+    }
+
+    // ── RL-18: Real Vector nested-JSON event accepted ────────────────────────
+    // Root cause found in staging: parseEvent was reading flat dotted keys
+    // (ev["fly.app.name"]) but Vector sends nested JSON (ev.fly.app.name).
+    // Fix: nested path first, flat dotted key as fallback.
+    // Fixture: apps/api/scripts/fixtures/vector-event.json (captured from
+    //   `vector tap --outputs-of log_json` on staging shipper, 2026-11-30).
+    {
+      // ── RL-18a: Real nested Vector event → accepted=1, fields stored ─────
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const fixturePath = path.join(__dirname, "fixtures/vector-event.json");
+        const fixtureRaw = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as Record<string, unknown>;
+        // Deep-clone and swap the fixture app name for the test app
+        const vectorEvent = JSON.parse(JSON.stringify(fixtureRaw)) as {
+          fly: { app: { name: string } };
+          message: string;
+        };
+        vectorEvent.fly.app.name = rlFlyAppId;
+
+        const r18a = await request("POST", "/internal/logs/ingest", {
+          body: [vectorEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18a = r18a.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18a.status === 200 && b18a.accepted === 1 && b18a.malformed === 0
+          ? ok(`RL-18a: real Vector nested event accepted (accepted=1, malformed=0)`)
+          : fail("RL-18a: real Vector event not accepted", JSON.stringify(b18a));
+
+        // Stored row must have correct line, instance, region, level.
+        // Order by created_at DESC (server-side now()) not ts (app-provided timestamp
+        // from fixture which may predate earlier test rows).
+        const r18aRows = (await pool.query<{
+          line: string; instance: string | null; region: string | null; level: string | null;
+        }>(
+          "SELECT line, instance, region, level FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+          [rlAppId],
+        )).rows;
+        r18aRows[0]?.line === "tick 110"
+          ? ok("RL-18a: stored line = 'tick 110'")
+          : fail("RL-18a: wrong stored line", r18aRows[0]?.line ?? "(none)");
+        r18aRows[0]?.instance === "185deddcd51268"
+          ? ok("RL-18a: instance = '185deddcd51268'")
+          : fail("RL-18a: wrong instance", r18aRows[0]?.instance ?? "(null)");
+        r18aRows[0]?.region === "ord"
+          ? ok("RL-18a: region = 'ord'")
+          : fail("RL-18a: wrong region", r18aRows[0]?.region ?? "(null)");
+        r18aRows[0]?.level === "info"
+          ? ok("RL-18a: level = 'info'")
+          : fail("RL-18a: wrong level", r18aRows[0]?.level ?? "(null)");
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-18b: Builder event (fly-builder-*) dropped, NOT malformed ──────
+      // A second real event from the staging shipper: Fly's builder app.
+      // No app row in DB for "fly-builder-red-wind-3946" → resolveAppId = null
+      // → dropped++, NOT malformed++.
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const builderEvent = {
+          "event": {"provider": "app"},
+          "fly": {
+            "app": {"instance": "8e665ef77e9e28", "name": "fly-builder-red-wind-3946", "process_group": ""},
+            "region": "ord",
+            "zone": "9401",
+          },
+          "host": "9401",
+          "log": {"level": "info"},
+          "message": "time=\"2026-11-30T07:59:04.112373032Z\" level=info msg=\"Processing signal 'interrupt'\"",
+          "timestamp": "2026-11-30T07:59:04.112658098Z",
+        };
+        const r18b = await request("POST", "/internal/logs/ingest", {
+          body: [builderEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18b = r18b.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18b.status === 200 && b18b.malformed === 0 && b18b.dropped === 1
+          ? ok("RL-18b: builder event dropped=1, malformed=0 (unknown app, not malformed)")
+          : fail("RL-18b: unexpected counts for builder event", JSON.stringify(b18b));
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-18c: Flat-key fallback still works ─────────────────────────────
+      // Legacy/non-Vector senders that use "fly.app.name" dotted keys should
+      // still be accepted via the flat-key fallback path.
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const flatEvent = {
+          "fly.app.name": rlFlyAppId,
+          "fly.app.instance": "flat-inst",
+          "fly.region": "iad",
+          "log.level": "warn",
+          "message": "flat key fallback test",
+          "timestamp": new Date().toISOString(),
+          "event.provider": "fly_log_shipper",
+        };
+        const r18c = await request("POST", "/internal/logs/ingest", {
+          body: [flatEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18c = r18c.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18c.status === 200 && b18c.accepted === 1 && b18c.malformed === 0
+          ? ok("RL-18c: flat-key fallback accepted (accepted=1, malformed=0)")
+          : fail("RL-18c: flat-key fallback not accepted", JSON.stringify(b18c));
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-9: reaper — age-based deletion ────────────────────────────────────
+    {
+      // Insert a row older than 30 days directly in the DB
+      await pool.query(
+        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, created_at)
+         VALUES ($1, now() - INTERVAL '31 days', 'inst', 'iad', 'info', 'old line', 8, now() - INTERVAL '31 days')`,
+        [rlAppId],
+      );
+      const beforeCount = (await pool.query<{ count: string }>(
+        "SELECT COUNT(*) AS count FROM app_runtime_logs WHERE app_id = $1",
+        [rlAppId],
+      )).rows[0].count;
+      const r = await request("POST", "/test/run-reap-runtime-logs");
+      r.status === 200
+        ? ok("RL-9: run-reap-runtime-logs → 200")
+        : fail("RL-9: expected 200", String(r.status));
+      const afterCount = (await pool.query<{ count: string }>(
+        "SELECT COUNT(*) AS count FROM app_runtime_logs WHERE app_id = $1 AND created_at < now() - INTERVAL '30 days'",
+        [rlAppId],
+      )).rows[0].count;
+      afterCount === "0"
+        ? ok("RL-9: reaper deleted rows older than 30 days")
+        : fail("RL-9: old rows not deleted", `remaining=${afterCount}`);
+    }
+
+    // ── RL-10: reaper — per-app 100 MB size cap ───────────────────────────────
+    {
+      // Insert two rows totalling just over 100 MB via bytes column (fake large sizes)
+      const capAppId = (await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+         VALUES ($1, 'rl-cap-app', 'rl-cap-app-${Date.now()}', 'zip', 'ssc-rl-cap') RETURNING id`,
+        [orgAId],
+      )).rows[0].id;
+
+      // Insert 2 rows: first = 60 MB, second = 60 MB → total 120 MB, over cap
+      await pool.query(
+        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes)
+         VALUES ($1, now() - INTERVAL '2 seconds', 'i', 'iad', 'info', 'first line', 62914560),
+                ($1, now() - INTERVAL '1 second',  'i', 'iad', 'info', 'second line', 62914560)`,
+        [capAppId],
+      );
+      const r = await request("POST", "/test/run-reap-runtime-logs-by-size");
+      r.status === 200
+        ? ok("RL-10: run-reap-runtime-logs-by-size → 200")
+        : fail("RL-10: expected 200", String(r.status));
+      const remaining = (await pool.query<{ count: string }>(
+        "SELECT COUNT(*) AS count FROM app_runtime_logs WHERE app_id = $1",
+        [capAppId],
+      )).rows[0].count;
+      parseInt(remaining, 10) < 2
+        ? ok("RL-10: size cap reaper deleted oldest rows to bring app under 100 MB")
+        : fail("RL-10: size cap reaper did not delete rows", `remaining=${remaining}`);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // RL mutations (each uses .bak method)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // Helper: restart test server after mutation
+    const { execSync, spawn } = require("child_process") as typeof import("child_process");
+    const killPort4099 = () => {
+      try {
+        execSync(
+          `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+          ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+          { shell: "/bin/bash" },
+        );
+      } catch {}
+    };
+    const startServer = () => {
+      const child = spawn(
+        "npx",
+        ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+        {
+          cwd: path.resolve(__dirname, ".."),
+          env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+          stdio: "ignore",
+          detached: true,
+        },
+      );
+      child.unref();
+    };
+
+    // ── RL-M1: mutation — remove token check → 401 test fails ──────────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        const mutated2 = original.replace(
+          "if (!tokenMatch) {\n    res.status(401).json({ error: \"unauthorized\" });\n    return;\n  }",
+          "// MUTATION: token check removed\n  if (false) {\n    res.status(401).json({ error: \"unauthorized\" });\n    return;\n  }",
+        );
+        if (mutated2 === original) {
+          fail("RL-M1: could not find token check to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          // With mutation: wrong token should now succeed (not 401)
+          const r = await request("POST", "/internal/logs/ingest", {
+            body: [{ message: "x", "fly.app.name": rlFlyAppId, timestamp: new Date().toISOString() }],
+            headers: { Authorization: "Bearer wrong-token-value" },
+          });
+          r.status !== 401
+            ? ok(`RL-M1 (.bak): mutation removes token check → wrong token now gets ${r.status} instead of 401 — mutation killed`)
+            : fail("RL-M1 (.bak): wrong token still gets 401 after removing check — mutation did not kill test");
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M2: mutation — remove proxy-prefix filter → dropped count test fails ──
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        const mutated2 = original.replace(
+          "if (message.startsWith(PROXY_LOG_PREFIX)) return { kind: \"proxy\" };",
+          "// MUTATION: proxy filter removed",
+        );
+        if (mutated2 === original) {
+          fail("RL-M2: could not find proxy filter to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+          const payload = [
+            {
+              message: "[ssc-proxy] health check ok",
+              "fly.app.name": rlFlyAppId,
+              "fly.app.instance": "inst-01",
+              "fly.region": "iad",
+              "log.level": "info",
+              timestamp: new Date().toISOString(),
+            },
+            {
+              message: "real app log",
+              "fly.app.name": rlFlyAppId,
+              "fly.app.instance": "inst-01",
+              "fly.region": "iad",
+              "log.level": "info",
+              timestamp: new Date().toISOString(),
+            },
+          ];
+          const r = await request("POST", "/internal/logs/ingest", {
+            body: payload,
+            headers: rlIngestHeaders,
+          });
+          const b = r.body as { accepted?: number; dropped?: number };
+          // With mutation: proxy line is accepted, so dropped would be 0 instead of 1
+          !(b.dropped === 1 && b.accepted === 1)
+            ? ok(`RL-M2 (.bak): mutation removes proxy filter → proxy line accepted (dropped=${b.dropped}, accepted=${b.accepted}) — mutation killed`)
+            : fail("RL-M2 (.bak): proxy filter still dropping after mutation — mutation did not kill test");
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M3: mutation — skip scrubbing → scrub test fails ──────────────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        const mutated2 = original.replace(
+          "let line = scrubSecrets(message);",
+          "let line = message; // MUTATION: scrubbing removed",
+        );
+        if (mutated2 === original) {
+          fail("RL-M3: could not find scrubSecrets call to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+
+          const fakeToken = "FlyV1 fm2_fakesecrettokenvalue123456";
+          await request("POST", "/internal/logs/ingest", {
+            body: [{
+              message: `Connecting with token ${fakeToken}`,
+              "fly.app.name": rlFlyAppId,
+              "fly.app.instance": "inst-01",
+              "fly.region": "iad",
+              "log.level": "info",
+              timestamp: new Date().toISOString(),
+            }],
+            headers: rlIngestHeaders,
+          });
+
+          // Create a fresh read key for org A to read back
+          const rlKeyA2Data = generateApiKey();
+          await pool.query(
+            `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes)
+             VALUES ($1, $2, $3, 'rl-read-m3', ARRAY['read']::text[])`,
+            [rlKeyA2Data.keyPrefix, rlKeyA2Data.keyHash, orgAId],
+          );
+          const rlHeadersA2 = { Authorization: `Bearer ${rlKeyA2Data.fullKey}` };
+          const rRead = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, {
+            headers: rlHeadersA2,
+          });
+          const rows = (rRead.body as { logs?: Array<{ line: string }> }).logs ?? [];
+          const leakLine = rows.find((e) => e.line.includes("fm2_fakesecrettokenvalue123456"));
+          leakLine !== undefined
+            ? ok("RL-M3 (.bak): mutation removes scrubbing → token leaks in stored line — mutation killed")
+            : fail("RL-M3 (.bak): token still not present after removing scrubbing — mutation did not kill test");
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M4: mutation — remove org check on read API → test fails ──────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the org check in the runtime-logs read endpoint
+        const mutated2 = original.replace(
+          `if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
+
+  const beforeRaw = req.query.before;`,
+          `// MUTATION: org check removed
+
+  const beforeRaw = req.query.before;`,
+        );
+        if (mutated2 === original) {
+          fail("RL-M4: could not find org check to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          // With mutation: orgB key should now be able to read orgA app
+          const r = await request("GET", `/v1/apps/${rlAppId}/runtime-logs`, {
+            headers: rlHeadersB,
+          });
+          r.status !== 404
+            ? ok(`RL-M4 (.bak): mutation removes org check → orgB key gets ${r.status} instead of 404 — mutation killed`)
+            : fail("RL-M4 (.bak): orgB still gets 404 after removing check — mutation did not kill test");
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M5: mutation — remove cross-app cap → RL-8d 429 test fails ───────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the cap check so every new-app connection is accepted
+        const mutated2 = original.replace(
+          "    const currentSlots = _countStreams(streamKey);\n    if (currentSlots >= maxConcurrent) {\n      res.status(429).json({ error: \"too_many_streams\" });\n      return;\n    }",
+          "    const currentSlots = _countStreams(streamKey);\n    // MUTATION: concurrent cap removed\n    if (false && currentSlots >= maxConcurrent) {\n      res.status(429).json({ error: \"too_many_streams\" });\n      return;\n    }",
+        );
+        if (mutated2 === original) {
+          fail("RL-M5: could not find concurrent cap check to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 3 } });
+          await request("POST", "/test/reset-ingest-state");
+
+          // Create extra apps for the cross-app cap test (use different apps since
+          // same-app streams now use "newest wins" and never get 429)
+          const m5App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app2', 'rl-m5-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app2-${Date.now()}`],
+          )).rows[0].id;
+          const m5App3 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app3', 'rl-m5-app3', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app3-${Date.now() + 1}`],
+          )).rows[0].id;
+          const m5App4 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m5-app4', 'rl-m5-app4', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m5-app4-${Date.now() + 2}`],
+          )).rows[0].id;
+
+          const openM5OnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> =>
+            new Promise((resolve2) => {
+              let resolved2 = false;
+              const req2 = http.get(
+                `${BASE_URL}/v1/apps/${targetAppId}/runtime-logs/stream`,
+                { headers: rlClerkHeaders },
+                (resp) => {
+                  if (!resolved2) {
+                    resolved2 = true;
+                    resolve2({ status: resp.statusCode ?? 0, close: () => { req2.destroy(); } });
+                  }
+                },
+              );
+              req2.on("error", () => {
+                if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => {} }); }
+              });
+              setTimeout(() => {
+                if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => { req2.destroy(); } }); }
+              }, 5_000);
+            });
+
+          const heldM5: Array<{ close: () => void }> = [];
+          for (const id of [rlAppId, m5App2, m5App3]) {
+            heldM5.push(await openM5OnApp(id));
+          }
+
+          // 4th on a different app — with cap removed, should get 200 instead of 429
+          const r4th = await openM5OnApp(m5App4);
+          heldM5.push(r4th);
+          r4th.status !== 429
+            ? ok(`RL-M5 (.bak): mutation removes cap → 4th stream gets ${r4th.status} instead of 429 — mutation killed RL-8d`)
+            : fail("RL-M5 (.bak): 4th stream still gets 429 after removing cap — mutation did not kill test");
+
+          for (const c of heldM5) c.close();
+          await pool.query("DELETE FROM apps WHERE id = ANY($1)", [[m5App2, m5App3, m5App4]]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M6: mutation — remove double-release guard → RL-9c fails ─────────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the double-release guard so cleanup() can run twice
+        const mutated2 = original.replace(
+          "    if (_cleaned) return;\n    _cleaned = true;",
+          "    // MUTATION: double-release guard removed",
+        );
+        if (mutated2 === original) {
+          fail("RL-M6: could not find double-release guard to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/reset-ingest-state");
+
+          const rlM6App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m6-app2', 'rl-m6-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m6-app2-${Date.now()}`],
+          )).rows[0].id;
+
+          const openM6OnApp = (targetAppId: string): Promise<{ status: number; close: () => void }> =>
+            openAndHoldOnApp(targetAppId);
+
+          // Stream A on rlAppId
+          const rM6a = await openM6OnApp(rlAppId);
+          // Stream B on same app — newest-wins: stream A's cleanup fires (and req.on("close") also fires)
+          const rM6b = await openM6OnApp(rlAppId);
+          // Wait for A's events to settle — without the guard, cleanup fires twice → slot count underflows
+          await new Promise<void>((r) => setTimeout(r, 400));
+
+          // Different app: without guard, cleanup fires twice (newest-wins + req.close),
+          // decrementing slot count to 0 → 200 instead of 429.
+          const rM6c = await openM6OnApp(rlM6App2);
+          rM6c.status !== 429
+            ? ok(`RL-M6 (.bak): mutation removes guard → different app gets ${rM6c.status} not 429 — mutation killed RL-9c`)
+            : fail("RL-M6 (.bak): different app still gets 429 after removing guard — mutation did not kill RL-9c");
+
+          rM6a.close();
+          rM6b.close();
+          rM6c.close();
+          await pool.query("DELETE FROM apps WHERE id = $1", [rlM6App2]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M7: mutation — remove heartbeat fail handling → RL-10b fails ─────────
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the heartbeat failure handler so slot is never freed on write error
+        const mutated2 = original.replace(
+          "    if (testOverride(\"RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE\") !== null) {\n      // Test-only: simulate a heartbeat write failure to verify slot release\n      cleanup();\n      res.end();\n      return;\n    }\n    try {\n      res.write(\": ping\\n\\n\");\n    } catch {\n      cleanup();\n      res.end();\n    }",
+          "    res.write(\": ping\\n\\n\");",
+        );
+        if (mutated2 === original) {
+          fail("RL-M7: could not find heartbeat fail handler to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/set-stream-ping-ms", { body: { ms: 80 } });
+          await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: true } });
+          await request("POST", "/test/reset-ingest-state");
+
+          // Use a different app for rM7b — without mutation, heartbeat frees the slot
+          // so a different app gets 200; with mutation, slot is never freed → 429.
+          const rlM7App2 = (await pool.query<{ id: string }>(
+            `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+             VALUES ($1, 'rl-m7-app2', 'rl-m7-app2', 'zip', $2) RETURNING id`,
+            [orgAId, `ssc-rl-m7-app2-${Date.now()}`],
+          )).rows[0].id;
+
+          const rM7a = await openAndHoldOnApp(rlAppId);
+          await new Promise<void>((r) => setTimeout(r, 400));
+
+          // With mutation: heartbeat failure is NOT handled → slot not freed → 429
+          const rM7b = await openAndHoldOnApp(rlM7App2);
+          rM7b.status !== 200
+            ? ok(`RL-M7 (.bak): mutation removes heartbeat fail handling → slot not freed → ${rM7b.status} instead of 200 — mutation killed RL-10b`)
+            : fail("RL-M7 (.bak): slot still freed after removing heartbeat fail handler — mutation did not kill RL-10b");
+
+          rM7a.close();
+          rM7b.close();
+          await pool.query("DELETE FROM apps WHERE id = $1", [rlM7App2]);
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-heartbeat-fail", { body: { fail: false } });
+        await request("POST", "/test/set-stream-ping-ms", { body: { ms: null } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M8: mutation — remove "newest wins" → RL-9b (same-app 2nd stream) gets 429 ─
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/apps.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        // Remove the "newest wins" branch so same-app 2nd stream goes through the
+        // cross-app cap check and gets 429 instead of 200.
+        const newestWinsBlock =
+          "  if (appClosers.length > 0) {\n" +
+          "    // \"Newest wins\": evict the oldest stream on this (user, app) pair.\n" +
+          "    // Remove before calling so the old stream's cleanup finds nothing to remove (no double-free).\n" +
+          "    const oldest = appClosers.shift()!;\n" +
+          "    oldest(); // calls old stream's cleanup (decrements _streamSlotCount) + res.end\n" +
+          "    // Re-increment for the new stream (net: slot count unchanged)\n" +
+          "    _streamSlotCount.set(streamKey, (_streamSlotCount.get(streamKey) ?? 0) + 1);\n" +
+          "    // oldest's cleanup may have deleted the appId key; restore so new stream can register\n" +
+          "    if (!_streamConnections.has(streamKey)) _streamConnections.set(streamKey, userAppMap);\n" +
+          "    if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);\n" +
+          "  } else {\n" +
+          "    // New app slot: check overall cap across all apps for this user/key\n" +
+          "    const currentSlots = _countStreams(streamKey);\n" +
+          "    if (currentSlots >= maxConcurrent) {\n" +
+          "      res.status(429).json({ error: \"too_many_streams\" });\n" +
+          "      return;\n" +
+          "    }\n" +
+          "    _streamSlotCount.set(streamKey, currentSlots + 1);\n" +
+          "  }";
+        const withoutNewestWins =
+          "  {\n" +
+          "    // New app slot: check overall cap across all apps for this user/key\n" +
+          "    const currentSlots = _countStreams(streamKey);\n" +
+          "    if (currentSlots >= maxConcurrent) {\n" +
+          "      res.status(429).json({ error: \"too_many_streams\" });\n" +
+          "      return;\n" +
+          "    }\n" +
+          "    _streamSlotCount.set(streamKey, currentSlots + 1);\n" +
+          "  }";
+        const mutated2 = original.replace(newestWinsBlock, withoutNewestWins);
+        if (mutated2 === original) {
+          fail("RL-M8: could not find 'newest wins' block to mutate in apps.ts");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/set-stream-max-concurrent", { body: { max: 1 } });
+          await request("POST", "/test/reset-ingest-state");
+
+          // With mutation: same-app 2nd stream goes through cap check → 429 (not "newest wins")
+          const rM8a = await openAndHoldOnApp(rlAppId);
+          const rM8b = await openAndHoldOnApp(rlAppId);
+          rM8b.status !== 200
+            ? ok(`RL-M8 (.bak): mutation removes "newest wins" → same-app 2nd stream gets ${rM8b.status} instead of 200 — mutation killed RL-9b`)
+            : fail("RL-M8 (.bak): same-app 2nd stream still 200 after removing newest wins — mutation did not kill RL-9b");
+
+          rM8a.close();
+          rM8b.close();
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M9: mutation — revert to flat-only lookup → RL-18a fails ──────────
+    // Remove the getNestedStr call for flyAppName so only the dotted flat key
+    // is checked.  Real Vector event (nested) → flyAppName=null → malformed++
+    // → accepted=0 instead of 1.
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        const ORIGINAL_NESTED =
+          `  // Try nested path first (real Vector output), fall back to dotted flat key.\n` +
+          `  // Vector sends {"fly":{"app":{"name":…}}} not {"fly.app.name":…}.\n` +
+          `  const flyAppName =\n` +
+          `    getNestedStr(ev, "fly", "app", "name") ??\n` +
+          `    (typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] as string : null);`;
+        const MUTATED_NESTED =
+          `  // MUTATED — nested lookup removed (flat-key only)\n` +
+          `  const flyAppName =\n` +
+          `    (typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] as string : null);`;
+        const mutated2 = original.replace(ORIGINAL_NESTED, MUTATED_NESTED);
+        if (mutated2 === original) {
+          fail("RL-M9: could not find nested flyAppName lookup to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+
+          const fixturePath = path.join(__dirname, "fixtures/vector-event.json");
+          const fixtureRaw = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as Record<string, unknown>;
+          const vectorEvent = JSON.parse(JSON.stringify(fixtureRaw)) as {
+            fly: { app: { name: string } };
+          };
+          vectorEvent.fly.app.name = rlFlyAppId;
+
+          const rM9 = await request("POST", "/internal/logs/ingest", {
+            body: [vectorEvent],
+            headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+          });
+          const bM9 = rM9.body as { accepted?: number; malformed?: number };
+          bM9.malformed === 1 && bM9.accepted === 0
+            ? ok('RL-M9 (.bak): flat-only lookup → nested event malformed=1, accepted=0 → "RL-18a: real Vector nested event accepted" FAILS — mutation killed')
+            : fail("RL-M9 (.bak): unexpected counts — mutation may not have applied", JSON.stringify(bM9));
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-TG: testOverride guard — NaN-safe, prod-safe ──────────────────────
+    //
+    // RL-TG1 (makeProdEnv path): spawn dist/index.js WITHOUT SSC_TEST.
+    // The override RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE=100 is set in
+    // the env, but testOverride() must ignore it → cap stays at the production
+    // default of 5 → 6th stream still gets 429.
+    //
+    // RL-TG2: test server has SSC_TEST=1 but override value is "abc" (non-numeric).
+    // testOverride() must return null → cap stays at default → 429 fires.
+    //
+    // RL-TG-M: remove the SSC_TEST guard from testOverride.ts → RL-TG1 fails
+    // (override leaks to prod; 6th stream gets 200 instead of 429).
+
+    {
+      const distEntry2 = path.resolve(__dirname, "../dist/index.js");
+
+      // Create extra apps for RL-TG: each slot must be a DIFFERENT app to avoid
+      // "newest wins" (which keeps slot count at 1 regardless of stream count).
+      // We need 5 different apps for 5 slots + 1 more to trigger the cap (6th).
+      const rlTgApps: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const tgApp = (await pool.query<{ id: string }>(
+          `INSERT INTO apps (org_id, name, slug, source_type, fly_app_id)
+           VALUES ($1, $2, $3, 'zip', $4) RETURNING id`,
+          [orgAId, `rl-tg-app${i + 1}`, `rl-tg-app${i + 1}`, `ssc-rl-tg-app${i + 1}-${Date.now() + i}`],
+        )).rows[0].id;
+        rlTgApps.push(tgApp);
+      }
+      // rlTgApps[0..3] + rlAppId for 5 slots; rlTgApps[4] for the 6th (cap test)
+      const rlTgSlotApps = [rlAppId, ...rlTgApps.slice(0, 4)];
+      const rlTgCapApp = rlTgApps[4];
+
+      // ── RL-TG1: prod-start — override ignored when SSC_TEST != "1" ─────────
+      if (!fs.existsSync(distEntry2)) {
+        fail("RL-TG1: dist/index.js not found — run npm run build first");
+      } else {
+        const tgPort = 14310;
+        const tgFlyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ssc-rltg-fly-"));
+        fs.writeFileSync(
+          path.join(tgFlyDir, "flyctl"),
+          "#!/bin/sh\necho 'flyctl v0.5.1'\nexit 0\n",
+          { mode: 0o755 },
+        );
+
+        // Build env without SSC_TEST; use https:// URLs to pass startup checks
+        const tgEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          PATH: tgFlyDir + ":" + (process.env.PATH ?? ""),
+          PORT: String(tgPort),
+          DATABASE_URL: process.env.DATABASE_URL ?? "",
+          FLY_API_TOKEN: "test-token",
+          FLY_ORG_SLUG: "test-org",
+          CLERK_SECRET_KEY: "sk_test_fake",
+          CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsubG9jYWxob3N0JA",
+          PROXY_IMAGE: `registry.fly.io/ssc-proxy@sha256:${"a".repeat(64)}`,
+          // https:// URL passes the startup check without SSC_TEST=1
+          API_PUBLIC_URL: `https://api.test:${tgPort}`,
+          WEB_URL: "https://app.test",
+          LOG_INGEST_TOKEN: rlToken,
+          // Override is set — but testOverride() must ignore it without SSC_TEST=1
+          RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE: "100",
+        };
+        delete tgEnv["SSC_TEST"];
+
+        const tgChild = spawn(process.execPath, [distEntry2], {
+          env: tgEnv,
+          stdio: "ignore",
+        });
+
+        let tgHealthy = false;
+        try {
+          // Poll /health (up to 20 s)
+          for (let i = 0; i < 67 && !tgHealthy; i++) {
+            await new Promise<void>((r2) => {
+              http.get(`http://localhost:${tgPort}/health`, (res2) => {
+                if (res2.statusCode === 200) tgHealthy = true;
+                res2.resume(); r2();
+              }).on("error", () => r2());
+            });
+            if (!tgHealthy) await new Promise<void>((r2) => setTimeout(r2, 300));
+          }
+
+          if (!tgHealthy) {
+            fail("RL-TG1: prod server (SSC_TEST unset) did not reach /health in 20 s");
+          } else {
+            ok("RL-TG1: prod server started without SSC_TEST");
+
+            // Open cap connections with the real API key (rlKeyAData); hold them open.
+            // Each stream must be on a DIFFERENT app — same-app triggers "newest wins"
+            // which keeps slot count at 1 regardless of stream count.
+            const tgApiHeaders = { Authorization: `Bearer ${rlKeyAData.fullKey}` };
+            const openStreamProd = (appId: string): Promise<{ status: number; close: () => void }> => {
+              return new Promise((resolve2) => {
+                let resolved2 = false;
+                const req2 = http.get(
+                  `http://localhost:${tgPort}/v1/apps/${appId}/runtime-logs/stream`,
+                  { headers: tgApiHeaders },
+                  (resp) => {
+                    if (!resolved2) {
+                      resolved2 = true;
+                      resolve2({ status: resp.statusCode ?? 0, close: () => { req2.destroy(); } });
+                    }
+                  },
+                );
+                req2.on("error", () => {
+                  if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => {} }); }
+                });
+                setTimeout(() => {
+                  if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => { req2.destroy(); } }); }
+                }, 5_000);
+              });
+            };
+
+            // Open 5 on different apps (production default cap), hold all open
+            const tgHeld: Array<{ close: () => void }> = [];
+            for (let i = 0; i < 5; i++) {
+              const c = await openStreamProd(rlTgSlotApps[i]);
+              tgHeld.push(c);
+            }
+
+            // 6th on a 6th different app: override=100 would allow this, but guard must block it
+            const r6th = await openStreamProd(rlTgCapApp);
+            r6th.status === 429
+              ? ok("RL-TG1: 6th stream on prod server (override=100 ignored) → 429 (RL-TG-M killer)")
+              : fail("RL-TG1: expected 429 — override leaked to prod (got " + r6th.status + ")");
+
+            for (const c of tgHeld) c.close();
+            r6th.close();
+          }
+        } finally {
+          tgChild.kill("SIGTERM");
+          try { fs.rmSync(tgFlyDir, { recursive: true }); } catch {}
+        }
+      }
+
+      // ── RL-TG2: SSC_TEST=1 + non-numeric override → default enforced ───────
+      {
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+        // Set an invalid (non-numeric) override — testOverride must return null
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: "abc" } });
+
+        const openHoldTg2 = (appId: string): Promise<{ status: number; close: () => void }> => {
+          return new Promise((resolve2) => {
+            let resolved2 = false;
+            const req2 = http.get(
+              `${BASE_URL}/v1/apps/${appId}/runtime-logs/stream`,
+              { headers: rlClerkHeaders },
+              (resp) => {
+                if (!resolved2) {
+                  resolved2 = true;
+                  resolve2({ status: resp.statusCode ?? 0, close: () => { req2.destroy(); } });
+                }
+              },
+            );
+            req2.on("error", () => {
+              if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => {} }); }
+            });
+            setTimeout(() => {
+              if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => { req2.destroy(); } }); }
+            }, 5_000);
+          });
+        };
+
+        // Each stream on a different app to avoid "newest wins" keeping slot count at 1
+        const tg2Held: Array<{ close: () => void }> = [];
+        for (let i = 0; i < 5; i++) {
+          const c = await openHoldTg2(rlTgSlotApps[i]);
+          tg2Held.push(c);
+        }
+        const tg2R6 = await openHoldTg2(rlTgCapApp);
+        tg2R6.status === 429
+          ? ok("RL-TG2: SSC_TEST=1 + override='abc' → non-numeric rejected → default cap=5 → 429")
+          : fail("RL-TG2: expected 429 with non-numeric override", String(tg2R6.status));
+
+        for (const c of tg2Held) c.close();
+        tg2R6.close();
+
+        await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-TG-M: mutation — remove SSC_TEST guard → RL-TG1 prod test fails ─
+      if (!fs.existsSync(distEntry2)) {
+        fail("RL-TG-M: dist/index.js not found — skipping mutation");
+      } else {
+        const tgmTargetPath = path.resolve(__dirname, "../src/lib/testOverride.ts");
+        const tgmBakPath = tgmTargetPath + ".bak";
+        let tgmMutated = false;
+        try {
+          const original = fs.readFileSync(tgmTargetPath, "utf8");
+          const mutated2 = original.replace(
+            "  if (process.env.SSC_TEST !== \"1\") return null;",
+            "  // MUTATION: SSC_TEST guard removed",
+          );
+          if (mutated2 === original) {
+            fail("RL-TG-M: could not find SSC_TEST guard to mutate in testOverride.ts");
+          } else {
+            tgmMutated = true;
+            fs.writeFileSync(tgmBakPath, original);
+            fs.writeFileSync(tgmTargetPath, mutated2);
+
+            // Rebuild so dist/index.js picks up the mutated helper
+            const { execSync: execSync2 } = require("child_process") as typeof import("child_process");
+            try {
+              execSync2("npm run build", {
+                cwd: path.resolve(__dirname, ".."),
+                stdio: "ignore",
+                timeout: 60_000,
+              });
+            } catch {
+              fail("RL-TG-M: build failed after mutation");
+              throw new Error("build-failed"); // jump to finally
+            }
+
+            // Spawn mutated prod server without SSC_TEST
+            const tgmPort = 14311;
+            const tgmFlyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ssc-rltgm-fly-"));
+            fs.writeFileSync(
+              path.join(tgmFlyDir, "flyctl"),
+              "#!/bin/sh\necho 'flyctl v0.5.1'\nexit 0\n",
+              { mode: 0o755 },
+            );
+            const tgmEnv: NodeJS.ProcessEnv = {
+              ...process.env,
+              PATH: tgmFlyDir + ":" + (process.env.PATH ?? ""),
+              PORT: String(tgmPort),
+              DATABASE_URL: process.env.DATABASE_URL ?? "",
+              FLY_API_TOKEN: "test-token",
+              FLY_ORG_SLUG: "test-org",
+              CLERK_SECRET_KEY: "sk_test_fake",
+              CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsubG9jYWxob3N0JA",
+              PROXY_IMAGE: `registry.fly.io/ssc-proxy@sha256:${"a".repeat(64)}`,
+              API_PUBLIC_URL: `https://api.test:${tgmPort}`,
+              WEB_URL: "https://app.test",
+              LOG_INGEST_TOKEN: rlToken,
+              RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE: "100",
+            };
+            delete tgmEnv["SSC_TEST"];
+
+            const tgmChild = spawn(process.execPath, [distEntry2], {
+              env: tgmEnv,
+              stdio: "ignore",
+            });
+
+            let tgmHealthy = false;
+            try {
+              for (let i = 0; i < 67 && !tgmHealthy; i++) {
+                await new Promise<void>((r2) => {
+                  http.get(`http://localhost:${tgmPort}/health`, (res2) => {
+                    if (res2.statusCode === 200) tgmHealthy = true;
+                    res2.resume(); r2();
+                  }).on("error", () => r2());
+                });
+                if (!tgmHealthy) await new Promise<void>((r2) => setTimeout(r2, 300));
+              }
+
+              if (!tgmHealthy) {
+                fail("RL-TG-M (.bak): mutated prod server did not start");
+              } else {
+                const tgmHeaders = { Authorization: `Bearer ${rlKeyAData.fullKey}` };
+                const openStreamMut = (appId: string): Promise<{ status: number; close: () => void }> => {
+                  return new Promise((resolve2) => {
+                    let resolved2 = false;
+                    const req2 = http.get(
+                      `http://localhost:${tgmPort}/v1/apps/${appId}/runtime-logs/stream`,
+                      { headers: tgmHeaders },
+                      (resp) => {
+                        if (!resolved2) {
+                          resolved2 = true;
+                          resolve2({ status: resp.statusCode ?? 0, close: () => { req2.destroy(); } });
+                        }
+                      },
+                    );
+                    req2.on("error", () => {
+                      if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => {} }); }
+                    });
+                    setTimeout(() => {
+                      if (!resolved2) { resolved2 = true; resolve2({ status: 0, close: () => { req2.destroy(); } }); }
+                    }, 5_000);
+                  });
+                };
+
+                // Each stream on a different app to avoid "newest wins" keeping slot count at 1
+                const tgmHeld: Array<{ close: () => void }> = [];
+                for (let i = 0; i < 5; i++) {
+                  const c = await openStreamMut(rlTgSlotApps[i]);
+                  tgmHeld.push(c);
+                }
+                const tgmR6 = await openStreamMut(rlTgCapApp);
+                tgmR6.status !== 429
+                  ? ok(`RL-TG-M (.bak): mutation removes SSC_TEST guard → 6th stream gets ${tgmR6.status} instead of 429 — mutation killed RL-TG1`)
+                  : fail("RL-TG-M (.bak): 6th stream still 429 after removing guard — mutation did not kill test");
+
+                for (const c of tgmHeld) c.close();
+                tgmR6.close();
+              }
+            } finally {
+              tgmChild.kill("SIGTERM");
+              try { fs.rmSync(tgmFlyDir, { recursive: true }); } catch {}
+            }
+          }
+        } catch (e) {
+          if ((e as Error).message !== "build-failed") throw e;
+        } finally {
+          if (tgmMutated && fs.existsSync(tgmBakPath)) {
+            fs.writeFileSync(tgmTargetPath, fs.readFileSync(tgmBakPath, "utf8"));
+            fs.unlinkSync(tgmBakPath);
+          }
+          // Rebuild with original testOverride.ts
+          try {
+            const { execSync: execSync2 } = require("child_process") as typeof import("child_process");
+            execSync2("npm run build", {
+              cwd: path.resolve(__dirname, ".."),
+              stdio: "ignore",
+              timeout: 60_000,
+            });
+          } catch {}
+        }
+      }
+
+      // Clean up extra apps created for RL-TG tests
+      await pool.query("DELETE FROM apps WHERE id = ANY($1)", [rlTgApps]);
+    }
+
+    // Clean up ingest token after all RL tests
+    await request("POST", "/test/set-log-ingest-token", { body: { token: null } });
   }
 
   // ════════════════════════════════════════════════════════════════════════════

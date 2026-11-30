@@ -92,6 +92,7 @@ installProcessHandlers();
 })();
 
 import { healthRouter } from "./routes/health";
+import { logIngestRouter } from "./routes/logIngest";
 import { appsRouter } from "./routes/apps";
 import { appAccessRouter } from "./routes/appAccess";
 import { appEnvRouter } from "./routes/appEnv";
@@ -145,6 +146,8 @@ app.use(morgan("dev"));
 
 // ─── Webhook routes (BEFORE express.json — needs raw body) ───────────────────
 app.use("/v1/webhooks", webhookRouter);
+// Log ingest (BEFORE express.json — handles its own body accumulation + size limit)
+app.use("/internal/logs/ingest", logIngestRouter);
 
 app.use(express.json());
 

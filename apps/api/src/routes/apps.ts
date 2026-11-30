@@ -7,6 +7,7 @@ import { asyncHandler } from "../lib/asyncHandler";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
 import { ensureOrg } from "../lib/clerkSync";
 import { ActivityEventType, recordActivityInTx } from "../lib/activityLog";
+import { testOverride } from "../lib/testOverride";
 
 export const appsRouter = Router();
 appsRouter.use(requireAuth);
@@ -213,4 +214,279 @@ appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Reque
   }
 
   res.status(200).json({ deleted: true });
+}));
+
+// ─── Runtime logs ────────────────────────────────────────────────────────────
+
+const RUNTIME_LOG_DEFAULT_LIMIT = 200;
+const RUNTIME_LOG_MAX_LIMIT = 1000;
+const RUNTIME_LOG_STREAM_BACKFILL = 100;
+const RUNTIME_LOG_STREAM_PING_MS = 15_000;
+const RUNTIME_LOG_STREAM_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
+const RUNTIME_LOG_STREAM_MAX_CONCURRENT = 5;
+
+// per-user SSE connection tracker: streamKey → appId → list of closeThisStream callbacks (oldest first)
+const _streamConnections = new Map<string, Map<string, Array<() => void>>>();
+// per-user slot count (for overall cap enforcement): streamKey → count
+const _streamSlotCount = new Map<string, number>();
+
+function _streamKey(req: Request): string {
+  const auth = req.sscAuth!;
+  if (auth.type === "api_key") return `ak:${auth.apiKeyId ?? "unknown"}`;
+  return `u:${auth.clerkUserId ?? "unknown"}`;
+}
+
+function _countStreams(streamKey: string): number {
+  return _streamSlotCount.get(streamKey) ?? 0;
+}
+
+/** Exported for test reset. */
+export function _resetStreamConnectionsForTest(): void {
+  _streamConnections.clear();
+  _streamSlotCount.clear();
+}
+
+// GET /v1/apps/:id/runtime-logs
+// Cursor-based, newest first. ?before=<id>&limit=<n>
+appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
+  const orgId = await getOrgId(req);
+  if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
+
+  const appCheck = await pool.query<{ id: string }>(
+    "SELECT id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+    [req.params.id, orgId],
+  );
+  if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
+
+  const beforeRaw = req.query.before;
+  const before = typeof beforeRaw === "string" && /^\d+$/.test(beforeRaw) ? parseInt(beforeRaw, 10) : null;
+
+  const limitRaw = req.query.limit;
+  const limit = Math.min(
+    typeof limitRaw === "string" && /^\d+$/.test(limitRaw) ? parseInt(limitRaw, 10) : RUNTIME_LOG_DEFAULT_LIMIT,
+    RUNTIME_LOG_MAX_LIMIT,
+  );
+
+  const { rows } = await pool.query<{
+    id: string;
+    ts: string;
+    instance: string | null;
+    region: string | null;
+    level: string | null;
+    line: string;
+  }>(
+    `SELECT id::text, ts, instance, region, level, line
+     FROM app_runtime_logs
+     WHERE app_id = $1
+       ${before !== null ? "AND id < $3" : ""}
+     ORDER BY id DESC
+     LIMIT $2`,
+    before !== null ? [req.params.id, limit, before] : [req.params.id, limit],
+  );
+
+  // next_before is the id of the oldest row in this page (for the next cursor)
+  const nextBefore = rows.length === limit ? rows[rows.length - 1]?.id ?? null : null;
+
+  res.json({ logs: rows, next_before: nextBefore });
+}));
+
+// GET /v1/apps/:id/runtime-logs/stream
+// SSE tail. ?after=<id> to skip backfill rows already seen.
+appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
+  const orgId = await getOrgId(req);
+  if (!orgId) { res.status(400).json({ error: "no_active_org" }); return; }
+
+  const appCheck = await pool.query<{ id: string }>(
+    "SELECT id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+    [req.params.id, orgId],
+  );
+  if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
+
+  const appId = req.params.id;
+
+  // Concurrency cap per user/key (test-harness override only — SSC_TEST=1 required)
+  const maxConcurrent = testOverride("RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE") ?? RUNTIME_LOG_STREAM_MAX_CONCURRENT;
+  const streamKey = _streamKey(req);
+
+  let userAppMap = _streamConnections.get(streamKey);
+  if (!userAppMap) { userAppMap = new Map(); _streamConnections.set(streamKey, userAppMap); }
+
+  const appClosers = userAppMap.get(appId) ?? [];
+  if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);
+
+  if (appClosers.length > 0) {
+    // "Newest wins": evict the oldest stream on this (user, app) pair.
+    // Remove before calling so the old stream's cleanup finds nothing to remove (no double-free).
+    const oldest = appClosers.shift()!;
+    oldest(); // calls old stream's cleanup (decrements _streamSlotCount) + res.end
+    // Re-increment for the new stream (net: slot count unchanged)
+    _streamSlotCount.set(streamKey, (_streamSlotCount.get(streamKey) ?? 0) + 1);
+    // oldest's cleanup may have deleted the appId key; restore so new stream can register
+    if (!_streamConnections.has(streamKey)) _streamConnections.set(streamKey, userAppMap);
+    if (!userAppMap.has(appId)) userAppMap.set(appId, appClosers);
+  } else {
+    // New app slot: check overall cap across all apps for this user/key
+    const currentSlots = _countStreams(streamKey);
+    if (currentSlots >= maxConcurrent) {
+      res.status(429).json({ error: "too_many_streams" });
+      return;
+    }
+    _streamSlotCount.set(streamKey, currentSlots + 1);
+  }
+
+  const afterRaw = req.query.after;
+  const afterId = typeof afterRaw === "string" && /^\d+$/.test(afterRaw) ? parseInt(afterRaw, 10) : null;
+
+  // Backfill: send RUNTIME_LOG_STREAM_BACKFILL most-recent rows (or rows since afterId)
+  let highWaterMark: number | null = afterId;
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  function sendEvent(name: string, data: unknown): void {
+    res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
+  // Declared before cleanup so they are initialized (to undefined) before any
+  // async suspension point. Using let avoids a TDZ ReferenceError if cleanup()
+  // is called (e.g. via "newest wins" eviction) before the timers are set up.
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let pingTimer: ReturnType<typeof setInterval> | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Declared before use in cleanup; assigned immediately below.
+  let closeThisStream!: () => void;
+
+  let _cleaned = false;
+  function cleanup(): void {
+    if (_cleaned) return;
+    _cleaned = true;
+    try {
+      clearInterval(pollTimer);
+      clearInterval(pingTimer);
+      clearTimeout(timeoutTimer);
+      // Remove this stream's closer from the connections map
+      const appMapC = _streamConnections.get(streamKey);
+      if (appMapC) {
+        const closers = appMapC.get(appId) ?? [];
+        const idx = closers.indexOf(closeThisStream);
+        if (idx !== -1) closers.splice(idx, 1);
+        if (closers.length === 0) appMapC.delete(appId);
+        if (appMapC.size === 0) _streamConnections.delete(streamKey);
+      }
+      const n = _streamSlotCount.get(streamKey) ?? 1;
+      if (n <= 1) { _streamSlotCount.delete(streamKey); }
+      else { _streamSlotCount.set(streamKey, n - 1); }
+    } catch (err) {
+      // Should never happen — log but never rethrow so the process cannot be
+      // brought down by an unexpected cleanup error.
+      console.error("[stream cleanup] unexpected error (bug)", safeErr(err));
+    }
+  }
+
+  closeThisStream = function (): void {
+    cleanup();
+    res.end();
+  };
+
+  appClosers.push(closeThisStream);
+
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
+
+  // Backfill
+  try {
+    // Test-only: artificial delay to force "newest wins" eviction to race against
+    // an in-progress backfill (TDZ regression — SSC_TEST=1 required)
+    const backfillDelayMs = testOverride("RUNTIME_LOG_STREAM_BACKFILL_DELAY_MS_OVERRIDE");
+    if (backfillDelayMs !== null) {
+      await new Promise<void>((r) => setTimeout(r, backfillDelayMs));
+    }
+    const backfillRows = await pool.query<{
+      id: string;
+      ts: string;
+      instance: string | null;
+      region: string | null;
+      level: string | null;
+      line: string;
+    }>(
+      `SELECT id::text, ts, instance, region, level, line
+       FROM app_runtime_logs
+       WHERE app_id = $1
+         ${afterId !== null ? "AND id > $3" : ""}
+       ORDER BY id DESC
+       LIMIT $2`,
+      afterId !== null
+        ? [appId, RUNTIME_LOG_STREAM_BACKFILL, afterId]
+        : [appId, RUNTIME_LOG_STREAM_BACKFILL],
+    );
+
+    // Send oldest→newest
+    const ordered = backfillRows.rows.slice().reverse();
+    for (const row of ordered) {
+      sendEvent("log", row);
+      const rowId = parseInt(row.id, 10);
+      if (highWaterMark === null || rowId > highWaterMark) highWaterMark = rowId;
+    }
+  } catch {
+    // DB error on backfill — still continue tailing
+  }
+
+  // Poll interval (test-harness override only — SSC_TEST=1 required)
+  const pollMs = testOverride("RUNTIME_LOG_STREAM_POLL_MS_OVERRIDE") ?? 1_000;
+  pollTimer = setInterval(async () => {
+    try {
+      const { rows } = await pool.query<{
+        id: string;
+        ts: string;
+        instance: string | null;
+        region: string | null;
+        level: string | null;
+        line: string;
+      }>(
+        `SELECT id::text, ts, instance, region, level, line
+         FROM app_runtime_logs
+         WHERE app_id = $1
+           ${highWaterMark !== null ? "AND id > $2" : ""}
+         ORDER BY id ASC
+         LIMIT 500`,
+        highWaterMark !== null ? [appId, highWaterMark] : [appId],
+      );
+      for (const row of rows) {
+        sendEvent("log", row);
+        const rowId = parseInt(row.id, 10);
+        if (highWaterMark === null || rowId > highWaterMark) highWaterMark = rowId;
+      }
+    } catch {
+      // DB errors during polling are non-fatal — keep tailing
+    }
+  }, pollMs);
+
+  // Heartbeat interval (test-harness override only — SSC_TEST=1 required)
+  const pingMs = testOverride("RUNTIME_LOG_STREAM_PING_MS_OVERRIDE") ?? RUNTIME_LOG_STREAM_PING_MS;
+  pingTimer = setInterval(() => {
+    if (testOverride("RUNTIME_LOG_STREAM_HEARTBEAT_FAIL_OVERRIDE") !== null) {
+      // Test-only: simulate a heartbeat write failure to verify slot release
+      cleanup();
+      res.end();
+      return;
+    }
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      cleanup();
+      res.end();
+    }
+  }, pingMs);
+
+  // 30-minute hard timeout
+  timeoutTimer = setTimeout(() => {
+    sendEvent("done", { reason: "timeout" });
+    cleanup();
+    res.end();
+  }, RUNTIME_LOG_STREAM_TIMEOUT_MS);
 }));
