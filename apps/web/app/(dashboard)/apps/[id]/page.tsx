@@ -12,6 +12,7 @@ import { AppStatusBadge } from "../../../../components/dashboard/AppStatusBadge"
 import { AppDetailClient } from "./AppDetailClient";
 import { CopyButton } from "../../../../components/dashboard/CopyButton";
 import { DeploymentRow } from "./DeploymentRow";
+import { LogsSection } from "./LogsSection";
 
 export const dynamic = "force-dynamic";
 
@@ -140,18 +141,26 @@ export default async function AppDetailPage({ params }: PageProps) {
 
       {/* Main two-column layout */}
       <div style={{ display: "flex", gap: "24px", flexWrap: "wrap", alignItems: "flex-start" }}>
-        {/* Deployments column */}
-        <div style={{ flex: "2 1 520px", display: "flex", flexDirection: "column", gap: "16px" }}>
-          <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 600 }}>Deployments</h2>
-          {deployments.length === 0 ? (
-            <p style={{ color: "var(--fg-3)", fontSize: "14px", margin: 0 }}>No deployments yet.</p>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-              {deployments.map((d, i) => (
-                <DeploymentRow key={d.id} appId={app.id} deployment={d} isLatest={i === 0} />
-              ))}
-            </div>
-          )}
+        {/* Deployments + Logs column */}
+        <div style={{ flex: "2 1 520px", display: "flex", flexDirection: "column", gap: "24px" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+            <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 600 }}>Deployments</h2>
+            {deployments.length === 0 ? (
+              <p style={{ color: "var(--fg-3)", fontSize: "14px", margin: 0 }}>No deployments yet.</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                {deployments.map((d, i) => (
+                  <DeploymentRow key={d.id} appId={app.id} deployment={d} isLatest={i === 0} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          <LogsSection
+            appId={app.id}
+            latestDeploymentId={deployments[0]?.id ?? null}
+            latestDeploymentVersion={deployments[0]?.version ?? null}
+          />
         </div>
 
         {/* Right column */}

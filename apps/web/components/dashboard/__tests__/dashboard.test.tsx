@@ -15,6 +15,7 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import React from "react";
 import { useSearchParams } from "next/navigation";
 import { useUser, useClerk } from "@clerk/nextjs";
+import { LogsSection } from "../../../app/(dashboard)/apps/[id]/LogsSection";
 
 // ── Global mocks ──────────────────────────────────────────────────────────────
 
@@ -1985,5 +1986,89 @@ describe("EnvSection", () => {
     expect(screen.getByText(/suspended/i)).toBeDefined();
     // No Add variable button
     expect(screen.queryByRole("button", { name: /add variable/i })).toBeNull();
+  });
+});
+
+// ── LogsSection ───────────────────────────────────────────────────────────────
+
+describe("LogsSection", () => {
+  beforeEach(() => {
+    mockGetToken.mockResolvedValue("test-token");
+    // Mock fetch for SSE stream and log reads
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/runtime-logs/stream")) {
+        // SSE stream: return a never-ending ReadableStream so tests can inspect initial state
+        const stream = new ReadableStream({
+          start(_controller) { /* never pushes — simulates idle live stream */ },
+          cancel() {},
+        });
+        return Promise.resolve(new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }));
+      }
+      if (typeof url === "string" && url.includes("/runtime-logs")) {
+        return Promise.resolve(new Response(JSON.stringify({ logs: [], next_before: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      if (typeof url === "string" && url.includes("/deployments/") && url.includes("/logs")) {
+        return Promise.resolve(new Response(JSON.stringify({ content: "Build output here.", truncated: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders Runtime and Build tabs", () => {
+    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
+    expect(screen.getByRole("tab", { name: /runtime/i })).toBeDefined();
+    expect(screen.getByRole("tab", { name: /build/i })).toBeDefined();
+  });
+
+  it("Runtime tab is selected by default", () => {
+    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
+    const runtimeTab = screen.getByRole("tab", { name: /runtime/i });
+    expect(runtimeTab.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("Runtime tab shows Pause button", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
+  });
+
+  it("Pause/Resume toggles (RL-web-M: pause button must be present — mutation killer)", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: /pause/i }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /resume/i })).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: /resume/i }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
+  });
+
+  it("empty runtime log state shows 'No runtime logs yet.'", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    await waitFor(() => {
+      expect(screen.queryByText(/no runtime logs yet/i)).not.toBeNull();
+    }, { timeout: 2000 });
+  });
+
+  it("switching to Build tab loads build log content", async () => {
+    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
+    fireEvent.click(screen.getByRole("tab", { name: /build/i }));
+    await waitFor(() => expect(screen.queryByText(/build output here/i)).not.toBeNull());
+  });
+
+  it("Build tab with no deploymentId shows 'No deployments yet.'", () => {
+    render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
+    fireEvent.click(screen.getByRole("tab", { name: /build/i }));
+    expect(screen.getByText(/no deployments yet/i)).toBeDefined();
   });
 });

@@ -199,6 +199,65 @@ export async function reapDeploymentsOfDeletedApps(): Promise<number> {
   return count;
 }
 
+/** Delete runtime log rows older than 30 days. */
+export async function reapOldRuntimeLogs(): Promise<number> {
+  const { rowCount } = await pool.query(
+    `DELETE FROM app_runtime_logs WHERE created_at < now() - INTERVAL '30 days'`,
+  );
+  const count = rowCount ?? 0;
+  if (count > 0) {
+    console.log(`[reaper] deleted ${count} old runtime log(s)`);
+  }
+  return count;
+}
+
+/**
+ * Per-app 100 MB cap: for any app whose runtime logs exceed 100 MB (summed bytes),
+ * delete oldest rows until the app is back under the cap.
+ * Returns the total number of rows deleted.
+ */
+export async function reapRuntimeLogsBySize(): Promise<number> {
+  // Find apps over the 100 MB cap
+  const { rows } = await pool.query<{ app_id: string; total_bytes: string }>(
+    `SELECT app_id, SUM(bytes)::text AS total_bytes
+     FROM app_runtime_logs
+     GROUP BY app_id
+     HAVING SUM(bytes) > 100 * 1024 * 1024`,
+  );
+  if (rows.length === 0) return 0;
+
+  let totalDeleted = 0;
+  const CAP_BYTES = 100 * 1024 * 1024;
+
+  for (const { app_id, total_bytes } of rows) {
+    if (parseInt(total_bytes, 10) <= CAP_BYTES) continue;
+
+    // Keep only the newest rows whose cumulative bytes stay within the cap.
+    // Delete every row not in that keep-set (i.e. the oldest overflow rows).
+    const { rowCount } = await pool.query(
+      `WITH ordered AS (
+         SELECT id,
+                SUM(bytes) OVER (ORDER BY id DESC) AS running_total_newest_first
+         FROM app_runtime_logs
+         WHERE app_id = $1
+       ),
+       to_keep AS (
+         SELECT id FROM ordered WHERE running_total_newest_first <= $2
+       )
+       DELETE FROM app_runtime_logs
+       WHERE app_id = $1 AND id NOT IN (SELECT id FROM to_keep)`,
+      [app_id, CAP_BYTES],
+    );
+    const deleted = rowCount ?? 0;
+    totalDeleted += deleted;
+    if (deleted > 0) {
+      console.log(`[reaper] deleted ${deleted} runtime log row(s) for app ${app_id} (over 100 MB cap)`);
+    }
+  }
+
+  return totalDeleted;
+}
+
 /** Delete build logs older than 30 days. */
 export async function reapOldBuildLogs(): Promise<number> {
   const { rowCount } = await pool.query(
@@ -303,6 +362,12 @@ export function startReaper(): void {
   reapOldBuildLogs().catch((err) =>
     console.error("[reaper] build-logs boot run failed:", safeErr(err)),
   );
+  reapOldRuntimeLogs().catch((err) =>
+    console.error("[reaper] runtime-logs boot run failed:", safeErr(err)),
+  );
+  reapRuntimeLogsBySize().catch((err) =>
+    console.error("[reaper] runtime-logs-size boot run failed:", safeErr(err)),
+  );
   reapDeploymentsOfDeletedApps().catch((err) =>
     console.error("[reaper] deleted-apps boot run failed:", safeErr(err)),
   );
@@ -318,6 +383,12 @@ export function startReaper(): void {
     );
     reapOldBuildLogs().catch((err) =>
       console.error("[reaper] build-logs interval run failed:", safeErr(err)),
+    );
+    reapOldRuntimeLogs().catch((err) =>
+      console.error("[reaper] runtime-logs interval run failed:", safeErr(err)),
+    );
+    reapRuntimeLogsBySize().catch((err) =>
+      console.error("[reaper] runtime-logs-size interval run failed:", safeErr(err)),
     );
     reapDeploymentsOfDeletedApps().catch((err) =>
       console.error("[reaper] deleted-apps interval run failed:", safeErr(err)),
