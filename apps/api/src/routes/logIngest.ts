@@ -89,13 +89,31 @@ type ParseResult =
   | { kind: "proxy" }     // proxy line — count as dropped
   | { kind: "malformed" }; // could not parse — count as malformed
 
+/**
+ * Reads a nested string field by path segments.
+ * Returns null if any segment is absent, not an object, or the final value is not a string.
+ * Used to handle real Vector output which sends nested JSON (e.g. ev.fly.app.name).
+ */
+function getNestedStr(obj: Record<string, unknown>, ...path: string[]): string | null {
+  let cur: unknown = obj;
+  for (const key of path) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur)) return null;
+    cur = (cur as Record<string, unknown>)[key];
+  }
+  return typeof cur === "string" ? cur : null;
+}
+
 function parseEvent(raw: unknown): ParseResult {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { kind: "malformed" };
   }
   const ev = raw as Record<string, unknown>;
 
-  const flyAppName = typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] : null;
+  // Try nested path first (real Vector output), fall back to dotted flat key.
+  // Vector sends {"fly":{"app":{"name":…}}} not {"fly.app.name":…}.
+  const flyAppName =
+    getNestedStr(ev, "fly", "app", "name") ??
+    (typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] as string : null);
   if (!flyAppName) return { kind: "malformed" };
 
   const rawMsg = ev["message"];
@@ -120,9 +138,16 @@ function parseEvent(raw: unknown): ParseResult {
     ts = new Date();
   }
 
-  const instance = typeof ev["fly.app.instance"] === "string" ? ev["fly.app.instance"] : null;
-  const region   = typeof ev["fly.region"]        === "string" ? ev["fly.region"]        : null;
-  const level    = typeof ev["log.level"]          === "string" ? ev["log.level"]          : null;
+  const instance =
+    getNestedStr(ev, "fly", "app", "instance") ??
+    (typeof ev["fly.app.instance"] === "string" ? ev["fly.app.instance"] as string : null);
+  // fly.region is at ev.fly.region (not ev.fly.app.region) in real Vector output
+  const region =
+    getNestedStr(ev, "fly", "region") ??
+    (typeof ev["fly.region"] === "string" ? ev["fly.region"] as string : null);
+  const level =
+    getNestedStr(ev, "log", "level") ??
+    (typeof ev["log.level"] === "string" ? ev["log.level"] as string : null);
 
   // Scrub secrets, then truncate to MAX_LINE_BYTES
   let line = scrubSecrets(message);
