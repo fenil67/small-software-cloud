@@ -18528,42 +18528,114 @@ async function main(): Promise<void> {
         : fail("RL-17: expected 200 for suspended app", String(r17g.status));
     }
 
-    // ── RL-18: Vector json-codec batch shape accepted ─────────────────────────
+    // ── RL-18: Real Vector nested-JSON event accepted ────────────────────────
+    // Root cause found in staging: parseEvent was reading flat dotted keys
+    // (ev["fly.app.name"]) but Vector sends nested JSON (ev.fly.app.name).
+    // Fix: nested path first, flat dotted key as fallback.
+    // Fixture: apps/api/scripts/fixtures/vector-event.json (captured from
+    //   `vector tap --outputs-of log_json` on staging shipper, 2026-11-30).
     {
-      await request("POST", "/test/reset-ingest-state");
-      // Vector HTTP sink with encoding.codec=json sends a JSON array where each
-      // event may include an "event.provider" field not in our ParsedLine schema.
-      // The parser must accept this gracefully (extra fields are ignored).
-      const vectorBatch = [
-        {
+      // ── RL-18a: Real nested Vector event → accepted=1, fields stored ─────
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const fixturePath = path.join(__dirname, "fixtures/vector-event.json");
+        const fixtureRaw = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as Record<string, unknown>;
+        // Deep-clone and swap the fixture app name for the test app
+        const vectorEvent = JSON.parse(JSON.stringify(fixtureRaw)) as {
+          fly: { app: { name: string } };
+          message: string;
+        };
+        vectorEvent.fly.app.name = rlFlyAppId;
+
+        const r18a = await request("POST", "/internal/logs/ingest", {
+          body: [vectorEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18a = r18a.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18a.status === 200 && b18a.accepted === 1 && b18a.malformed === 0
+          ? ok(`RL-18a: real Vector nested event accepted (accepted=1, malformed=0)`)
+          : fail("RL-18a: real Vector event not accepted", JSON.stringify(b18a));
+
+        // Stored row must have correct line, instance, region, level.
+        // Order by created_at DESC (server-side now()) not ts (app-provided timestamp
+        // from fixture which may predate earlier test rows).
+        const r18aRows = (await pool.query<{
+          line: string; instance: string | null; region: string | null; level: string | null;
+        }>(
+          "SELECT line, instance, region, level FROM app_runtime_logs WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+          [rlAppId],
+        )).rows;
+        r18aRows[0]?.line === "tick 110"
+          ? ok("RL-18a: stored line = 'tick 110'")
+          : fail("RL-18a: wrong stored line", r18aRows[0]?.line ?? "(none)");
+        r18aRows[0]?.instance === "185deddcd51268"
+          ? ok("RL-18a: instance = '185deddcd51268'")
+          : fail("RL-18a: wrong instance", r18aRows[0]?.instance ?? "(null)");
+        r18aRows[0]?.region === "ord"
+          ? ok("RL-18a: region = 'ord'")
+          : fail("RL-18a: wrong region", r18aRows[0]?.region ?? "(null)");
+        r18aRows[0]?.level === "info"
+          ? ok("RL-18a: level = 'info'")
+          : fail("RL-18a: wrong level", r18aRows[0]?.level ?? "(null)");
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-18b: Builder event (fly-builder-*) dropped, NOT malformed ──────
+      // A second real event from the staging shipper: Fly's builder app.
+      // No app row in DB for "fly-builder-red-wind-3946" → resolveAppId = null
+      // → dropped++, NOT malformed++.
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const builderEvent = {
+          "event": {"provider": "app"},
+          "fly": {
+            "app": {"instance": "8e665ef77e9e28", "name": "fly-builder-red-wind-3946", "process_group": ""},
+            "region": "ord",
+            "zone": "9401",
+          },
+          "host": "9401",
+          "log": {"level": "info"},
+          "message": "time=\"2026-11-30T07:59:04.112373032Z\" level=info msg=\"Processing signal 'interrupt'\"",
+          "timestamp": "2026-11-30T07:59:04.112658098Z",
+        };
+        const r18b = await request("POST", "/internal/logs/ingest", {
+          body: [builderEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18b = r18b.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18b.status === 200 && b18b.malformed === 0 && b18b.dropped === 1
+          ? ok("RL-18b: builder event dropped=1, malformed=0 (unknown app, not malformed)")
+          : fail("RL-18b: unexpected counts for builder event", JSON.stringify(b18b));
+
+        await request("POST", "/test/reset-ingest-state");
+      }
+
+      // ── RL-18c: Flat-key fallback still works ─────────────────────────────
+      // Legacy/non-Vector senders that use "fly.app.name" dotted keys should
+      // still be accepted via the flat-key fallback path.
+      {
+        await request("POST", "/test/reset-ingest-state");
+        const flatEvent = {
           "fly.app.name": rlFlyAppId,
-          "fly.app.instance": "fly-vm-abc",
-          "fly.region": "iad",
-          "log.level": "info",
-          "message": "hello from vector",
-          "timestamp": new Date().toISOString(),
-          "event.provider": "fly_log_shipper",
-        },
-        {
-          "fly.app.name": rlFlyAppId,
-          "fly.app.instance": "fly-vm-abc",
+          "fly.app.instance": "flat-inst",
           "fly.region": "iad",
           "log.level": "warn",
-          "message": "second vector event",
+          "message": "flat key fallback test",
           "timestamp": new Date().toISOString(),
           "event.provider": "fly_log_shipper",
-        },
-      ];
-      const r18 = await request("POST", "/internal/logs/ingest", {
-        body: vectorBatch,
-        headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
-      });
-      const b18 = r18.body as { accepted?: number; dropped?: number; malformed?: number };
-      r18.status === 200 && b18.accepted === 2 && b18.malformed === 0
-        ? ok(`RL-18: Vector json-codec batch accepted (accepted=${b18.accepted})`)
-        : fail("RL-18: Vector batch not accepted", JSON.stringify(b18));
+        };
+        const r18c = await request("POST", "/internal/logs/ingest", {
+          body: [flatEvent],
+          headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+        });
+        const b18c = r18c.body as { accepted?: number; dropped?: number; malformed?: number };
+        r18c.status === 200 && b18c.accepted === 1 && b18c.malformed === 0
+          ? ok("RL-18c: flat-key fallback accepted (accepted=1, malformed=0)")
+          : fail("RL-18c: flat-key fallback not accepted", JSON.stringify(b18c));
 
-      await request("POST", "/test/reset-ingest-state");
+        await request("POST", "/test/reset-ingest-state");
+      }
     }
 
     // ── RL-9: reaper — age-based deletion ────────────────────────────────────
@@ -19180,6 +19252,70 @@ async function main(): Promise<void> {
         await waitForServer(60);
         await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
         await request("POST", "/test/set-stream-max-concurrent", { body: { max: null } });
+        await request("POST", "/test/reset-ingest-state");
+      }
+    }
+
+    // ── RL-M9: mutation — revert to flat-only lookup → RL-18a fails ──────────
+    // Remove the getNestedStr call for flyAppName so only the dotted flat key
+    // is checked.  Real Vector event (nested) → flyAppName=null → malformed++
+    // → accepted=0 instead of 1.
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/logIngest.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const original = fs.readFileSync(targetPath, "utf8");
+        const ORIGINAL_NESTED =
+          `  // Try nested path first (real Vector output), fall back to dotted flat key.\n` +
+          `  // Vector sends {"fly":{"app":{"name":…}}} not {"fly.app.name":…}.\n` +
+          `  const flyAppName =\n` +
+          `    getNestedStr(ev, "fly", "app", "name") ??\n` +
+          `    (typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] as string : null);`;
+        const MUTATED_NESTED =
+          `  // MUTATED — nested lookup removed (flat-key only)\n` +
+          `  const flyAppName =\n` +
+          `    (typeof ev["fly.app.name"] === "string" ? ev["fly.app.name"] as string : null);`;
+        const mutated2 = original.replace(ORIGINAL_NESTED, MUTATED_NESTED);
+        if (mutated2 === original) {
+          fail("RL-M9: could not find nested flyAppName lookup to mutate");
+        } else {
+          mutated = true;
+          fs.writeFileSync(bakPath, original);
+          fs.writeFileSync(targetPath, mutated2);
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
+          await request("POST", "/test/reset-ingest-state");
+
+          const fixturePath = path.join(__dirname, "fixtures/vector-event.json");
+          const fixtureRaw = JSON.parse(fs.readFileSync(fixturePath, "utf8")) as Record<string, unknown>;
+          const vectorEvent = JSON.parse(JSON.stringify(fixtureRaw)) as {
+            fly: { app: { name: string } };
+          };
+          vectorEvent.fly.app.name = rlFlyAppId;
+
+          const rM9 = await request("POST", "/internal/logs/ingest", {
+            body: [vectorEvent],
+            headers: { ...rlIngestHeaders, "Content-Type": "application/json" },
+          });
+          const bM9 = rM9.body as { accepted?: number; malformed?: number };
+          bM9.malformed === 1 && bM9.accepted === 0
+            ? ok('RL-M9 (.bak): flat-only lookup → nested event malformed=1, accepted=0 → "RL-18a: real Vector nested event accepted" FAILS — mutation killed')
+            : fail("RL-M9 (.bak): unexpected counts — mutation may not have applied", JSON.stringify(bM9));
+        }
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        startServer();
+        await waitForServer(60);
+        await request("POST", "/test/set-log-ingest-token", { body: { token: rlToken } });
         await request("POST", "/test/reset-ingest-state");
       }
     }
