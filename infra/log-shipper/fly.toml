@@ -1,0 +1,17 @@
+app = "utir-log-shipper"
+
+[build]
+  image = "REPLACE_WITH_PINNED_DIGEST"
+
+# No [http_service] or [[services]] — this machine has no public ports.
+
+[[vm]]
+  size   = "shared-cpu-1x"
+  memory = "256mb"
+
+[env]
+  SUBJECT = "logs.>"
+
+[[files]]
+  guest_path = "/etc/vector/sinks/utir.toml"
+  local_path = "utir.toml"

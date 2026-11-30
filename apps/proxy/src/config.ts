@@ -1,3 +1,5 @@
+import { logError } from './logger';
+
 export interface Config {
   APP_ID: string;
   API_URL: string;
@@ -12,7 +14,7 @@ export interface Config {
 function requireEnv(name: string): string {
   const val = process.env[name];
   if (!val) {
-    console.error(`[proxy] FATAL: ${name} is required but not set`);
+    logError(`[proxy] FATAL: ${name} is required but not set`);
     process.exit(1);
   }
   return val;
@@ -21,7 +23,7 @@ function requireEnv(name: string): string {
 function requireUuid(name: string): string {
   const val = requireEnv(name);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) {
-    console.error(`[proxy] FATAL: ${name} must be a UUID, got: ${val}`);
+    logError(`[proxy] FATAL: ${name} must be a UUID, got: ${val}`);
     process.exit(1);
   }
   return val;
@@ -34,13 +36,13 @@ function validateUrl(name: string, val: string): void {
   try {
     parsed = new URL(val);
   } catch {
-    console.error(`[proxy] FATAL: ${name} is not a valid URL: ${val}`);
+    logError(`[proxy] FATAL: ${name} is not a valid URL: ${val}`);
     process.exit(1);
     return;
   }
   if (parsed.protocol === 'https:') return;
   if (parsed.protocol === 'http:' && LOCAL_HOSTS.has(parsed.hostname)) return;
-  console.error(
+  logError(
     `[proxy] FATAL: ${name} must use https (http allowed only for localhost/127.0.0.1). Got: ${val}`,
   );
   process.exit(1);
@@ -57,7 +59,7 @@ function optionalInt(name: string, defaultVal: number): number {
   if (val === undefined || val === '') return defaultVal;
   const n = parseInt(val, 10);
   if (Number.isNaN(n) || n <= 0) {
-    console.error(`[proxy] FATAL: ${name} must be a positive integer, got: ${val}`);
+    logError(`[proxy] FATAL: ${name} must be a positive integer, got: ${val}`);
     process.exit(1);
   }
   return n;

@@ -1,6 +1,9 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   FakeApiServer,
   FakeAppServer,
@@ -863,6 +866,135 @@ describe('path parsing', () => {
     const res = await httpRequest({ url: `${proxyUrl}/__ssc/health?foo=bar` });
     assert.equal(res.status, 200);
     assert.equal(res.body, 'ok');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. Logging prefix
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('logging prefix', () => {
+  const LOG_PREFIX = '[ssc-proxy] ';
+  // __dirname = dist/test/  →  ../../src = apps/proxy/src/
+  const srcDir = join(__dirname, '..', '..', 'src');
+  // dist/test → dist → apps/proxy → apps → (then api/...)
+  const logIngestPath = join(__dirname, '..', '..', '..', 'api', 'src', 'routes', 'logIngest.ts');
+  const entryPoint = join(__dirname, '..', 'src', 'index.js');
+
+  it('every stdout line emitted by the proxy starts with the log prefix', async () => {
+    const port = await getFreePort();
+    const lines: string[] = [];
+
+    const proc = spawn(process.execPath, [entryPoint], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        SSC_APP_ID: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+        SSC_API_URL: `http://127.0.0.1:${fakeApi.port}`,
+        SSC_PROXY_TOKEN: 'test-proxy-token-xyz',
+        SSC_LOGIN_URL: `http://127.0.0.1:${fakeApi.port}/login`,
+        LISTEN_PORT: String(port),
+        APP_PORT: String(fakeApp.port),
+        SESSION_TTL_SECONDS: '3600',
+        ACCESS_CACHE_SECONDS: '60',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    proc.stdout!.on('data', (d: Buffer) => {
+      for (const l of d.toString().split('\n')) {
+        if (l.length > 0) lines.push(l);
+      }
+    });
+
+    // Wait for health
+    const base = `http://127.0.0.1:${port}`;
+    await (async () => {
+      for (let i = 0; i < 50; i++) {
+        try {
+          const r = await httpRequest({ url: `${base}/__ssc/health` });
+          if (r.status === 200) return;
+        } catch { /* not ready */ }
+        await sleep(100);
+      }
+      throw new Error('logging-prefix proxy did not start');
+    })();
+
+    // Generate a few access log lines (health + unauthenticated)
+    await httpRequest({ url: `${base}/__ssc/health` });
+    await httpRequest({ url: `${base}/page`, headers: { Accept: 'application/json' } });
+    await sleep(50);
+
+    proc.kill('SIGTERM');
+    await new Promise<void>((r) => proc.once('exit', r));
+
+    assert.ok(lines.length > 0, 'proxy should emit at least one stdout line');
+    for (const line of lines) {
+      assert.ok(
+        line.startsWith(LOG_PREFIX),
+        `stdout line missing prefix: ${JSON.stringify(line)}`,
+      );
+    }
+  });
+
+  it('every stderr line emitted by the proxy starts with the log prefix', async () => {
+    // Omit SSC_APP_ID → config.ts logs FATAL to stderr then exits
+    const lines: string[] = [];
+
+    const proc = spawn(process.execPath, [entryPoint], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        SSC_API_URL: 'http://127.0.0.1:1',
+        SSC_PROXY_TOKEN: 'token',
+        SSC_LOGIN_URL: 'http://127.0.0.1:1/login',
+        LISTEN_PORT: '19997',
+        APP_PORT: '19996',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    proc.stderr!.on('data', (d: Buffer) => {
+      for (const l of d.toString().split('\n')) {
+        if (l.length > 0) lines.push(l);
+      }
+    });
+
+    await new Promise<void>((r) => proc.once('exit', r));
+
+    assert.ok(lines.length > 0, 'proxy should emit at least one stderr line before exiting');
+    for (const line of lines) {
+      assert.ok(
+        line.startsWith(LOG_PREFIX),
+        `stderr line missing prefix: ${JSON.stringify(line)}`,
+      );
+    }
+  });
+
+  it('no console.* calls in apps/proxy/src outside logger.ts (static guard)', () => {
+    const files = readdirSync(srcDir).filter((f) => f.endsWith('.ts'));
+    for (const file of files) {
+      if (file === 'logger.ts') continue;
+      const content = readFileSync(join(srcDir, file), 'utf8');
+      const matches = content.match(/console\.(log|error|warn|info|debug)\s*\(/g);
+      assert.ok(
+        !matches,
+        `${file} contains console.* calls: ${matches?.join(', ')}`,
+      );
+    }
+  });
+
+  it('PROXY_LOG_PREFIX in logger.ts equals PROXY_LOG_PREFIX in logIngest.ts', () => {
+    const extract = (src: string, label: string): string => {
+      const m = /PROXY_LOG_PREFIX\s*=\s*['"]([^'"]+)['"]/.exec(src);
+      assert.ok(m, `PROXY_LOG_PREFIX not found in ${label}`);
+      return m![1];
+    };
+    const loggerSrc = readFileSync(join(srcDir, 'logger.ts'), 'utf8');
+    const ingestSrc = readFileSync(logIngestPath, 'utf8');
+    assert.equal(
+      extract(loggerSrc, 'logger.ts'),
+      extract(ingestSrc, 'logIngest.ts'),
+      'PROXY_LOG_PREFIX mismatch between logger.ts and logIngest.ts',
+    );
   });
 });
 
