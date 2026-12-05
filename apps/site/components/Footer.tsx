@@ -26,6 +26,11 @@ export default function Footer() {
                 Security
               </Link>
             </li>
+            <li>
+              <a href="mailto:support@utir.dev" className="hover:text-fg transition-colors">
+                Help: support@utir.dev
+              </a>
+            </li>
           </ul>
         </nav>
       </div>

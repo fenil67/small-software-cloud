@@ -18,11 +18,7 @@ export default function TermsPage() {
           <strong className="text-fg">Draft — pending legal review.</strong>{" "}
           These terms are not yet in effect. Placeholders like{" "}
           <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [LEGAL ENTITY NAME]
-          </code>{" "}
-          and{" "}
-          <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [GOVERNING LAW JURISDICTION]
+            [DATE]
           </code>{" "}
           must be filled in before publication.
         </div>
@@ -35,7 +31,7 @@ export default function TermsPage() {
           <p>
             These Terms of Service (&ldquo;Terms&rdquo;) govern your access to
             and use of Utir, operated by{" "}
-            <strong>[LEGAL ENTITY NAME]</strong> (&ldquo;we&rdquo;,
+            <strong>Utir</strong> (&ldquo;we&rdquo;,
             &ldquo;our&rdquo;, &ldquo;us&rdquo;). By creating an account or
             using the service you agree to these Terms. If you do not agree,
             do not use the service.
@@ -54,8 +50,9 @@ export default function TermsPage() {
             You must be at least 16 years old to use the service. You are
             responsible for maintaining the security of your account credentials
             and for all activity that occurs under your account. Notify us
-            immediately at <strong>[CONTACT EMAIL]</strong> if you suspect
-            unauthorised access.
+            immediately at{" "}
+            <a href="mailto:hello@utir.dev">hello@utir.dev</a>{" "}
+            if you suspect unauthorised access.
           </p>
 
           <h2>Acceptable use</h2>
@@ -93,16 +90,15 @@ export default function TermsPage() {
 
           <h2>Payments and billing</h2>
           <p>
-            Pricing and billing terms are described at{" "}
-            <strong>[PRICING PAGE URL]</strong>. All fees are
-            non-refundable unless required by applicable law. We may change
-            pricing with <strong>[NOTICE PERIOD]</strong> notice.
+            You will be charged the price shown to you before you subscribe.
+            All fees are non-refundable unless required by applicable law. We
+            may change pricing with <strong>30 days</strong> notice.
           </p>
 
           <h2>Intellectual property</h2>
           <p>
             The Utir name, logo, and service (excluding your content) are owned
-            by <strong>[LEGAL ENTITY NAME]</strong>. Nothing in these Terms
+            by <strong>Utir</strong>. Nothing in these Terms
             grants you a right to use our trademarks or branding.
           </p>
 
@@ -142,10 +138,9 @@ export default function TermsPage() {
           <h2>Governing law</h2>
           <p>
             These Terms are governed by the laws of{" "}
-            <strong>[GOVERNING LAW JURISDICTION]</strong>. Any disputes will be
-            resolved in the courts of{" "}
-            <strong>[DISPUTE RESOLUTION VENUE]</strong>, and you consent to
-            personal jurisdiction there.
+            <strong>the State of Illinois, United States</strong>. Any disputes will be
+            resolved in the state and federal courts located in Cook County,
+            Illinois, and you consent to personal jurisdiction there.
           </p>
 
           <h2>Changes to these terms</h2>
@@ -159,7 +154,7 @@ export default function TermsPage() {
           <h2>Contact</h2>
           <p>
             For questions about these Terms, email us at{" "}
-            <strong>[CONTACT EMAIL]</strong>.
+            <a href="mailto:hello@utir.dev">hello@utir.dev</a>.
           </p>
         </div>
       </main>

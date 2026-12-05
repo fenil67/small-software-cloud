@@ -18,11 +18,7 @@ export default function PrivacyPage() {
           <strong className="text-fg">Draft — pending legal review.</strong>{" "}
           This policy is not yet in effect. Placeholders like{" "}
           <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [LEGAL ENTITY NAME]
-          </code>{" "}
-          and{" "}
-          <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [CONTACT EMAIL]
+            [DATE]
           </code>{" "}
           must be filled in before publication.
         </div>
@@ -33,13 +29,12 @@ export default function PrivacyPage() {
 
           <h2>Who we are</h2>
           <p>
-            Utir is a service operated by <strong>[LEGAL ENTITY NAME]</strong>{" "}
-            (&ldquo;we&rdquo;, &ldquo;our&rdquo;, &ldquo;us&rdquo;). Our
-            registered address is <strong>[REGISTERED ADDRESS]</strong>.
+            Utir is a service operated by <strong>Utir</strong>{" "}
+            (&ldquo;we&rdquo;, &ldquo;our&rdquo;, &ldquo;us&rdquo;).
           </p>
           <p>
             For privacy enquiries, contact us at{" "}
-            <strong>[CONTACT EMAIL]</strong>.
+            <a href="mailto:privacy@utir.dev">privacy@utir.dev</a>.
           </p>
 
           <h2>Information we collect</h2>
@@ -62,7 +57,7 @@ export default function PrivacyPage() {
           <p>
             We log deployment events, build output, and runtime log lines to
             operate the service, detect abuse, and help you debug problems.
-            Logs are retained for <strong>[RETENTION PERIOD]</strong> and then
+            Logs are retained for <strong>30 days</strong> and then
             deleted.
           </p>
 
@@ -122,11 +117,17 @@ export default function PrivacyPage() {
 
           <h2>Data retention</h2>
           <p>
-            We retain account data for as long as your account is active and
-            for <strong>[POST-DELETION PERIOD]</strong> after deletion to fulfil
-            legal obligations. Deployment artefacts and runtime logs are
-            deleted when you delete an app or when the retention window
-            (described above) expires.
+            We keep account data while your account is active. When you delete
+            an app, we immediately shut down and remove its running machine on
+            our hosting provider. When you delete a workspace, we also revoke
+            all its API keys, remove everyone&apos;s access to its apps, and
+            cancel any pending invitations. Build and runtime logs are deleted
+            automatically after 30 days. We keep a record that the app or
+            workspace existed (its name, deployment history, revoked keys and
+            an activity log) for security, abuse prevention and audit purposes.
+            To have these records erased as well, email{" "}
+            <a href="mailto:privacy@utir.dev">privacy@utir.dev</a> and we will
+            do so within 30 days, unless we are required to keep them.
           </p>
 
           <h2>Your rights</h2>
@@ -134,7 +135,7 @@ export default function PrivacyPage() {
             Depending on where you are located, you may have rights to access,
             correct, delete, or port your personal data, or to restrict or
             object to its processing. To exercise these rights, email us at{" "}
-            <strong>[CONTACT EMAIL]</strong>.
+            <a href="mailto:privacy@utir.dev">privacy@utir.dev</a>.
           </p>
           <p>
             If you are located in the European Economic Area, you also have the

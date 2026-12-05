@@ -109,8 +109,8 @@ export default function SecurityPage() {
           </h2>
           <p className="text-sm text-fg-2 leading-relaxed">
             Please disclose security issues responsibly. Email{" "}
-            <strong className="text-fg">[SECURITY CONTACT EMAIL]</strong> with
-            a description of the finding, reproduction steps, and impact.
+            <a href="mailto:security@utir.dev" className="text-fg underline underline-offset-2 hover:opacity-80">security@utir.dev</a>{" "}
+            with a description of the finding, reproduction steps, and impact.
             We aim to acknowledge reports within two business days.
           </p>
         </section>
