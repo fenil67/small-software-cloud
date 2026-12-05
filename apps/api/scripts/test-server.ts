@@ -1413,6 +1413,17 @@ app.post("/test/set-backfill-delay-ms", (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /test/set-stream-timeout-ms { ms: number | null } — configures SSE hard timeout for tests
+app.post("/test/set-stream-timeout-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.RUNTIME_LOG_STREAM_TIMEOUT_MS_OVERRIDE;
+  } else {
+    process.env.RUNTIME_LOG_STREAM_TIMEOUT_MS_OVERRIDE = String(ms);
+  }
+  res.json({ ok: true });
+});
+
 // POST /test/set-stream-heartbeat-fail { fail: boolean } — makes next heartbeat act as if write failed
 app.post("/test/set-stream-heartbeat-fail", (req, res) => {
   const { fail } = req.body as { fail?: boolean };

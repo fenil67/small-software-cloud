@@ -103,3 +103,15 @@ export type DeployEvent =
   | { type: "url"; url: string }
   | { type: "error"; stage: string; message: string }
   | { type: "done" };
+
+// ─── Runtime log types ────────────────────────────────────────────────────────
+
+export interface RuntimeLogEntry {
+  id: string;
+  ts: string;
+  instance: string | null;
+  region: string | null;
+  level: string | null;
+  line: string;
+  source: "app" | "platform";
+}
