@@ -9,7 +9,7 @@ export const metadata: Metadata = {
     "Turn the app you or your AI built into a live private web app. Deploy with the CLI or MCP server.",
 };
 
-const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "#";
+const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "https://app.utir.dev";
 
 const steps = [
   {
@@ -77,7 +77,7 @@ export default function LandingPage() {
           </p>
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
             <a
-              href={APP_URL}
+              href={`${APP_URL}/sign-up`}
               className="px-6 py-3 rounded-lg bg-accent text-accent-fg font-medium text-base hover:opacity-90 transition-opacity"
             >
               Get started
@@ -211,7 +211,7 @@ export default function LandingPage() {
               Create a workspace and deploy your first app in minutes.
             </p>
             <a
-              href={APP_URL}
+              href={`${APP_URL}/sign-up`}
               className="inline-block px-8 py-3 rounded-lg bg-accent text-accent-fg font-medium hover:opacity-90 transition-opacity"
             >
               Get started — it&apos;s free

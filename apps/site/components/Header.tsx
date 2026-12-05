@@ -1,6 +1,7 @@
 import Link from "next/link";
+import { Logo } from "@/components/brand/Logo";
 
-const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "#";
+const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "https://app.utir.dev";
 
 export default function Header() {
   return (
@@ -8,10 +9,9 @@ export default function Header() {
       <div className="mx-auto max-w-5xl px-6 h-14 flex items-center justify-between">
         <Link
           href="/"
-          className="text-fg font-semibold text-base tracking-tight"
           aria-label="Utir home"
         >
-          Utir
+          <Logo height={24} />
         </Link>
 
         <nav aria-label="Site navigation">
@@ -28,7 +28,7 @@ export default function Header() {
             </li>
             <li>
               <a
-                href={APP_URL}
+                href={`${APP_URL}/sign-in`}
                 className="ml-2 px-3 py-1.5 rounded-md bg-accent text-accent-fg text-sm font-medium hover:opacity-90 transition-opacity"
               >
                 Sign in

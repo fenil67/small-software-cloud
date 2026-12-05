@@ -61,6 +61,23 @@ html, body {
   outline-offset: 2px;
 }
 
+/* ─── Logo theme variants ───────────────────────────────────────────────────── */
+
+.logo-on-dark {
+  display: block;
+}
+.logo-on-light {
+  display: none;
+}
+@media (prefers-color-scheme: light) {
+  .logo-on-dark {
+    display: none;
+  }
+  .logo-on-light {
+    display: block;
+  }
+}
+
 /* ─── Prose helpers ─────────────────────────────────────────────────────────── */
 
 .prose-site h2 {

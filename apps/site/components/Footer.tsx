@@ -1,10 +1,14 @@
 import Link from "next/link";
+import { Logo } from "@/components/brand/Logo";
 
 export default function Footer() {
   return (
     <footer className="border-t border-line mt-auto">
       <div className="mx-auto max-w-5xl px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-fg-3">
-        <span>© {new Date().getFullYear()} Utir</span>
+        <span className="flex items-center gap-2">
+          <Logo height={20} />
+          <span>© {new Date().getFullYear()}</span>
+        </span>
         <nav aria-label="Footer navigation">
           <ul className="flex items-center gap-6">
             <li>
