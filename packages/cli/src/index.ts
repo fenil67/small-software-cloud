@@ -15,7 +15,7 @@ const program = new Command();
 program
   .name("ssc")
   .description("Utir CLI")
-  .version("0.2.0");
+  .version("0.3.0");
 
 // ─── login ────────────────────────────────────────────────────────────────────
 program
@@ -47,9 +47,14 @@ program
 // ─── logs ─────────────────────────────────────────────────────────────────────
 program
   .command("logs <app-id>")
-  .description("Print the build log for the latest completed deployment")
-  .action(async (appId: string) => {
-    await logs(appId);
+  .description("Print logs for an app (build log by default; use --runtime for runtime logs)")
+  .option("--runtime", "Show runtime logs instead of the build log")
+  .option("-n, --lines <n>", "Number of lines to fetch (1-1000, default 100)", "100")
+  .option("-f, --follow", "Stream live runtime logs (implies --runtime)")
+  .option("--platform", "Include Fly platform messages (prefix [fly] )")
+  .option("--timestamps", "Prepend ISO timestamp to each line")
+  .action(async (appId: string, flags: { runtime?: boolean; lines?: string; follow?: boolean; platform?: boolean; timestamps?: boolean }) => {
+    await logs(appId, flags);
   });
 
 // ─── share ────────────────────────────────────────────────────────────────────

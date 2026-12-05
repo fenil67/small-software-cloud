@@ -16,4 +16,5 @@ export type {
   AccessList,
   AppEnvVar,
   EnvApplyResult,
+  RuntimeLogEntry,
 } from "./types";
