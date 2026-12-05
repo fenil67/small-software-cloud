@@ -65,7 +65,7 @@ export function checkRateLimit(): { allowed: boolean; message?: string } {
 export function createServer(): McpServer {
   const server = new McpServer({
     name: "ssc",
-    version: "0.3.0",
+    version: "0.3.1",
   });
 
   // ── deploy_app ──────────────────────────────────────────────────────────────

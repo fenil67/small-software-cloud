@@ -1,5 +1,5 @@
 /**
- * zipDirectory: pack a local folder into a Buffer using archiver,
+ * zipDirectory: pack a local folder into a Buffer using yazl,
  * honouring .gitignore patterns via the `ignore` package.
  *
  * Safety checks:
@@ -10,12 +10,11 @@
  *  - Prints top-level entries being uploaded to stderr
  */
 
-import archiver from "archiver";
+import yazl from "yazl";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import ignore, { Ignore } from "ignore";
-import { PassThrough } from "stream";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -161,11 +160,15 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
 
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    const passthrough = new PassThrough();
-    passthrough.on("data", (chunk: Buffer) => {
+    let rejected = false;
+
+    const zipfile = new yazl.ZipFile();
+
+    zipfile.outputStream.on("data", (chunk: Buffer) => {
+      if (rejected) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_ZIP_BYTES) {
-        archive.abort();
+        rejected = true;
         reject(
           new Error(
             `Zipped project exceeds the 50 MB upload limit (${(totalBytes / 1024 / 1024).toFixed(1)} MB so far). ` +
@@ -176,12 +179,10 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
       }
       chunks.push(chunk);
     });
-    passthrough.on("end", () => resolve(Buffer.concat(chunks)));
-    passthrough.on("error", reject);
-
-    const archive = archiver("zip", { zlib: { level: 6 } });
-    archive.on("error", reject);
-    archive.pipe(passthrough);
+    zipfile.outputStream.on("end", () => {
+      if (!rejected) resolve(Buffer.concat(chunks));
+    });
+    zipfile.outputStream.on("error", reject);
 
     // Walk directory and add files not matched by ignore rules
     function addDir(absDir: string, relBase: string): void {
@@ -197,12 +198,12 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
         if (entry.isDirectory()) {
           addDir(absPath, relPath);
         } else if (entry.isFile()) {
-          archive.file(absPath, { name: relPath });
+          zipfile.addFile(absPath, relPath);
         }
       }
     }
 
     addDir(resolvedDir, "");
-    archive.finalize();
+    zipfile.end();
   });
 }

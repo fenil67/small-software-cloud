@@ -31,8 +31,7 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import FormData from "form-data";
-import archiverLib from "archiver";
-import { PassThrough } from "stream";
+import yazl from "yazl";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -337,18 +336,14 @@ async function waitForRow<T>(
 async function buildZip(files: Record<string, string>): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    const pt = new PassThrough();
-    pt.on("data", (c: Buffer) => chunks.push(c));
-    pt.on("end", () => resolve(Buffer.concat(chunks)));
-    pt.on("error", reject);
-
-    const archive = archiverLib("zip", {});
-    archive.on("error", reject);
-    archive.pipe(pt);
+    const zipfile = new yazl.ZipFile();
+    zipfile.outputStream.on("data", (c: Buffer) => chunks.push(c));
+    zipfile.outputStream.on("end", () => resolve(Buffer.concat(chunks)));
+    zipfile.outputStream.on("error", reject);
     for (const [name, content] of Object.entries(files)) {
-      archive.append(Buffer.from(content), { name });
+      zipfile.addBuffer(Buffer.from(content), name);
     }
-    archive.finalize();
+    zipfile.end();
   });
 }
 
@@ -9358,8 +9353,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.0"
-        ? ok("AK2b: CLI pack version is 0.3.0")
+      pack.version === "0.3.1"
+        ? ok("AK2b: CLI pack version is 0.3.1")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -9453,8 +9448,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.0"
-        ? ok("AK4b: MCP pack version is 0.3.0")
+      pack.version === "0.3.1"
+        ? ok("AK4b: MCP pack version is 0.3.1")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
