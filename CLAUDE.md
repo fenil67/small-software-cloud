@@ -54,7 +54,7 @@ environment's service settings and must match in staging and production (only th
 `/apps/api`, Dockerfile builder, start `node dist/index.js`, pre-deploy `node dist/db/migrate.js` (migrations), health
 check `/health` timeout 120 (checks the DB and gates deploys), restart on failure max 3; branch `staging` / `main`.
 Change a setting in staging first, then production. Check with `railway config migrate status`. Web service has no root directory,
-builds from repo root with Railpack (Node 20, pnpm 9, `pnpm install --frozen-lockfile`, `pnpm --filter web build`).
+builds from repo root with Railpack (Node 20, pnpm 12.6.0 via packageManager, `pnpm install --frozen-lockfile`, `pnpm --filter web build`).
 
 ## How every change ships (no exceptions)
 
@@ -175,6 +175,7 @@ git status                                  # only files for this task
 - Branch feat/cli-runtime-logs (Phase C): `packages/client` — `RuntimeLogEntry` type + `getRuntimeLogs(appId, {before, limit, includePlatform})` (returns `{ logs, next_before }` from API) + `streamRuntimeLogs(appId, {after, includePlatform, signal, onLine})` (SSE named-event parser, reconnect with backoff 1s→30s+jitter, reset after 60s, `SSC_TEST=1 + STREAM_RECONNECT_DELAY_MS` override, never duplicates via `after=` on reconnect). `packages/cli` — `logs` gains `--runtime/-n/--follow/-f/--platform/--timestamps`; `-f` SIGINT exits 0; version bumped to 0.3.0. `packages/mcp` — `get_runtime_logs {app_id, lines(100), include_platform(false)}`; output wrapped in `=== BEGIN/END UNTRUSTED APP LOG OUTPUT ===` with notice; version bumped to 0.3.0. `apps/api/src/routes/apps.ts` — adds `testOverride("RUNTIME_LOG_STREAM_TIMEOUT_MS_OVERRIDE")` to stream timeout. `test-server.ts` — adds `POST /test/set-stream-timeout-ms`. `run-tests.ts` — AK2b/AK4b updated to 0.3.0; new section ARL (ARL-1…ARL-11b + ARL-M1/M2/M3). ARL-M2 mutation targets `packages/client/dist/client.js` (tsx uses compiled dist for `@ssc/client`). Gate: API 1594/0, web 479/0, typecheck clean, lint clean.
 - Last updated: 2026-11-30. Tests: API 1594, web 479.
 - Branch fix/deps-archiver: archiver replaced by yazl (1 runtime dep: buffer-crc32) in packages/client/src/zip.ts and apps/api/scripts/run-tests.ts. archiver + @types/archiver removed from packages/client, packages/cli, packages/mcp, apps/api. esbuild --external flags updated (archiver→yazl). packages/cli and packages/mcp bumped to 0.3.1; AK2b/AK4b assertions updated. zip round-trip test added (packages/client/src/zip.test.ts, vitest). pnpm overrides in pnpm-workspace.yaml: cross-spawn >=7.1.1, minimatch >=11.0.8 (dev-only eslint chains). pnpm audit --prod: 0 vulns. pnpm audit: 0 vulns. API 1594/0.
+- Branch fix/ci-pnpm: CI and local both use pnpm 12.6.0 via `"packageManager": "pnpm@12.6.0"` in root package.json; `pnpm/action-setup@v4` `with: version: 9` removed from both CI jobs so the action reads packageManager automatically; pnpm-lock.yaml regenerated with `--lockfile-only`; scoped minimatch override (`@typescript-eslint/typescript-estree>minimatch`) and cross-spawn `^7.1.1` override carried over from fix/deps-archiver. Gate: API 1594/0, web 479/0, typecheck clean, lint clean.
 - Next (see Notion Work Board): weeks 5-6 security (CI scans, integration suite in CI, internal red team) → closed beta.
 - Open: book the external pen test.
 
