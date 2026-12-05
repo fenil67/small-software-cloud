@@ -1,6 +1,6 @@
 {
   "name": "@utir/ssc-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP stdio server for Utir — lets AI agents deploy and manage apps",
   "keywords": [
     "mcp",

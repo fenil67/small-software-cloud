@@ -25,6 +25,7 @@ import type {
   AccessList,
   AppEnvVar,
   EnvApplyResult,
+  RuntimeLogEntry,
 } from "./types";
 
 /**
@@ -284,6 +285,142 @@ export class SscClient {
       return data;
     } catch (err) {
       throw new Error(extractErrorMessage(err));
+    }
+  }
+
+  // ─── Runtime logs ─────────────────────────────────────────────────────────
+
+  /**
+   * Fetch a page of runtime log entries.
+   * Returns entries newest-first; pass `before` to paginate backwards.
+   */
+  async getRuntimeLogs(
+    appId: string,
+    opts: { before?: string; limit?: number; includePlatform?: boolean } = {},
+  ): Promise<RuntimeLogEntry[]> {
+    const ax = makeAxios(this.config);
+    const params: Record<string, string> = {};
+    if (opts.before) params.before = opts.before;
+    if (opts.limit !== undefined) params.limit = String(opts.limit);
+    if (opts.includePlatform) params.include_platform = "1";
+    try {
+      const { data } = await ax.get<{ logs: RuntimeLogEntry[]; next_before: string | null }>(
+        `/v1/apps/${appId}/runtime-logs`, { params },
+      );
+      return data.logs;
+    } catch (err) {
+      throw new Error(extractErrorMessage(err));
+    }
+  }
+
+  /**
+   * Stream runtime logs via SSE.  Calls `onLine` for each log entry as it
+   * arrives.  Reconnects after a server close or network drop, using `after`
+   * to resume without duplicates.  Uses exponential backoff (1 s → 30 s,
+   * random jitter ±20 %, reset after 60 s connected).  Stops when the
+   * AbortSignal fires.
+   */
+  async streamRuntimeLogs(
+    appId: string,
+    opts: {
+      after?: string;
+      includePlatform?: boolean;
+      signal: AbortSignal;
+      onLine: (entry: RuntimeLogEntry) => void;
+    },
+  ): Promise<void> {
+    const { signal, onLine } = opts;
+    let afterId = opts.after;
+    // Test-only: allow overriding reconnect base delay (SSC_TEST=1 guard)
+    let baseDelayMs = 1_000;
+    if (process.env.SSC_TEST === "1") {
+      const raw = process.env.STREAM_RECONNECT_DELAY_MS;
+      if (raw) {
+        const n = parseInt(raw, 10);
+        if (Number.isFinite(n) && n >= 0) baseDelayMs = n;
+      }
+    }
+    const maxDelayMs = 30_000;
+    const resetAfterMs = 60_000;
+    let attempt = 0;
+
+    while (!signal.aborted) {
+      let connectedAt: number | null = null;
+
+      try {
+        const params: Record<string, string> = {};
+        if (afterId) params.after = afterId;
+        if (opts.includePlatform) params.include_platform = "1";
+
+        const ax = makeAxios(this.config);
+        const url = `/v1/apps/${appId}/runtime-logs/stream`;
+        const response = await ax.get(url, {
+          params,
+          responseType: "stream",
+          timeout: 0,
+          signal,
+        });
+
+        connectedAt = Date.now();
+        attempt = 0; // reset backoff after a successful connection
+
+        await new Promise<void>((resolve, reject) => {
+          let buffer = "";
+          let currentEvent = "";
+          const stream = response.data as NodeJS.ReadableStream;
+
+          stream.on("data", (chunk: Buffer) => {
+            buffer += chunk.toString("utf8");
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+
+            for (const rawLine of lines) {
+              if (rawLine.startsWith("event: ")) {
+                currentEvent = rawLine.slice("event: ".length).trim();
+              } else if (rawLine.startsWith("data: ")) {
+                if (currentEvent === "log") {
+                  const payload = rawLine.slice("data: ".length).trim();
+                  if (!payload) continue;
+                  try {
+                    const entry = JSON.parse(payload) as RuntimeLogEntry;
+                    afterId = entry.id;
+                    onLine(entry);
+                  } catch {}
+                }
+                currentEvent = "";
+              } else if (rawLine.trim() === "") {
+                currentEvent = "";
+              }
+            }
+          });
+
+          stream.on("end", () => resolve());
+          stream.on("error", (err: Error) => reject(err));
+
+          signal.addEventListener("abort", () => {
+            resolve();
+          }, { once: true });
+        });
+      } catch (err) {
+        // AbortError → clean exit
+        if (signal.aborted) break;
+        if (axios.isAxiosError(err) && err.code === "ERR_CANCELED") break;
+      }
+
+      if (signal.aborted) break;
+
+      // Backoff: reset if we were connected for 60+ s, otherwise exponential
+      if (connectedAt !== null && Date.now() - connectedAt >= resetAfterMs) {
+        attempt = 0;
+      }
+      const delay = Math.min(baseDelayMs * Math.pow(2, attempt), maxDelayMs);
+      const jitter = delay * 0.2 * (Math.random() * 2 - 1); // ±20 %
+      attempt++;
+      const waitMs = Math.max(0, Math.round(delay + jitter));
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, waitMs);
+        signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+      });
     }
   }
 

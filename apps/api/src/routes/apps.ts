@@ -517,5 +517,5 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
     sendEvent("done", { reason: "timeout" });
     cleanup();
     res.end();
-  }, RUNTIME_LOG_STREAM_TIMEOUT_MS);
+  }, testOverride("RUNTIME_LOG_STREAM_TIMEOUT_MS_OVERRIDE") ?? RUNTIME_LOG_STREAM_TIMEOUT_MS);
 }));
