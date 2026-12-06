@@ -6,7 +6,7 @@ import Footer from "@/components/Footer";
 export const metadata: Metadata = {
   title: "Utir — Live private web apps in one command",
   description:
-    "Turn the app you or your AI built into a live private web app. Deploy with the CLI or MCP server.",
+    "Turn the app you or your AI built into a live private web app — deployed in one command, shared only with the people you invite.",
 };
 
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "https://app.utir.dev";
@@ -113,7 +113,7 @@ export default function LandingPage() {
                 {"\n"}
                 <span className="text-fg-2">  Deploying…</span>
                 {"\n"}
-                <span className="text-green">✓ Live at https://&lt;your-app-url&gt;</span>
+                <span className="text-green">✓ Live — private link ready</span>
               </code>
             </pre>
           </div>

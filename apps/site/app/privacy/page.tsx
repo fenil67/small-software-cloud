@@ -4,7 +4,7 @@ import Footer from "@/components/Footer";
 
 export const metadata: Metadata = {
   title: "Privacy Policy",
-  description: "How Utir collects, uses, and protects your information.",
+  description: "How Utir collects, uses, and protects your information when you deploy and share apps.",
 };
 
 export default function PrivacyPage() {
@@ -15,17 +15,13 @@ export default function PrivacyPage() {
       <main className="mx-auto max-w-3xl px-6 py-16">
         {/* Draft banner */}
         <div className="mb-10 rounded-lg border border-line bg-surface px-5 py-4 text-sm text-fg-2">
-          <strong className="text-fg">Draft — pending legal review.</strong>{" "}
-          This policy is not yet in effect. Placeholders like{" "}
-          <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [DATE]
-          </code>{" "}
-          must be filled in before publication.
+          <strong className="text-fg">Draft — under legal review.</strong>{" "}
+          This policy takes effect when Utir opens to the public.
         </div>
 
         <div className="prose-site">
           <h1 className="text-3xl font-semibold text-fg mb-2">Privacy Policy</h1>
-          <p>Last updated: [DATE]</p>
+          <p>Last updated: December 6, 2026</p>
 
           <h2>Who we are</h2>
           <p>

@@ -4,7 +4,7 @@ import Footer from "@/components/Footer";
 
 export const metadata: Metadata = {
   title: "Docs",
-  description: "CLI quickstart and MCP server reference for Utir.",
+  description: "CLI and MCP server reference for Utir — deploy, manage, and monitor private web apps from your terminal or AI agent.",
 };
 
 export default function DocsPage() {
@@ -141,13 +141,41 @@ ssc destroy <app-id>         # permanently delete an app`}</code></pre>
             One of <code>local_path</code> or <code>github_url</code> is
             required. <strong>Always save the returned <code>app_id</code> and
             pass it on every subsequent deploy</strong> — omitting it creates a
-            new app and bills separately.
+            duplicate app.
           </p>
           <p>
             Files never uploaded: <code>.env</code>, <code>.env.*</code>,{" "}
             <code>*.key</code>, <code>*.pem</code>, <code>node_modules/</code>,{" "}
             <code>.git/</code>.
           </p>
+
+          <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
+            <code>delete_app</code>
+          </h4>
+          <p>Permanently deletes an app and all its hosted resources; requires confirming the app name.</p>
+          <div className="overflow-x-auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>Parameter</th>
+                  <th>Type</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>app_id</code></td>
+                  <td>string</td>
+                  <td>The ID of the app to delete</td>
+                </tr>
+                <tr>
+                  <td><code>confirm_name</code></td>
+                  <td>string</td>
+                  <td>The app&apos;s exact current name — must match exactly or the deletion is refused</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
           <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
             <code>get_deployment_status</code>
@@ -226,6 +254,26 @@ ssc destroy <app-id>         # permanently delete an app`}</code></pre>
             of 5 deploys per 10 minutes to prevent agent loops from running up
             costs. When the limit is hit, the tool returns an error with a
             reset time and instructions not to retry automatically.
+          </p>
+        </section>
+
+        {/* ── Workspace limits ── */}
+        <section className="mb-16">
+          <h2>Limits</h2>
+          <ul>
+            <li>
+              <strong>3 apps per workspace.</strong> Apps whose every deployment
+              has failed do not count toward this limit — you can retry freely.
+            </li>
+            <li>
+              <strong>30 deploys per day</strong> (rolling 24-hour window) per
+              workspace.
+            </li>
+          </ul>
+          <p>
+            Need more? Email{" "}
+            <a href="mailto:support@utir.dev">support@utir.dev</a> and we
+            will raise the limits for your workspace.
           </p>
         </section>
       </main>

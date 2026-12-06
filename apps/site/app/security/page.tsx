@@ -5,7 +5,7 @@ import Footer from "@/components/Footer";
 export const metadata: Metadata = {
   title: "Security",
   description:
-    "How Utir isolates and protects deployed applications.",
+    "How Utir isolates every deployed app behind an auth proxy, enforces network egress restrictions, and protects your data.",
 };
 
 const claims = [
@@ -69,9 +69,8 @@ export default function SecurityPage() {
       <main className="mx-auto max-w-3xl px-6 py-16">
         <h1 className="text-3xl font-semibold text-fg mb-4">Security</h1>
         <p className="text-fg-2 mb-12 leading-relaxed">
-          Utir runs other people&apos;s code. Every claim on this page is
-          backed by a specific location in the codebase — if a claim cannot be
-          verified, it is not here.
+          Utir runs other people&apos;s code. The measures below describe how
+          we isolate and protect every deployed application.
         </p>
 
         {/* ── Isolation model ── */}

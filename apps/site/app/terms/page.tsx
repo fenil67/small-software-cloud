@@ -4,7 +4,7 @@ import Footer from "@/components/Footer";
 
 export const metadata: Metadata = {
   title: "Terms of Service",
-  description: "Terms governing use of the Utir service.",
+  description: "The terms that govern your access to and use of the Utir service.",
 };
 
 export default function TermsPage() {
@@ -15,17 +15,13 @@ export default function TermsPage() {
       <main className="mx-auto max-w-3xl px-6 py-16">
         {/* Draft banner */}
         <div className="mb-10 rounded-lg border border-line bg-surface px-5 py-4 text-sm text-fg-2">
-          <strong className="text-fg">Draft — pending legal review.</strong>{" "}
-          These terms are not yet in effect. Placeholders like{" "}
-          <code className="font-mono text-xs bg-surface-2 px-1 py-0.5 rounded">
-            [DATE]
-          </code>{" "}
-          must be filled in before publication.
+          <strong className="text-fg">Draft — under legal review.</strong>{" "}
+          These terms take effect when Utir opens to the public.
         </div>
 
         <div className="prose-site">
           <h1 className="text-3xl font-semibold text-fg mb-2">Terms of Service</h1>
-          <p>Last updated: [DATE]</p>
+          <p>Last updated: December 6, 2026</p>
 
           <h2>Agreement</h2>
           <p>
@@ -130,8 +126,8 @@ export default function TermsPage() {
           <p>
             You may delete your account at any time from your workspace
             settings. We may suspend or terminate your account for violations
-            of these Terms. On termination your deployed applications will be
-            deleted and your data removed in accordance with our{" "}
+            of these Terms. Deployed apps and data are removed as described in
+            the{" "}
             <a href="/privacy">Privacy Policy</a>.
           </p>
 
