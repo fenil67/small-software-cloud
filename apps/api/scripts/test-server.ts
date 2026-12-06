@@ -1446,6 +1446,66 @@ app.post("/test/set-rate-limit-max-lines", (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /test/set-app-count-delay-ms { ms: number | null } — adds a delay inside checkAppCount to force observable races in WL-5
+app.post("/test/set-app-count-delay-ms", (req, res) => {
+  const { ms } = req.body as { ms?: number | null };
+  if (ms === null || ms === undefined) {
+    delete process.env.APP_COUNT_RACE_DELAY_MS;
+  } else {
+    process.env.APP_COUNT_RACE_DELAY_MS = String(ms);
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-workspace-limits { maxApps?: number | null, maxDeploysPerDay?: number | null, unlimitedOrgId?: string | null }
+// Configures per-workspace limits for tests. null resets to defaults.
+app.post("/test/set-workspace-limits", (req, res) => {
+  const { maxApps, maxDeploysPerDay, unlimitedOrgId } = req.body as {
+    maxApps?: number | null;
+    maxDeploysPerDay?: number | null;
+    unlimitedOrgId?: string | null;
+  };
+  if (maxApps === null || maxApps === undefined) {
+    delete process.env.MAX_APPS_PER_WORKSPACE;
+  } else {
+    process.env.MAX_APPS_PER_WORKSPACE = String(maxApps);
+  }
+  if (maxDeploysPerDay === null || maxDeploysPerDay === undefined) {
+    delete process.env.MAX_DEPLOYS_PER_WORKSPACE_PER_DAY;
+  } else {
+    process.env.MAX_DEPLOYS_PER_WORKSPACE_PER_DAY = String(maxDeploysPerDay);
+  }
+  if (unlimitedOrgId === null || unlimitedOrgId === undefined) {
+    delete process.env.UNLIMITED_WORKSPACE_IDS;
+  } else {
+    process.env.UNLIMITED_WORKSPACE_IDS = unlimitedOrgId;
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-raw-env { key: string, value: string | null }
+// Sets an env var to a raw string (for testing bad values like "" or "abc").
+// value: null deletes the env var.
+app.post("/test/set-raw-env", (req, res) => {
+  const { key, value } = req.body as { key?: string; value?: string | null };
+  if (!key) { res.status(400).json({ error: "key required" }); return; }
+  if (value === null || value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+  res.json({ ok: true });
+});
+
+// GET /test/get-workspace-limits — returns current workspace limit env vars (for debugging)
+app.get("/test/get-workspace-limits", (_req, res) => {
+  res.json({
+    maxApps: process.env.MAX_APPS_PER_WORKSPACE ?? null,
+    maxDeploysPerDay: process.env.MAX_DEPLOYS_PER_WORKSPACE_PER_DAY ?? null,
+    unlimitedOrgIds: process.env.UNLIMITED_WORKSPACE_IDS ?? null,
+  });
+});
+
 // GET /test/get-sent-emails — returns and clears all emails captured by MemorySender
 app.get("/test/get-sent-emails", (_req, res) => {
   res.json({ emails: _memorySender.drain() });

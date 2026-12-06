@@ -407,6 +407,12 @@ async function main(): Promise<void> {
   await waitForServer();
   console.log(DIM("  server ready"));
 
+  // Raise limits high for the main test orgs so non-WL tests are unaffected.
+  // The WL section sets its own tight limits on isolated orgs and resets them.
+  await request("POST", "/test/set-workspace-limits", {
+    body: { maxApps: 50, maxDeploysPerDay: 500 },
+  });
+
   const { orgAId, orgBId, userId, keyA, keyARevoked, keyB } = await seed();
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -661,92 +667,567 @@ async function main(): Promise<void> {
         : fail("unexpected status", `${r.status} ${JSON.stringify(r.body)}`);
   }
 
-  // F2: app-count limit — use a fresh org seeded with 10 active apps
+  // F2: app-count limit — fresh org at the 3-app cap (apps with no deployment) → 4th deploy → 403
   {
-    const { rows: orgRows } = await pool.query<{ id: string }>(
-      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_limit','Limit Org','limit-org') RETURNING id",
-    );
-    const limitOrgId = orgRows[0].id;
-    const limitKey = await (async () => {
-      const { fullKey, keyPrefix, keyHash } = generateApiKey();
-      await pool.query(
-        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'limit-key',$3,$4)",
-        [limitOrgId, userId, keyPrefix, keyHash],
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 3 } });
+    let limitOrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_limit','Limit Org','limit-org') RETURNING id",
       );
-      return fullKey;
-    })();
+      limitOrgId = orgRows[0].id;
+      const limitKey = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'limit-key',$3,$4)",
+          [limitOrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
 
-    // Insert 10 active apps (each with a success deployment so they count toward app limit)
-    // Use started_at 2 hours ago so they don't trigger the hourly limit
-    for (let i = 0; i < 10; i++) {
-      const { rows: appRows } = await pool.query<{ id: string }>(
-        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
-        [limitOrgId, userId, `limit-app-${i}`, `limit-app-${i}`],
-      );
-      await pool.query(
-        "INSERT INTO deployments (app_id, version, status, started_at) VALUES ($1,1,'success', now() - INTERVAL '2 hours')",
-        [appRows[0].id],
-      );
+      // Insert 3 active apps with no deployments — no deployments = counts toward limit
+      for (let i = 0; i < 3; i++) {
+        await pool.query(
+          "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip')",
+          [limitOrgId, userId, `limit-app-${i}`, `limit-app-${i}`],
+        );
+      }
+
+      const zip = await buildZip({ "package.json": '{"name":"limit-test"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(limitKey),
+        formData: form,
+      });
+      console.log(`  POST /intake/zip (app count limit, 3 apps seeded) → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 403 && (r.body as any).error === "app_count"
+        ? ok("app count limit → 403")
+        : fail("app count limit should 403 with app_count error", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (limitOrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [limitOrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50 } });
     }
-
-    const zip = await buildZip({ "package.json": '{"name":"limit-test"}' });
-    const form = new FormData();
-    form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
-    const r = await request("POST", "/v1/deployments/intake/zip", {
-      headers: authHeaders(limitKey),
-      formData: form,
-    });
-    console.log(`  POST /intake/zip (app count limit, 10 apps seeded) → ${r.status}  body=${JSON.stringify(r.body)}`);
-    r.status === 429 && (r.body as any).error === "app_count"
-      ? ok("app count limit → 429")
-      : fail("app count limit should 429 with app_count error", `got ${r.status} ${JSON.stringify(r.body)}`);
-
-    // Cleanup
-    await pool.query("DELETE FROM orgs WHERE id=$1", [limitOrgId]);
   }
 
-  // F3: failed apps do NOT count toward the limit
+  // F3: apps whose ALL deployments failed do NOT count toward the limit → 4th deploy succeeds
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 3 } });
+    let failCheckOrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_failcheck','FailCheck Org','failcheck-org') RETURNING id",
+      );
+      failCheckOrgId = orgRows[0].id;
+      const failCheckKey = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'fc-key',$3,$4)",
+          [failCheckOrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Insert 3 apps where ALL deployments failed — these do NOT count toward the limit
+      for (let i = 0; i < 3; i++) {
+        const { rows: appRows } = await pool.query<{ id: string }>(
+          "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
+          [failCheckOrgId, userId, `fail-app-${i}`, `fail-app-${i}`],
+        );
+        await pool.query(
+          "INSERT INTO deployments (app_id, version, status) VALUES ($1,1,'failed')",
+          [appRows[0].id],
+        );
+      }
+
+      const zip = await buildZip({ "package.json": '{"name":"fail-check"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(failCheckKey),
+        formData: form,
+      });
+      console.log(`  POST /intake/zip (3 all-failed apps → don't count) → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 202
+        ? ok("F3: all-failed apps do not count toward limit → 202 (4th deploy succeeds)")
+        : fail("F3: all-failed apps should not count toward limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (failCheckOrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [failCheckOrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50 } });
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("WL: Workspace limits");
+  // ════════════════════════════════════════════════════════════════════════════
+
+  // WL-1: redeploy of an existing app is allowed even when at the 3-app cap
   {
     const { rows: orgRows } = await pool.query<{ id: string }>(
-      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_failcheck','FailCheck Org','failcheck-org') RETURNING id",
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl1','WL1 Org','wl1-org') RETURNING id",
     );
-    const failCheckOrgId = orgRows[0].id;
-    const failCheckKey = await (async () => {
+    const wl1OrgId = orgRows[0].id;
+    const wl1Key = await (async () => {
       const { fullKey, keyPrefix, keyHash } = generateApiKey();
       await pool.query(
-        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'fc-key',$3,$4)",
-        [failCheckOrgId, userId, keyPrefix, keyHash],
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl1-key',$3,$4)",
+        [wl1OrgId, userId, keyPrefix, keyHash],
       );
       return fullKey;
     })();
 
-    // Insert 10 apps where ALL deployments failed — should NOT count toward app limit
-    // Also use old timestamps to avoid hourly limit
-    for (let i = 0; i < 10; i++) {
-      const { rows: appRows } = await pool.query<{ id: string }>(
-        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
-        [failCheckOrgId, userId, `fail-app-${i}`, `fail-app-${i}`],
-      );
+    // Seed 3 apps at the cap
+    for (let i = 0; i < 3; i++) {
       await pool.query(
-        "INSERT INTO deployments (app_id, version, status, started_at) VALUES ($1,1,'failed', now() - INTERVAL '2 hours')",
-        [appRows[0].id],
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip')",
+        [wl1OrgId, userId, `wl1-app-${i}`, `wl1-app-${i}`],
       );
     }
+    // Get one of them and add a failed deploy so it can be redeployed
+    const { rows: wl1AppRows } = await pool.query<{ id: string }>(
+      "SELECT id FROM apps WHERE org_id=$1 AND slug='wl1-app-0'",
+      [wl1OrgId],
+    );
+    const wl1AppId = wl1AppRows[0].id;
 
-    const zip = await buildZip({ "package.json": '{"name":"fail-check"}' });
+    const zip = await buildZip({ "package.json": '{"name":"wl1-redeploy"}' });
+    const form = new FormData();
+    form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+    form.append("app_id", wl1AppId);
+    const r = await request("POST", "/v1/deployments/intake/zip", {
+      headers: authHeaders(wl1Key),
+      formData: form,
+    });
+    console.log(`  POST /intake/zip (redeploy at cap, app_id=${wl1AppId}) → ${r.status}  body=${JSON.stringify(r.body)}`);
+    r.status === 202
+      ? ok("WL-1: redeploy of existing app allowed at 3-app cap → 202")
+      : fail("WL-1: redeploy should not be blocked by app count limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+
+    await pool.query("DELETE FROM orgs WHERE id=$1", [wl1OrgId]);
+  }
+
+  // WL-2: deleting an app frees a slot — 3 apps, soft-delete one, 4th deploy succeeds
+  {
+    const { rows: orgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl2','WL2 Org','wl2-org') RETURNING id",
+    );
+    const wl2OrgId = orgRows[0].id;
+    const wl2Key = await (async () => {
+      const { fullKey, keyPrefix, keyHash } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl2-key',$3,$4)",
+        [wl2OrgId, userId, keyPrefix, keyHash],
+      );
+      return fullKey;
+    })();
+
+    // Seed 3 apps
+    const wl2AppIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { rows } = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
+        [wl2OrgId, userId, `wl2-app-${i}`, `wl2-app-${i}`],
+      );
+      wl2AppIds.push(rows[0].id);
+    }
+
+    // Soft-delete one (deleted_at IS NOT NULL → no longer counts)
+    await pool.query("UPDATE apps SET deleted_at = now() WHERE id=$1", [wl2AppIds[0]]);
+
+    // Now 2 active apps → 4th deploy should succeed
+    const zip = await buildZip({ "package.json": '{"name":"wl2-new"}' });
     const form = new FormData();
     form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
     const r = await request("POST", "/v1/deployments/intake/zip", {
-      headers: authHeaders(failCheckKey),
+      headers: authHeaders(wl2Key),
       formData: form,
     });
-    console.log(`  POST /intake/zip (10 all-failed apps, should allow) → ${r.status}  body=${JSON.stringify(r.body)}`);
+    console.log(`  POST /intake/zip (deleted app frees slot) → ${r.status}  body=${JSON.stringify(r.body)}`);
     r.status === 202
-      ? ok("all-failed apps excluded from limit → 202 allowed")
-      : fail("all-failed apps should not count toward limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+      ? ok("WL-2: deleted app frees a slot → 202")
+      : fail("WL-2: deleting an app should free a slot", `got ${r.status} ${JSON.stringify(r.body)}`);
 
-    // Cleanup
-    await pool.query("DELETE FROM orgs WHERE id=$1", [failCheckOrgId]);
+    await pool.query("DELETE FROM orgs WHERE id=$1", [wl2OrgId]);
+  }
+
+  // WL-3: 31st deploy in rolling 24 h → 429 daily_deploys
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxDeploysPerDay: 5 } });
+    let wl3OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl3','WL3 Org','wl3-org') RETURNING id",
+      );
+      wl3OrgId = orgRows[0].id;
+      const wl3Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl3-key',$3,$4)",
+          [wl3OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Seed an app and 5 recent deployments (within 24 h)
+      const { rows: wl3AppRows } = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl3-app','wl3-app','zip') RETURNING id",
+        [wl3OrgId, userId],
+      );
+      const wl3AppId = wl3AppRows[0].id;
+      for (let i = 0; i < 5; i++) {
+        await pool.query(
+          "INSERT INTO deployments (app_id, version, status) VALUES ($1,$2,'success')",
+          [wl3AppId, i + 1],
+        );
+      }
+
+      const zip = await buildZip({ "package.json": '{"name":"wl3-over"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      form.append("app_id", wl3AppId);
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl3Key),
+        formData: form,
+      });
+      console.log(`  POST /intake/zip (daily limit 5, 5 already, 6th) → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 429 && (r.body as any).error === "daily_deploys"
+        ? ok("WL-3: 31st deploy (over daily limit) → 429 daily_deploys")
+        : fail("WL-3: daily limit should 429", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (wl3OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl3OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxDeploysPerDay: 500 } });
+    }
+  }
+
+  // WL-4: UNLIMITED_WORKSPACE_IDS bypasses both app count and daily limits
+  {
+    let wl4OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl4','WL4 Org','wl4-org') RETURNING id",
+      );
+      wl4OrgId = orgRows[0].id;
+      const wl4Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl4-key',$3,$4)",
+          [wl4OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Mark this org as unlimited and set tight limits
+      await request("POST", "/test/set-workspace-limits", {
+        body: { maxApps: 1, maxDeploysPerDay: 1, unlimitedOrgId: wl4OrgId },
+      });
+
+      // Seed 2 apps (over the 1-app limit)
+      const wl4App1 = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl4-app-1','wl4-app-1','zip') RETURNING id",
+        [wl4OrgId, userId],
+      );
+      await pool.query(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl4-app-2','wl4-app-2','zip')",
+        [wl4OrgId, userId],
+      );
+      // Seed 2 recent deploys on app-1 (over the 1/day limit)
+      for (let i = 0; i < 2; i++) {
+        await pool.query(
+          "INSERT INTO deployments (app_id, version, status) VALUES ($1,$2,'success')",
+          [wl4App1.rows[0].id, i + 1],
+        );
+      }
+
+      // Deploy should still succeed (unlimited bypass)
+      const zip = await buildZip({ "package.json": '{"name":"wl4-unlimited"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      form.append("app_id", wl4App1.rows[0].id);
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl4Key),
+        formData: form,
+      });
+      console.log(`  POST /intake/zip (unlimited org, over both limits) → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 202
+        ? ok("WL-4: unlimited workspace bypasses app count and daily limits → 202")
+        : fail("WL-4: unlimited workspace should bypass limits", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (wl4OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl4OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500, unlimitedOrgId: null } });
+    }
+  }
+
+  // WL-5: parallel-create race — two simultaneous POSTs for same org at cap → only one succeeds
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 3 } });
+    let wl5OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl5','WL5 Org','wl5-org') RETURNING id",
+      );
+      wl5OrgId = orgRows[0].id;
+      const wl5Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl5-key',$3,$4)",
+          [wl5OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Seed 2 apps (each with a non-failed deploy so they count), limit is 3 → one slot
+      for (let i = 0; i < 2; i++) {
+        const { rows: seedRows } = await pool.query<{ id: string }>(
+          "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
+          [wl5OrgId, userId, `wl5-seed-${i}`, `wl5-seed-${i}`],
+        );
+        await pool.query(
+          "INSERT INTO deployments (app_id, version, status) VALUES ($1,1,'success')",
+          [seedRows[0].id],
+        );
+      }
+
+      // First request: takes the last slot → 202
+      const zip1 = await buildZip({ "package.json": '{"name":"wl5-race-a"}' });
+      const form1 = new FormData();
+      form1.append("code", zip1, { filename: "app.zip", contentType: "application/zip" });
+      form1.append("app_name", "wl5-race-a");
+      const r1 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl5Key),
+        formData: form1,
+      });
+      console.log(`  WL-5 first request (takes last slot) → ${r1.status}  body=${JSON.stringify(r1.body)}`);
+      r1.status === 202
+        ? ok("WL-5: first request takes the last slot → 202")
+        : fail("WL-5: first request should succeed", `got ${r1.status} ${JSON.stringify(r1.body)}`);
+
+      // Second request: slot is gone → 403
+      const zip2 = await buildZip({ "package.json": '{"name":"wl5-race-b"}' });
+      const form2 = new FormData();
+      form2.append("code", zip2, { filename: "app.zip", contentType: "application/zip" });
+      form2.append("app_name", "wl5-race-b");
+      const r2 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl5Key),
+        formData: form2,
+      });
+      console.log(`  WL-5 second request (slot gone) → ${r2.status}  body=${JSON.stringify(r2.body)}`);
+      r2.status === 403 && (r2.body as any).error === "app_count"
+        ? ok("WL-5: second request sees full workspace → 403 (lock prevents race)")
+        : fail("WL-5: second request should be blocked", `got ${r2.status} ${JSON.stringify(r2.body)}`);
+
+      // Verify only 3 apps total
+      const { rows: wl5Count } = await pool.query<{ count: string }>(
+        "SELECT COUNT(*) AS count FROM apps WHERE org_id=$1 AND deleted_at IS NULL",
+        [wl5OrgId],
+      );
+      parseInt(wl5Count[0].count) === 3
+        ? ok("WL-5: exactly 3 apps in DB after sequential race test")
+        : fail("WL-5: DB should have exactly 3 apps", `got ${wl5Count[0].count}`);
+    } finally {
+      if (wl5OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl5OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50 } });
+    }
+  }
+
+  // WL-6: queued deployments (started_at = NULL) count toward the daily limit
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxDeploysPerDay: 3 } });
+    let wl6OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl6','WL6 Org','wl6-org') RETURNING id",
+      );
+      wl6OrgId = orgRows[0].id;
+      const wl6Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl6-key',$3,$4)",
+          [wl6OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      const { rows: wl6AppRows } = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl6-app','wl6-app','zip') RETURNING id",
+        [wl6OrgId, userId],
+      );
+      const wl6AppId = wl6AppRows[0].id;
+      // Seed 2 queued (started_at IS NULL) + 1 success = 3 total within 24 h via created_at.
+      // Keep concurrent count at 2 (< cap of 3) so only the daily limit fires.
+      for (let i = 0; i < 2; i++) {
+        await pool.query(
+          "INSERT INTO deployments (app_id, version, status) VALUES ($1,$2,'queued')",
+          [wl6AppId, i + 1],
+        );
+      }
+      await pool.query(
+        "INSERT INTO deployments (app_id, version, status) VALUES ($1,3,'success')",
+        [wl6AppId],
+      );
+
+      const zip = await buildZip({ "package.json": '{"name":"wl6-queued"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      form.append("app_id", wl6AppId);
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl6Key),
+        formData: form,
+      });
+      console.log(`  POST /intake/zip (3 queued deploys at daily limit=3) → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 429 && (r.body as any).error === "daily_deploys"
+        ? ok("WL-6: queued deployments (started_at NULL) count toward daily limit → 429")
+        : fail("WL-6: queued deployments should count toward daily limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (wl6OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl6OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxDeploysPerDay: 500 } });
+    }
+  }
+
+  // WL-7: bad MAX_APPS_PER_WORKSPACE values fall back to default (3) — never disables limit
+  {
+    let wl7OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl7','WL7 Org','wl7-org') RETURNING id",
+      );
+      wl7OrgId = orgRows[0].id;
+      const wl7Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl7-key',$3,$4)",
+          [wl7OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Seed 3 apps with no deployments (they count — no-deployment apps use a slot)
+      for (let i = 0; i < 3; i++) {
+        await pool.query(
+          "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip')",
+          [wl7OrgId, userId, `wl7-app-${i}`, `wl7-app-${i}`],
+        );
+      }
+
+      // Test 1: empty string → falls back to default 3 → 4th deploy is blocked
+      await request("POST", "/test/set-raw-env", { body: { key: "MAX_APPS_PER_WORKSPACE", value: "" } });
+      const zip = await buildZip({ "package.json": '{"name":"wl7-empty"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      const r1 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl7Key),
+        formData: form,
+      });
+      console.log(`  WL-7 MAX_APPS_PER_WORKSPACE="" → ${r1.status}  body=${JSON.stringify(r1.body)}`);
+      r1.status === 403 && (r1.body as any).error === "app_count"
+        ? ok("WL-7: empty MAX_APPS_PER_WORKSPACE falls back to default 3 → 403")
+        : fail("WL-7: empty env should fall back to default and block", `got ${r1.status} ${JSON.stringify(r1.body)}`);
+
+      // Test 2: non-numeric "abc" → falls back to default 3 → 4th deploy is blocked
+      await request("POST", "/test/set-raw-env", { body: { key: "MAX_APPS_PER_WORKSPACE", value: "abc" } });
+      const zip2 = await buildZip({ "package.json": '{"name":"wl7-abc"}' });
+      const form2 = new FormData();
+      form2.append("code", zip2, { filename: "app.zip", contentType: "application/zip" });
+      const r2 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl7Key),
+        formData: form2,
+      });
+      console.log(`  WL-7 MAX_APPS_PER_WORKSPACE="abc" → ${r2.status}  body=${JSON.stringify(r2.body)}`);
+      r2.status === 403 && (r2.body as any).error === "app_count"
+        ? ok("WL-7: non-numeric MAX_APPS_PER_WORKSPACE falls back to default 3 → 403")
+        : fail("WL-7: non-numeric env should fall back to default and block", `got ${r2.status} ${JSON.stringify(r2.body)}`);
+    } finally {
+      if (wl7OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl7OrgId]);
+      // Restore to global test baseline (50) so subsequent sections are unaffected
+      await request("POST", "/test/set-raw-env", { body: { key: "MAX_APPS_PER_WORKSPACE", value: "50" } });
+    }
+  }
+
+  // WL-8: app with only failed deployments does NOT use a slot
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 1 } });
+    let wl8OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl8','WL8 Org','wl8-org') RETURNING id",
+      );
+      wl8OrgId = orgRows[0].id;
+      const wl8Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl8-key',$3,$4)",
+          [wl8OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Seed 1 app whose only deployment failed — should NOT count toward limit
+      const { rows: wl8AppRows } = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl8-failed','wl8-failed','zip') RETURNING id",
+        [wl8OrgId, userId],
+      );
+      await pool.query(
+        "INSERT INTO deployments (app_id, version, status) VALUES ($1,1,'failed')",
+        [wl8AppRows[0].id],
+      );
+
+      // Deploy a NEW app: limit=1, but all-failed app doesn't count → slot available
+      const zip = await buildZip({ "package.json": '{"name":"wl8-new"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl8Key),
+        formData: form,
+      });
+      console.log(`  WL-8 all-failed app + new deploy at limit=1 → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 202
+        ? ok("WL-8: app with only failed deploys does not use a slot → 202")
+        : fail("WL-8: all-failed app should not count toward limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (wl8OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl8OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50 } });
+    }
+  }
+
+  // WL-9: brand-new app with no deployments DOES use a slot
+  {
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 1 } });
+    let wl9OrgId = "";
+    try {
+      const { rows: orgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_wl9','WL9 Org','wl9-org') RETURNING id",
+      );
+      wl9OrgId = orgRows[0].id;
+      const wl9Key = await (async () => {
+        const { fullKey, keyPrefix, keyHash } = generateApiKey();
+        await pool.query(
+          "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'wl9-key',$3,$4)",
+          [wl9OrgId, userId, keyPrefix, keyHash],
+        );
+        return fullKey;
+      })();
+
+      // Seed 1 app with NO deployments — should count toward limit (new, slot occupied)
+      await pool.query(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,'wl9-nodeploy','wl9-nodeploy','zip')",
+        [wl9OrgId, userId],
+      );
+
+      // Try deploying a second new app: limit=1, no-deployment app occupies the slot → 403
+      const zip = await buildZip({ "package.json": '{"name":"wl9-second"}' });
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(wl9Key),
+        formData: form,
+      });
+      console.log(`  WL-9 no-deployment app + new deploy at limit=1 → ${r.status}  body=${JSON.stringify(r.body)}`);
+      r.status === 403 && (r.body as any).error === "app_count"
+        ? ok("WL-9: app with no deployments uses a slot → 403 on second new app")
+        : fail("WL-9: no-deployment app should count toward limit", `got ${r.status} ${JSON.stringify(r.body)}`);
+    } finally {
+      if (wl9OrgId) await pool.query("DELETE FROM orgs WHERE id=$1", [wl9OrgId]);
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50 } });
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════════

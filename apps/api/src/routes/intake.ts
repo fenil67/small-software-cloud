@@ -13,7 +13,8 @@ import { requireAuth } from "../middleware/requireAuth";
 import { requireScope } from "../middleware/requireScope";
 import { pool } from "../db";
 import { validateZip, ZipValidationError } from "../lib/zipValidate";
-import { checkDeployLimits } from "../lib/deployLimits";
+import { checkDeployLimits, checkAppCount, withOrgAppLock } from "../lib/deployLimits";
+import type { PoolClient } from "pg";
 import { parseGithubUrl, GithubUrlError } from "../lib/githubUrl";
 import { ensureUser, ensureOrg } from "../lib/clerkSync";
 import { runDeploy } from "../services/deployRunner";
@@ -127,7 +128,13 @@ async function createAppAndDeployment(
   sourceType: "zip" | "github",
   sourceRef: string | null,
   existingAppId?: string,
+  appClient?: PoolClient,
 ): Promise<CreateDeployResult> {
+  // Use the provided client (locked transaction) so all queries share the same connection and the
+  // new app row is visible to the deployment INSERT before the transaction commits.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = (appClient ?? pool) as any as typeof pool;
+
   let appId!: string; // definite assignment: all branches assign or throw
 
   if (existingAppId) {
@@ -149,34 +156,46 @@ async function createAppAndDeployment(
 
     if (explicitName) {
       // User explicitly chose a name — 409 if already taken by an active app
+      // Use a SAVEPOINT when inside a transaction so a constraint failure doesn't
+      // abort the outer transaction and prevent the subsequent deployment INSERT.
+      if (appClient) await db.query("SAVEPOINT before_name_insert");
       try {
-        const { rows } = await pool.query<{ id: string }>(
+        const { rows } = await db.query<{ id: string }>(
           `INSERT INTO apps (org_id, owner_id, name, slug, source_type, source_ref)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
           [orgId, userId, appName, baseSlug, sourceType, sourceRef],
         );
+        if (appClient) await db.query("RELEASE SAVEPOINT before_name_insert");
         appId = rows[0].id;
       } catch (err) {
+        if (appClient) await db.query("ROLLBACK TO SAVEPOINT before_name_insert").catch(() => {});
         if (isPgUniqueViolation(err)) throw new NameTakenError(appName);
         throw err;
       }
     } else {
-      // Auto-derived name — retry up to 5 times with a random suffix on collision
+      // Auto-derived name — retry up to 5 times with a random suffix on collision.
+      // When inside a transaction (appClient set), use a SAVEPOINT per attempt so a
+      // unique-constraint failure rolls back only the failed INSERT without aborting
+      // the outer transaction (a failed query inside a transaction puts Postgres in
+      // "aborted" state; subsequent queries fail until ROLLBACK or ROLLBACK TO SAVEPOINT).
       let inserted = false;
       for (let attempt = 0; attempt < 5; attempt++) {
         const suffix = attempt === 0 ? "" : `-${randomSuffix()}`;
         const slug = `${baseSlug.slice(0, 45)}${suffix}`;
         const name = suffix ? `${appName}${suffix}` : appName;
+        if (appClient) await db.query("SAVEPOINT before_slug_insert");
         try {
-          const { rows } = await pool.query<{ id: string }>(
+          const { rows } = await db.query<{ id: string }>(
             `INSERT INTO apps (org_id, owner_id, name, slug, source_type, source_ref)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
             [orgId, userId, name, slug, sourceType, sourceRef],
           );
+          if (appClient) await db.query("RELEASE SAVEPOINT before_slug_insert");
           appId = rows[0].id;
           inserted = true;
           break;
         } catch (err) {
+          if (appClient) await db.query("ROLLBACK TO SAVEPOINT before_slug_insert").catch(() => {});
           if (isPgUniqueViolation(err) && attempt < 4) continue;
           throw err;
         }
@@ -185,15 +204,15 @@ async function createAppAndDeployment(
     }
   }
 
-  // Get current version
-  const { rows: versionRows } = await pool.query<{ max: number | null }>(
+  // Get current version — use same client so the new app row is visible if still in a transaction
+  const { rows: versionRows } = await db.query<{ max: number | null }>(
     "SELECT MAX(version) AS max FROM deployments WHERE app_id = $1",
     [appId],
   );
   const nextVersion = (versionRows[0].max ?? 0) + 1;
 
-  // Create deployment record
-  const { rows: deployRows } = await pool.query<{ id: string }>(
+  // Create deployment record — same client so app FK is satisfied within the transaction
+  const { rows: deployRows } = await db.query<{ id: string }>(
     `INSERT INTO deployments (app_id, triggered_by, version, status)
      VALUES ($1, $2, $3, 'queued') RETURNING id`,
     [appId, userId, nextVersion],
@@ -242,10 +261,10 @@ intakeRouter.post(
       : await findReuseableApp(orgId, slugify(appName));
     const effectiveAppId = existingAppId ?? reuseAppId ?? undefined;
 
-    // Check limits (skip app limit if redeploying or reusing a failed app)
-    const violation = await checkDeployLimits(orgId, { skipAppLimit: !!effectiveAppId });
-    if (violation) {
-      res.status(429).json({ error: violation.limit, message: violation.message });
+    // Check concurrent/hourly/daily deploy limits (no lock required)
+    const deployViolation = await checkDeployLimits(orgId);
+    if (deployViolation) {
+      res.status(deployViolation.httpStatus).json({ error: deployViolation.limit, message: deployViolation.message });
       return;
     }
 
@@ -282,9 +301,27 @@ intakeRouter.post(
     let appId: string;
 
     try {
-      ({ deploymentId, appId } = await createAppAndDeployment(
-        orgId, userId, appName, explicitName, "zip", null, effectiveAppId,
-      ));
+      if (effectiveAppId) {
+        // Redeployment — no app count check needed
+        ({ deploymentId, appId } = await createAppAndDeployment(
+          orgId, userId, appName, explicitName, "zip", null, effectiveAppId,
+        ));
+      } else {
+        // New app — check app count inside advisory lock to prevent races
+        const result = await withOrgAppLock(orgId, async (client) => {
+          const appViolation = await checkAppCount(orgId, client);
+          if (appViolation) return { violation: appViolation } as const;
+          const created = await createAppAndDeployment(
+            orgId, userId, appName, explicitName, "zip", null, undefined, client,
+          );
+          return { violation: null, ...created } as const;
+        });
+        if (result.violation) {
+          res.status(result.violation.httpStatus).json({ error: result.violation.limit, message: result.violation.message });
+          return;
+        }
+        ({ deploymentId, appId } = result);
+      }
     } catch (err) {
       if (err instanceof NameTakenError) {
         res.status(409).json({
@@ -395,10 +432,10 @@ intakeRouter.post("/github", requireScope("deploy"), asyncHandler(async (req: Re
     : await findReuseableApp(orgId, slugify(appName));
   const effectiveAppId = existingAppId ?? reuseAppId ?? undefined;
 
-  // Check limits (skip app limit if redeploying or reusing a failed app)
-  const violation = await checkDeployLimits(orgId, { skipAppLimit: !!effectiveAppId });
-  if (violation) {
-    res.status(429).json({ error: violation.limit, message: violation.message });
+  // Check concurrent/hourly/daily deploy limits (no lock required)
+  const deployViolation = await checkDeployLimits(orgId);
+  if (deployViolation) {
+    res.status(deployViolation.httpStatus).json({ error: deployViolation.limit, message: deployViolation.message });
     return;
   }
 
@@ -424,9 +461,27 @@ intakeRouter.post("/github", requireScope("deploy"), asyncHandler(async (req: Re
   let appId: string;
 
   try {
-    ({ deploymentId, appId } = await createAppAndDeployment(
-      orgId, userId, appName, explicitName, "github", parsedGithub.cloneUrl, effectiveAppId,
-    ));
+    if (effectiveAppId) {
+      // Redeployment — no app count check needed
+      ({ deploymentId, appId } = await createAppAndDeployment(
+        orgId, userId, appName, explicitName, "github", parsedGithub.cloneUrl, effectiveAppId,
+      ));
+    } else {
+      // New app — check app count inside advisory lock to prevent races
+      const result = await withOrgAppLock(orgId, async (client) => {
+        const appViolation = await checkAppCount(orgId, client);
+        if (appViolation) return { violation: appViolation } as const;
+        const created = await createAppAndDeployment(
+          orgId, userId, appName, explicitName, "github", parsedGithub.cloneUrl, undefined, client,
+        );
+        return { violation: null, ...created } as const;
+      });
+      if (result.violation) {
+        res.status(result.violation.httpStatus).json({ error: result.violation.limit, message: result.violation.message });
+        return;
+      }
+      ({ deploymentId, appId } = result);
+    }
   } catch (err) {
     if (err instanceof NameTakenError) {
       res.status(409).json({
