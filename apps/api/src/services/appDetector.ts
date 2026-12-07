@@ -16,7 +16,8 @@ export type AppType =
   | { kind: "dockerfile" }
   | { kind: "node"; packageManager: "npm" | "pnpm" | "yarn"; startCommand: string }
   | { kind: "python"; server: "gunicorn" | "uvicorn"; entrypoint: string }
-  | { kind: "static" };
+  | { kind: "static" }
+  | { kind: "static-build"; packageManager: "npm" | "pnpm" | "yarn"; outputDir: string };
 
 export async function detectAppType(dir: string): Promise<AppType> {
   const entries = await fs.readdir(dir);
@@ -39,13 +40,7 @@ export async function detectAppType(dir: string): Promise<AppType> {
 
     const scripts = (pkg.scripts as Record<string, string>) ?? {};
     const startCommand = scripts.start ?? scripts["start:prod"] ?? null;
-
-    if (!startCommand && !pkg.main) {
-      throw new Error(
-        'Found package.json but no "start" script or "main" field. ' +
-          'Add a "start" script (e.g. "node index.js") to package.json.'
-      );
-    }
+    const buildCommand = scripts.build ?? null;
 
     const pm = has("pnpm-lock.yaml")
       ? "pnpm"
@@ -53,11 +48,31 @@ export async function detectAppType(dir: string): Promise<AppType> {
       ? "yarn"
       : "npm";
 
-    return {
-      kind: "node",
-      packageManager: pm,
-      startCommand: startCommand ?? `node ${pkg.main}`,
-    };
+    // static-build: has a build script but no start/main → Vite, CRA, etc.
+    // Checked BEFORE the "no start script" error so a Vite project is never
+    // rejected with a confusing "add a start script" message.
+    if (buildCommand && !startCommand && !pkg.main) {
+      const allDeps: Record<string, string> = {
+        ...((pkg.dependencies as Record<string, string>) ?? {}),
+        ...((pkg.devDependencies as Record<string, string>) ?? {}),
+      };
+      const hasVite =
+        "vite" in allDeps ||
+        entries.some((e) => /^vite\.config\./i.test(e));
+      const hasReactScripts = "react-scripts" in allDeps;
+      const outputDir = hasVite ? "dist" : hasReactScripts ? "build" : "dist";
+      return { kind: "static-build", packageManager: pm, outputDir };
+    }
+
+    if (!startCommand && !pkg.main) {
+      throw new Error(
+        'Found package.json but no "start" script, "build" script, or "main" field. ' +
+          'Add a "start" script (e.g. "node index.js") to run a server, ' +
+          'or a "build" script (e.g. Vite or Create React App) for a static build.'
+      );
+    }
+
+    return { kind: "node", packageManager: pm, startCommand: startCommand ?? `node ${pkg.main}` };
   }
 
   // ─── 3. Python ────────────────────────────────────────────────────────────

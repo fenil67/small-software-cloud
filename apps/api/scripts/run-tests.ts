@@ -1596,6 +1596,187 @@ async function main(): Promise<void> {
         }
       } finally { await cleanup(d); }
     }
+
+    // ── L8: static-build — Vite (devDependency) → dist ───────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-app", version: "1.0.0",
+          scripts: { build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        console.log(`  detectAppType(vite) → ${JSON.stringify(t)}`);
+        t.kind === "static-build" ? ok("L8: Vite → kind=static-build") : fail("L8: should be static-build", JSON.stringify(t));
+        t.kind === "static-build" && t.outputDir === "dist" ? ok("L8: Vite → outputDir=dist") : fail("L8: Vite outputDir should be dist");
+        t.kind === "static-build" && t.packageManager === "npm" ? ok("L8: Vite → pm=npm") : fail("L8: pm should be npm");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L9: static-build — vite.config.ts present (no dep) → dist ────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-cfg", version: "1.0.0",
+          scripts: { build: "vite build" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "vite.config.ts"), "export default {}");
+        const t = await detectAppType(d);
+        t.kind === "static-build" && t.outputDir === "dist" ? ok("L9: vite.config.ts → outputDir=dist") : fail("L9: vite.config.ts should give dist");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L10: static-build — react-scripts → build ────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "cra-app", version: "1.0.0",
+          scripts: { build: "react-scripts build" },
+          dependencies: { "react-scripts": "5.0.1" },
+        }));
+        const t = await detectAppType(d);
+        console.log(`  detectAppType(cra) → ${JSON.stringify(t)}`);
+        t.kind === "static-build" && t.outputDir === "build" ? ok("L10: CRA → outputDir=build") : fail("L10: CRA outputDir should be build", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L11: static-build — build + no lockfile → pnpm via pnpm-lock.yaml ────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "pnpm-vite", version: "1.0.0",
+          scripts: { build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "pnpm-lock.yaml"), "");
+        const t = await detectAppType(d);
+        t.kind === "static-build" && t.packageManager === "pnpm" ? ok("L11: pnpm static-build → pm=pnpm") : fail("L11: pm should be pnpm", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L12: build + start → still node (not static-build) ───────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "node-with-build", version: "1.0.0",
+          scripts: { build: "tsc", start: "node dist/index.js" },
+        }));
+        const t = await detectAppType(d);
+        t.kind === "node" ? ok("L12: build+start → kind=node (not static-build)") : fail("L12: should be node when start present", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L13: no start, no build → error mentions build option ────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "no-scripts", version: "1.0.0",
+          scripts: {},
+        }));
+        try {
+          await detectAppType(d);
+          fail("L13: should throw without start or build");
+        } catch (e: any) {
+          const msg: string = e.message;
+          console.log(`  L13 threw: ${msg.split("\n")[0]}`);
+          msg.includes('"build"') ? ok("L13: error mentions build option") : fail("L13: error should mention build script", msg);
+        }
+      } finally { await cleanup(d); }
+    }
+
+    // ── L14: generateDeployFiles(static-build, npm) → two-stage Dockerfile ───
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-npm", version: "1.0.0",
+          scripts: { build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        const { internalPort } = await generateDeployFiles(d, "ssc-sb-npm", t);
+        internalPort === 8080 ? ok("L14: static-build internalPort=8080") : fail("L14: expected 8080");
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        console.log(`  L14 Dockerfile (npm, first 8 lines):\n${df.split("\n").slice(0, 8).map(l => "    " + l).join("\n")}`);
+        df.includes("AS build") ? ok("L14: Dockerfile has two-stage build") : fail("L14: missing AS build stage");
+        df.includes("nginx:alpine") ? ok("L14: Dockerfile stage 2 uses nginx") : fail("L14: missing nginx stage");
+        df.includes("npm run build") ? ok("L14: Dockerfile runs npm build") : fail("L14: missing npm run build");
+        df.includes("npm ci") || df.includes("npm install") ? ok("L14: Dockerfile installs deps") : fail("L14: missing install step");
+        df.includes("COPY --from=build /app/dist") ? ok("L14: copies dist from build stage") : fail("L14: missing COPY --from=build /app/dist");
+        df.includes("test -d dist") ? ok("L14: Dockerfile checks for output dir") : fail("L14: missing output-dir check");
+        // SPA fallback in nginx conf
+        const conf = await fsTmp.readFile(pathTmp.join(d, "ssc-nginx-spa.conf"), "utf8");
+        conf.includes("try_files $uri $uri/ /index.html") ? ok("L14: SPA fallback in nginx conf") : fail("L14: missing SPA fallback");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L15: generateDeployFiles(static-build, pnpm) ─────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-pnpm", version: "1.0.0",
+          scripts: { build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "pnpm-lock.yaml"), "");
+        const t = await detectAppType(d);
+        await generateDeployFiles(d, "ssc-sb-pnpm", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        df.includes("pnpm install --frozen-lockfile") ? ok("L15: pnpm static-build → frozen-lockfile install") : fail("L15: missing pnpm frozen-lockfile", df.slice(0, 300));
+        df.includes("pnpm run build") ? ok("L15: pnpm static-build → pnpm run build") : fail("L15: missing pnpm run build");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L16: generateDeployFiles(static-build, yarn) ─────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-yarn", version: "1.0.0",
+          scripts: { build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "yarn.lock"), "");
+        const t = await detectAppType(d);
+        await generateDeployFiles(d, "ssc-sb-yarn", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        df.includes("yarn install --frozen-lockfile") ? ok("L16: yarn static-build → frozen-lockfile install") : fail("L16: missing yarn frozen-lockfile", df.slice(0, 300));
+        df.includes("yarn build") ? ok("L16: yarn static-build → yarn build") : fail("L16: missing yarn build");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L17: static kind unchanged — no SPA fallback ─────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "index.html"), "<h1>hello</h1>");
+        const t = await detectAppType(d);
+        t.kind === "static" ? ok("L17: static kind still detected for index.html") : fail("L17: should still be static");
+        await generateDeployFiles(d, "ssc-static-unch", t);
+        const conf = await fsTmp.readFile(pathTmp.join(d, "ssc-nginx.conf"), "utf8");
+        conf.includes("=404") && !conf.includes("/index.html") ? ok("L17: static nginx conf has =404 fallback (no SPA)") : fail("L17: static nginx conf should not have SPA fallback", conf);
+      } finally { await cleanup(d); }
+    }
+
+    // ── L18: static-build unknown framework → dist (default) ─────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "unknown-bundler", version: "1.0.0",
+          scripts: { build: "webpack" },
+        }));
+        const t = await detectAppType(d);
+        t.kind === "static-build" && t.outputDir === "dist" ? ok("L18: unknown bundler defaults outputDir=dist") : fail("L18: default outputDir should be dist", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════════

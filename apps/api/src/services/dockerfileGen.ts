@@ -207,6 +207,7 @@ CMD ["sh", "-c", "${cmd}"]
 // ─── Static (nginx) ───────────────────────────────────────────────────────────
 
 const NGINX_CONF_FILE = "ssc-nginx.conf";
+const NGINX_SPA_CONF_FILE = "ssc-nginx-spa.conf";
 
 function nginxConfig(): string {
   return `server {
@@ -225,11 +226,64 @@ function nginxConfig(): string {
 `;
 }
 
+/** SPA variant: unknown paths fall back to index.html so client-side routes work. */
+function spaNginxConfig(): string {
+  return `server {
+    listen ${APP_PORT};
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+    server_tokens off;
+    location ~ /\\. {
+        return 404;
+    }
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+`;
+}
+
 function staticDockerfile(): string {
   return `FROM nginx:alpine
 COPY ${NGINX_CONF_FILE} /etc/nginx/conf.d/default.conf
 COPY . /usr/share/nginx/html
 RUN rm -f /usr/share/nginx/html/${NGINX_CONF_FILE}
+EXPOSE ${APP_PORT}
+`;
+}
+
+/** Two-stage Dockerfile: build in Node, serve with nginx + SPA fallback. */
+function staticBuildDockerfile(
+  pm: "npm" | "pnpm" | "yarn",
+  outputDir: string,
+): string {
+  const installCmd =
+    pm === "pnpm"
+      ? "RUN npm install -g pnpm && pnpm install --frozen-lockfile"
+      : pm === "yarn"
+      ? "RUN yarn install --frozen-lockfile"
+      : "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi";
+
+  const buildCmd =
+    pm === "pnpm" ? "RUN pnpm run build" : pm === "yarn" ? "RUN yarn build" : "RUN npm run build";
+
+  return `# Stage 1 — build
+FROM node:20-alpine AS build
+WORKDIR /app
+
+COPY package*.json ${pm === "pnpm" ? "pnpm-lock.yaml* " : pm === "yarn" ? "yarn.lock* " : ""}./
+${installCmd}
+
+COPY . .
+${buildCmd}
+
+RUN test -d ${outputDir} || (echo "Build finished but ${outputDir}/ was not found. Set the output folder to the directory your build script creates." >&2 && exit 1)
+
+# Stage 2 — serve
+FROM nginx:alpine
+COPY ${NGINX_SPA_CONF_FILE} /etc/nginx/conf.d/default.conf
+COPY --from=build /app/${outputDir} /usr/share/nginx/html
 EXPOSE ${APP_PORT}
 `;
 }
@@ -242,6 +296,8 @@ EXPOSE ${APP_PORT}
 // is already in the directory when docker build runs).
 const STATIC_DOCKERIGNORE = `.git\n.*\n**/.*\n*.pem\n*.key\nid_rsa*\nDockerfile\nfly.toml\n`;
 const NODE_PYTHON_DOCKERIGNORE = `.git\n`;
+// static-build: exclude .git and node_modules (the build stage installs fresh).
+const STATIC_BUILD_DOCKERIGNORE = `.git\nnode_modules\n`;
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
@@ -310,6 +366,12 @@ export async function generateDeployFiles(
       dockerfile = staticDockerfile();
       await fs.writeFile(path.join(dir, NGINX_CONF_FILE), nginxConfig());
       await fs.writeFile(path.join(dir, ".dockerignore"), STATIC_DOCKERIGNORE);
+      break;
+
+    case "static-build":
+      dockerfile = staticBuildDockerfile(appType.packageManager, appType.outputDir);
+      await fs.writeFile(path.join(dir, NGINX_SPA_CONF_FILE), spaNginxConfig());
+      await fs.writeFile(path.join(dir, ".dockerignore"), STATIC_BUILD_DOCKERIGNORE);
       break;
   }
 
