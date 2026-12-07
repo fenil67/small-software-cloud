@@ -39,6 +39,12 @@ const RESERVED_RE = /^(PORT|SSC_|FLY_)/;
 const MAX_VARS = 50;
 const MAX_VALUE_BYTES = 32768;
 
+const PUBLIC_PREFIXES = ["VITE_", "REACT_APP_", "NEXT_PUBLIC_", "PUBLIC_"] as const;
+
+function isPublicName(name: string): boolean {
+  return PUBLIC_PREFIXES.some((p) => name.startsWith(p));
+}
+
 function validateName(name: string): string | null {
   if (!NAME_RE.test(name)) return "invalid_name";
   if (RESERVED_RE.test(name)) return "reserved_name";
@@ -152,7 +158,7 @@ appEnvRouter.get(
       [ctx.appId],
     );
 
-    res.json(rows);
+    res.json(rows.map((r) => ({ ...r, is_public: isPublicName(r.name) })));
   }),
 );
 
@@ -213,14 +219,24 @@ appEnvRouter.put(
       await setFlySecret(ctx.flyAppId, name, value);
     }
 
-    // Store the name (upsert)
-    await pool.query(
-      `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by)
-       VALUES ($1, $2, now(), $3)
-       ON CONFLICT (app_id, name) DO UPDATE
-         SET updated_at = now(), updated_by = $3`,
-      [ctx.appId, name, ctx.userId],
-    );
+    // Store name (and public_value for public-prefixed vars)
+    if (isPublicName(name)) {
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
+         VALUES ($1, $2, now(), $3, $4)
+         ON CONFLICT (app_id, name) DO UPDATE
+           SET updated_at = now(), updated_by = $3, public_value = $4`,
+        [ctx.appId, name, ctx.userId, value],
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by)
+         VALUES ($1, $2, now(), $3)
+         ON CONFLICT (app_id, name) DO UPDATE
+           SET updated_at = now(), updated_by = $3`,
+        [ctx.appId, name, ctx.userId],
+      );
+    }
 
     recordActivity({
       eventType: ActivityEventType.ENV_SET,
@@ -232,7 +248,10 @@ appEnvRouter.put(
       metadata: { name },
     });
 
-    res.status(200).json({ ok: true });
+    const warning = isPublicName(name)
+      ? `${name} is public. Its value is built into your app and anyone who opens the app can read it. Don't use it for secrets.`
+      : undefined;
+    res.status(200).json(warning !== undefined ? { ok: true, warning } : { ok: true });
   }),
 );
 

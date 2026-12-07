@@ -50,7 +50,10 @@ export async function envSet(appId: string, name: string): Promise<void> {
   }
 
   try {
-    await client.setEnv(appId, name, value);
+    const result = await client.setEnv(appId, name, value);
+    if (result.warning) {
+      process.stderr.write(`Warning: ${result.warning}\n`);
+    }
     console.log(`Set ${name}. Changes take effect on next deploy or after 'ssc env apply'.`);
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));

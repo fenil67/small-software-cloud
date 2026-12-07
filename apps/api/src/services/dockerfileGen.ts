@@ -150,7 +150,7 @@ export async function readEnginesNode(dir: string): Promise<string | undefined> 
 
 // ─── Node.js ──────────────────────────────────────────────────────────────────
 
-function nodeDockerfile(pm: "npm" | "pnpm" | "yarn", startCmd: string, nodeMajor: number = 20): string {
+function nodeDockerfile(pm: "npm" | "pnpm" | "yarn", startCmd: string, nodeMajor: number = 20, appPort: number = APP_PORT): string {
   const installCmd =
     pm === "pnpm"
       ? "RUN npm install -g pnpm && pnpm install --frozen-lockfile"
@@ -169,9 +169,9 @@ ${installCmd}
 
 COPY . .
 
-ENV PORT=${APP_PORT}
+ENV PORT=${appPort}
 ENV NODE_ENV=production
-EXPOSE ${APP_PORT}
+EXPOSE ${appPort}
 
 CMD ${JSON.stringify(["sh", "-c", startCmd])}
 `;
@@ -181,13 +181,14 @@ CMD ${JSON.stringify(["sh", "-c", startCmd])}
 
 function pythonDockerfile(
   server: "gunicorn" | "uvicorn",
-  entrypoint: string
+  entrypoint: string,
+  appPort: number = APP_PORT,
 ): string {
   const serverPkg = server === "uvicorn" ? "uvicorn[standard]" : "gunicorn";
   const cmd =
     server === "uvicorn"
-      ? `uvicorn ${entrypoint} --host 0.0.0.0 --port ${APP_PORT}`
-      : `gunicorn ${entrypoint} --bind 0.0.0.0:${APP_PORT} --workers 2`;
+      ? `uvicorn ${entrypoint} --host 0.0.0.0 --port ${appPort}`
+      : `gunicorn ${entrypoint} --bind 0.0.0.0:${appPort} --workers 2`;
 
   return `FROM python:3.11-slim
 WORKDIR /app
@@ -197,8 +198,8 @@ RUN pip install --no-cache-dir -r requirements.txt ${serverPkg}
 
 COPY . .
 
-ENV PORT=${APP_PORT}
-EXPOSE ${APP_PORT}
+ENV PORT=${appPort}
+EXPOSE ${appPort}
 
 CMD ["sh", "-c", "${cmd}"]
 `;
@@ -257,6 +258,8 @@ EXPOSE ${APP_PORT}
 function staticBuildDockerfile(
   pm: "npm" | "pnpm" | "yarn",
   outputDir: string,
+  publicVars: { name: string; value: string }[] = [],
+  customBuildCmd?: string,
 ): string {
   const installCmd =
     pm === "pnpm"
@@ -265,8 +268,14 @@ function staticBuildDockerfile(
       ? "RUN yarn install --frozen-lockfile"
       : "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi";
 
-  const buildCmd =
-    pm === "pnpm" ? "RUN pnpm run build" : pm === "yarn" ? "RUN yarn build" : "RUN npm run build";
+  const buildCmd = customBuildCmd !== undefined
+    ? `RUN ${customBuildCmd}`
+    : pm === "pnpm" ? "RUN pnpm run build" : pm === "yarn" ? "RUN yarn build" : "RUN npm run build";
+
+  // ARG/ENV section — only in build stage so values never leak into the final image
+  const buildArgSection = publicVars.length > 0
+    ? publicVars.map((v) => `ARG ${v.name}\nENV ${v.name}=$${v.name}`).join("\n") + "\n\n"
+    : "";
 
   return `# Stage 1 — build
 FROM node:20-alpine AS build
@@ -276,7 +285,7 @@ COPY package*.json ${pm === "pnpm" ? "pnpm-lock.yaml* " : pm === "yarn" ? "yarn.
 ${installCmd}
 
 COPY . .
-${buildCmd}
+${buildArgSection}${buildCmd}
 
 RUN test -d ${outputDir} || (echo "Build finished but ${outputDir}/ was not found. Set the output folder to the directory your build script creates." >&2 && exit 1)
 
@@ -333,6 +342,7 @@ export async function generateDeployFiles(
   appId?: string,
   appPort?: number,
   appSecretNames: string[] = [],
+  publicVars: { name: string; value: string }[] = [],
 ): Promise<{ internalPort: number; nodeVersionLog?: string }> {
   let dockerfile: string;
   let nodeVersionLog: string | undefined;
@@ -347,20 +357,27 @@ export async function generateDeployFiles(
     }
 
     case "node": {
+      const appPort = appType.port ?? APP_PORT;
       const enginesNode = await readEnginesNode(dir);
       const { major, isDefault } = pickNodeMajor(enginesNode);
       nodeVersionLog = isDefault
         ? `Node.js: defaulting to node:${major}-alpine`
         : `Node.js: using node:${major}-alpine (from engines.node "${enginesNode}")`;
-      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major);
+      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
-      break;
+      await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
+      await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", appPort, appSecretNames));
+      return { internalPort: appPort, nodeVersionLog };
     }
 
-    case "python":
-      dockerfile = pythonDockerfile(appType.server, appType.entrypoint);
+    case "python": {
+      const appPort = appType.port ?? APP_PORT;
+      dockerfile = pythonDockerfile(appType.server, appType.entrypoint, appPort);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
-      break;
+      await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
+      await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", appPort, appSecretNames));
+      return { internalPort: appPort };
+    }
 
     case "static":
       dockerfile = staticDockerfile();
@@ -369,7 +386,7 @@ export async function generateDeployFiles(
       break;
 
     case "static-build":
-      dockerfile = staticBuildDockerfile(appType.packageManager, appType.outputDir);
+      dockerfile = staticBuildDockerfile(appType.packageManager, appType.outputDir, publicVars, appType.buildCmd);
       await fs.writeFile(path.join(dir, NGINX_SPA_CONF_FILE), spaNginxConfig());
       await fs.writeFile(path.join(dir, ".dockerignore"), STATIC_BUILD_DOCKERIGNORE);
       break;

@@ -659,6 +659,11 @@ echo "==> Building image with Docker"
 exit 0
 `;
     fs.writeFileSync(_fakeFlyctlBin, silentScript, { mode: 0o755 });
+  } else if (mode === "echo-args") {
+    // Echoes all arguments to stdout so SSE deploy logs contain the flyctl arg string.
+    // Used by ENV-40 to verify build-arg value redaction: 8+ char values are replaced
+    // with [REDACTED] and short values like "true" are left unchanged.
+    writeFlyctlScript(0, 'echo "$@"');
   } else {
     writeFlyctlScript(0);
   }

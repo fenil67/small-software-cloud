@@ -257,11 +257,12 @@ export class SscClient {
     }
   }
 
-  /** Set or replace an env variable. Value is sent to Fly and never stored in DB. */
-  async setEnv(appId: string, name: string, value: string): Promise<void> {
+  /** Set or replace an env variable. Returns a warning string for public-prefixed names. */
+  async setEnv(appId: string, name: string, value: string): Promise<{ warning?: string }> {
     const ax = makeAxios(this.config);
     try {
-      await ax.put(`/v1/apps/${appId}/env`, { name, value });
+      const { data } = await ax.put<{ ok: boolean; warning?: string }>(`/v1/apps/${appId}/env`, { name, value });
+      return { warning: data.warning };
     } catch (err) {
       throw new Error(extractErrorMessage(err));
     }

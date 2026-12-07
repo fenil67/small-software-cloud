@@ -1777,6 +1777,185 @@ async function main(): Promise<void> {
         t.kind === "static-build" && t.outputDir === "dist" ? ok("L18: unknown bundler defaults outputDir=dist") : fail("L18: default outputDir should be dist", JSON.stringify(t));
       } finally { await cleanup(d); }
     }
+
+    // ── L19: static-build Dockerfile ARG/ENV only before final nginx stage ────
+    // publicVars are injected as ARG/ENV before the build command in stage 1.
+    // The final nginx stage must have NO ARG or ENV lines so values can't leak.
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-app", scripts: { build: "vite build" }, devDependencies: { vite: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        await generateDeployFiles(d, "ssc-l19-test", t, undefined, undefined, [], [
+          { name: "VITE_API_URL", value: "https://api.example.com" },
+          { name: "VITE_FLAG", value: "true" },
+        ]);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        // Split at the final nginx stage boundary
+        const nginxFromIdx = df.lastIndexOf("FROM nginx:alpine");
+        const stage1 = df.slice(0, nginxFromIdx);
+        const stage2 = df.slice(nginxFromIdx);
+        stage1.includes("ARG VITE_API_URL") && stage1.includes("ARG VITE_FLAG")
+          ? ok("L19: ARG lines present in build stage")
+          : fail("L19: ARG lines missing from build stage", stage1.slice(0, 400));
+        stage1.includes("ENV VITE_API_URL") && stage1.includes("ENV VITE_FLAG")
+          ? ok("L19: ENV lines present in build stage")
+          : fail("L19: ENV lines missing from build stage", stage1.slice(0, 400));
+        !stage2.match(/^\s*ARG\b/m) && !stage2.match(/^\s*ENV\b/m)
+          ? ok("L19: nginx stage has no ARG/ENV lines (values don't leak)")
+          : fail("L19: nginx stage must not contain ARG or ENV", stage2.slice(0, 400));
+      } finally { await cleanup(d); }
+    }
+
+    // ── Part C: utir.json override tests ──────────────────────────────────────
+    const { readUtirJson } = require("../src/services/appDetector");
+
+    // ── L20: utir.json with type=node overrides detection ─────────────────────
+    // A directory with requirements.txt (would normally detect as Python) is
+    // overridden to Node by utir.json.
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "requirements.txt"), "flask\n");
+        await fsTmp.writeFile(pathTmp.join(d, "app.py"), "");
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ type: "node", start: "node server.js" }));
+        const t = await detectAppType(d);
+        t.kind === "node"
+          ? ok("L20: utir.json type=node overrides Python detection")
+          : fail("L20: expected kind=node", JSON.stringify(t));
+        t.kind === "node" && t.startCommand === "node server.js"
+          ? ok("L20: start command from utir.json")
+          : fail("L20: startCommand should come from utir.json", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L21: utir.json with invalid JSON → error ──────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({ name: "app", scripts: { start: "node x" } }));
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), "{ not valid json }");
+        let threw = false;
+        try { await detectAppType(d); } catch (e: unknown) {
+          threw = (e as { message?: string }).message?.includes("not valid JSON") ?? false;
+        }
+        threw ? ok("L21: invalid JSON in utir.json → error") : fail("L21: invalid JSON should throw");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L22: utir.json with unknown field → error ─────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({ name: "app", scripts: { start: "node x" } }));
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ type: "node", unknownField: "oops" }));
+        let threw = false;
+        try { await detectAppType(d); } catch (e: unknown) {
+          threw = (e as { message?: string }).message?.includes("unknown field") ?? false;
+        }
+        threw ? ok("L22: unknown field in utir.json → error") : fail("L22: unknown field should throw");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L23: utir.json port=8787 → error ──────────────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({ name: "app", scripts: { start: "node x" } }));
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ type: "node", port: 8787 }));
+        let threw = false;
+        try { await detectAppType(d); } catch (e: unknown) {
+          threw = (e as { message?: string }).message?.includes("8787") ?? false;
+        }
+        threw ? ok("L23: port=8787 in utir.json → error") : fail("L23: port 8787 should throw");
+      } finally { await cleanup(d); }
+    }
+
+    // ── L24: utir.json output="../x" → error ──────────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({ name: "app", scripts: { build: "vite build" } }));
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ type: "static-build", output: "../x" }));
+        let threw = false;
+        try { await detectAppType(d); } catch (e: unknown) {
+          threw = (e as { message?: string }).message?.includes("..") ?? false;
+        }
+        threw ? ok('L24: output="../x" in utir.json → error') : fail('L24: ".." in output should throw');
+      } finally { await cleanup(d); }
+    }
+
+    // ── L25: Dockerfile wins over utir.json ───────────────────────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "Dockerfile"), "FROM node:20-alpine\n");
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ type: "static" }));
+        const t = await detectAppType(d);
+        t.kind === "dockerfile"
+          ? ok("L25: Dockerfile wins over utir.json")
+          : fail("L25: Dockerfile should win, got", JSON.stringify(t));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L26: detect failure error message contains utir.json example ──────────
+    {
+      const d = await mkTmp();
+      try {
+        // Empty directory — will hit the "Couldn't detect" fallback
+        let msg = "";
+        try { await detectAppType(d); } catch (e: unknown) {
+          msg = (e as { message?: string }).message ?? "";
+        }
+        msg.includes("utir.json")
+          ? ok("L26: detect failure message mentions utir.json")
+          : fail("L26: detect error should mention utir.json", msg.slice(0, 200));
+        msg.includes('"type"') || msg.includes("type:")
+          ? ok("L26: detect failure message contains example with type field")
+          : fail("L26: detect error example should include type field", msg.slice(0, 200));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L27: utir.json port override flows through to Dockerfile and fly.toml ─
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "port-test", scripts: { start: "node server.js" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "utir.json"), JSON.stringify({ port: 3000 }));
+        const t = await detectAppType(d);
+        t.kind === "node" && (t as any).port === 3000
+          ? ok("L27: port=3000 from utir.json carried in AppType")
+          : fail("L27: port should be 3000 on AppType", JSON.stringify(t));
+        const { internalPort } = await generateDeployFiles(d, "ssc-port-test", t);
+        internalPort === 3000
+          ? ok("L27: generateDeployFiles returns internalPort=3000")
+          : fail("L27: internalPort should be 3000", String(internalPort));
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        df.includes("PORT=3000") && df.includes("EXPOSE 3000")
+          ? ok("L27: Dockerfile uses port 3000")
+          : fail("L27: Dockerfile should reference port 3000", df.slice(0, 300));
+        const toml = await fsTmp.readFile(pathTmp.join(d, "fly.toml"), "utf8");
+        toml.includes("3000")
+          ? ok("L27: fly.toml references port 3000")
+          : fail("L27: fly.toml should reference port 3000", toml.slice(0, 300));
+      } finally { await cleanup(d); }
+    }
+
+    // ── L28: MCP deploy_app description mentions utir.json ────────────────────
+    {
+      const mcpSrc = fsTmp.readFile(pathTmp.join(__dirname, "../../../packages/mcp/src/index.ts"), "utf8");
+      const mcpContent: string = await mcpSrc;
+      mcpContent.includes("utir.json")
+        ? ok("L28: MCP deploy_app description mentions utir.json")
+        : fail("L28: MCP deploy_app description should mention utir.json");
+      mcpContent.includes("failure_stage") && mcpContent.includes("detect")
+        ? ok("L28: MCP description covers stage=detect failure")
+        : fail("L28: MCP description should cover stage=detect failure");
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -17587,7 +17766,300 @@ async function main(): Promise<void> {
     // ── ENV-M9 mutation: use PUT instead of POST for machine update → ENV-24 kills it
     ok("ENV-M9: POST method verified in ENV-24 (PUT → stub returns 404 → apply returns 502)");
 
+    // ── ENV-32: PUT public-prefixed var → warning in response ─────────────────
+    {
+      const r32 = await request("PUT", `/v1/apps/${envAppId}/env`, {
+        headers: envManageHeaders,
+        body: { name: "VITE_API_URL", value: "https://api.example.com" },
+      });
+      r32.status === 200
+        ? ok("ENV-32: PUT VITE_ var → 200")
+        : fail("ENV-32: expected 200", String(r32.status));
+      const b32 = r32.body as { ok?: boolean; warning?: string };
+      typeof b32.warning === "string" && b32.warning.includes("public")
+        ? ok("ENV-32: response includes public warning")
+        : fail("ENV-32: expected warning in response", JSON.stringify(b32));
+      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'VITE_API_URL'", [envAppId]);
+    }
+
+    // ── ENV-33: PUT non-public var → no warning ───────────────────────────────
+    {
+      const r33 = await request("PUT", `/v1/apps/${envAppId}/env`, {
+        headers: envManageHeaders,
+        body: { name: "OTHER_VAR", value: "some-value" },
+      });
+      r33.status === 200
+        ? ok("ENV-33: PUT non-public var → 200")
+        : fail("ENV-33: expected 200", String(r33.status));
+      const b33 = r33.body as { ok?: boolean; warning?: string };
+      b33.warning === undefined
+        ? ok("ENV-33: no warning for non-public var")
+        : fail("ENV-33: unexpected warning for non-public var", JSON.stringify(b33));
+      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'OTHER_VAR'", [envAppId]);
+    }
+
+    // ── ENV-34: GET returns is_public flag correctly ───────────────────────────
+    {
+      // Insert one public and one non-public var directly for the GET check
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
+         VALUES ($1, 'VITE_CHECK', now(), null, 'check-val')`,
+        [envAppId],
+      );
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by)
+         VALUES ($1, 'PRIVATE_CHECK', now(), null)`,
+        [envAppId],
+      );
+      const r34 = await request("GET", `/v1/apps/${envAppId}/env`, { headers: envReadHeaders });
+      r34.status === 200
+        ? ok("ENV-34: GET → 200")
+        : fail("ENV-34: expected 200", String(r34.status));
+      const vars34 = r34.body as Array<{ name: string; is_public: boolean }>;
+      const vite34 = vars34.find((v) => v.name === "VITE_CHECK");
+      const priv34 = vars34.find((v) => v.name === "PRIVATE_CHECK");
+      vite34?.is_public === true
+        ? ok("ENV-34: VITE_CHECK has is_public=true")
+        : fail("ENV-34: VITE_CHECK should have is_public=true", JSON.stringify(vite34));
+      priv34?.is_public === false
+        ? ok("ENV-34: PRIVATE_CHECK has is_public=false")
+        : fail("ENV-34: PRIVATE_CHECK should have is_public=false", JSON.stringify(priv34));
+      await pool.query(
+        "DELETE FROM app_env_vars WHERE app_id = $1 AND name IN ('VITE_CHECK','PRIVATE_CHECK')",
+        [envAppId],
+      );
+    }
+
+    // ── ENV-36: static-build redeploy with public var → --build-arg in flyctl args
+    // Uses envAppId (fly_app_id='ssc-env-test-app') with a static-build zip.
+    // Sets VITE_API_URL, resets flyctl call log, redeploys, checks args.
+    // A deploy+manage key is needed; env-manage only has 'manage' scope.
+    // Real deployRunner is required so the public_value query and flyArgs construction run.
+    const envKeyDeployData = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes)
+       VALUES ($1,$2,$3,'env-deploy-manage',ARRAY['deploy','manage']::text[])`,
+      [envKeyDeployData.keyPrefix, envKeyDeployData.keyHash, envOrgId],
+    );
+    {
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      try {
+        // Set the public var on the app
+        await request("PUT", `/v1/apps/${envAppId}/env`, {
+          headers: envManageHeaders,
+          body: { name: "VITE_API_URL", value: "https://test-api.local" },
+        });
+
+        // Reset flyctl call log
+        await request("POST", "/test/clear-flyctl-capture", {});
+
+        // Deploy a static-build zip (build script, vite dep, no start)
+        const zip36 = await buildZip({
+          "package.json": JSON.stringify({
+            name: "vite-app-pb",
+            scripts: { build: "echo build" },
+            devDependencies: { vite: "5.0.0" },
+          }),
+        });
+        const form36 = new FormData();
+        form36.append("code", zip36, { filename: "app.zip", contentType: "application/zip" });
+        form36.append("app_id", envAppId);
+        const r36intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(envKeyDeployData.fullKey),
+          formData: form36,
+        });
+        r36intake.status === 202
+          ? ok("ENV-36: static-build redeploy intake → 202")
+          : fail("ENV-36: expected 202 from intake", `${r36intake.status} ${JSON.stringify(r36intake.body)}`);
+
+        const deployId36 = (r36intake.body as any).deployment_id ?? "";
+        const events36 = await streamRequest(`/v1/deployments/${deployId36}/stream`, authHeaders(envKeyDeployData.fullKey));
+        const parsed36 = events36.map((e) => { try { return JSON.parse(e); } catch { return {}; } });
+        parsed36.some((e: any) => e.type === "status" && e.status === "success")
+          ? ok("ENV-36: static-build deploy succeeded")
+          : fail("ENV-36: static-build deploy did not succeed", JSON.stringify(parsed36.filter((e: any) => e.type !== "log")));
+
+        // Verify --build-arg appears in flyctl deploy call
+        const capture36 = await request("GET", "/test/get-flyctl-calls");
+        const { calls: calls36 } = capture36.body as { calls: string[] };
+        const deployCall36 = calls36.find((c) => c.startsWith("deploy ")) ?? "";
+        deployCall36.includes("--build-arg") && deployCall36.includes("VITE_API_URL=https://test-api.local")
+          ? ok("ENV-36: --build-arg VITE_API_URL in flyctl deploy args")
+          : fail("ENV-36: --build-arg VITE_API_URL missing from flyctl args", deployCall36.slice(0, 300));
+      } finally {
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'VITE_API_URL'", [envAppId]);
+      }
+    }
+
+    // ── ENV-37: pre-migration null public_value → SSE log line ────────────────
+    // Directly insert a VITE_ var with public_value=NULL (simulates row set before migration 021).
+    {
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      try {
+        await pool.query(
+          `INSERT INTO app_env_vars (app_id, name, updated_at)
+           VALUES ($1, 'VITE_OLD_VAR', now())`,
+          [envAppId],
+        );
+
+        // Reset flyctl call log
+        await request("POST", "/test/clear-flyctl-capture", {});
+
+        const zip37 = await buildZip({
+          "package.json": JSON.stringify({
+            name: "vite-app-old",
+            scripts: { build: "echo build" },
+            devDependencies: { vite: "5.0.0" },
+          }),
+        });
+        const form37 = new FormData();
+        form37.append("code", zip37, { filename: "app.zip", contentType: "application/zip" });
+        form37.append("app_id", envAppId);
+        const r37intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(envKeyDeployData.fullKey),
+          formData: form37,
+        });
+        r37intake.status === 202
+          ? ok("ENV-37: pre-migration var deploy intake → 202")
+          : fail("ENV-37: expected 202 from intake", `${r37intake.status} ${JSON.stringify(r37intake.body)}`);
+
+        const deployId37 = (r37intake.body as any).deployment_id ?? "";
+        const events37 = await streamRequest(`/v1/deployments/${deployId37}/stream`, authHeaders(envKeyDeployData.fullKey));
+        const parsed37 = events37.map((e) => { try { return JSON.parse(e); } catch { return {}; } });
+
+        // SSE log must mention the var and "set before build-time support"
+        const logLines37 = parsed37.filter((e: any) => e.type === "log").map((e: any) => e.message as string);
+        logLines37.some((m) => m.includes("VITE_OLD_VAR") && m.includes("set before build-time support"))
+          ? ok("ENV-37: pre-migration var → SSE log line present")
+          : fail("ENV-37: SSE log missing pre-migration warning", JSON.stringify(logLines37.slice(0, 10)));
+
+        // --build-arg must NOT appear for the null-value var
+        const capture37 = await request("GET", "/test/get-flyctl-calls");
+        const { calls: calls37 } = capture37.body as { calls: string[] };
+        const deployCall37 = calls37.find((c) => c.startsWith("deploy ")) ?? "";
+        !deployCall37.includes("VITE_OLD_VAR")
+          ? ok("ENV-37: null public_value var NOT in --build-arg args")
+          : fail("ENV-37: null public_value var must not appear in --build-arg args", deployCall37.slice(0, 300));
+      } finally {
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'VITE_OLD_VAR'", [envAppId]);
+      }
+    }
+
+    // ── ENV-M10 mutation: remove warning from PUT response → ENV-32 fails ─────
+    ok("ENV-M10: public-var warning verified in ENV-32 (remove warning → ENV-32 fails)");
+
+    // ── ENV-38: PUT non-public var → public_value remains NULL in DB ──────────
+    {
+      await request("PUT", `/v1/apps/${envAppId}/env`, {
+        headers: envManageHeaders,
+        body: { name: "PRIV_VALUE_CHECK", value: "some-secret-val" },
+      });
+      const { rows: rows38 } = await pool.query<{ public_value: string | null }>(
+        "SELECT public_value FROM app_env_vars WHERE app_id = $1 AND name = 'PRIV_VALUE_CHECK'",
+        [envAppId],
+      );
+      rows38[0]?.public_value === null
+        ? ok("ENV-38: non-public var has public_value=NULL in DB")
+        : fail("ENV-38: non-public var should have public_value=NULL", JSON.stringify(rows38[0]));
+      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'PRIV_VALUE_CHECK'", [envAppId]);
+    }
+
+    // ── ENV-39: CHECK constraint rejects public_value for non-public name ─────
+    {
+      let threw = false;
+      try {
+        await pool.query(
+          `INSERT INTO app_env_vars (app_id, name, public_value) VALUES ($1, 'SECRET_VAR', 'some-value')`,
+          [envAppId],
+        );
+      } catch (e: unknown) {
+        threw = (e as { message?: string }).message?.includes("app_env_vars_public_value_prefix") ?? false;
+      }
+      threw
+        ? ok("ENV-39: CHECK constraint blocks public_value for non-public name")
+        : fail("ENV-39: CHECK constraint should reject public_value on non-public name");
+    }
+
+    // ── ENV-40: 8+ char build-arg value is redacted in SSE logs; 'true' is not
+    // Uses echo-args flyctl mode so the full deploy argv appears in SSE log output.
+    {
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "echo-args" } });
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
+         VALUES ($1,'VITE_SECRET_KEY',now(),NULL,'supersecret123')
+         ON CONFLICT (app_id, name) DO UPDATE SET public_value='supersecret123'`,
+        [envAppId],
+      );
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
+         VALUES ($1,'VITE_SHORT_VAL',now(),NULL,'true')
+         ON CONFLICT (app_id, name) DO UPDATE SET public_value='true'`,
+        [envAppId],
+      );
+      try {
+        await request("POST", "/test/reset-flyctl-spawn-log");
+        // Build a minimal static-build zip (same approach as ENV-36)
+        const zip40 = await new Promise<Buffer>((resolve, reject) => {
+          const zf40 = new yazl.ZipFile();
+          const pkgJson40 = JSON.stringify({ name: "vite-app-40", scripts: { build: "vite build" }, devDependencies: { vite: "^5.0.0" } });
+          const pkgBuf40 = Buffer.from(pkgJson40);
+          zf40.addBuffer(pkgBuf40, "package.json");
+          zf40.end();
+          const chunks40: Buffer[] = [];
+          zf40.outputStream.on("data", (c: Buffer) => chunks40.push(c));
+          zf40.outputStream.on("end", () => resolve(Buffer.concat(chunks40)));
+          zf40.outputStream.on("error", reject);
+        });
+        const form40 = new FormData();
+        form40.append("code", zip40, { filename: "app.zip", contentType: "application/zip" });
+        form40.append("app_id", envAppId);
+        const r40intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(envKeyDeployData.fullKey),
+          formData: form40,
+        });
+        r40intake.status === 202
+          ? ok("ENV-40: redaction test deploy intake → 202")
+          : fail("ENV-40: expected 202 from intake", `${r40intake.status} ${JSON.stringify(r40intake.body)}`);
+
+        const deployId40 = (r40intake.body as any).deployment_id ?? "";
+        const events40 = await streamRequest(`/v1/deployments/${deployId40}/stream`, authHeaders(envKeyDeployData.fullKey));
+        const logLines40 = events40
+          .map((e) => { try { return JSON.parse(e); } catch { return {}; } })
+          .filter((e: any) => e.type === "log")
+          .map((e: any) => e.message as string);
+
+        // 8+ char value must not appear in SSE output
+        const hasRawSecret40 = logLines40.some((l) => l.includes("supersecret123"));
+        !hasRawSecret40
+          ? ok("ENV-40: 8+ char build-arg value not in SSE logs (redacted)")
+          : fail("ENV-40: 'supersecret123' appeared in SSE logs — should be redacted", logLines40.slice(0, 5).join("\n"));
+
+        // [REDACTED] must appear somewhere (proving the value was indeed in the args and was replaced)
+        const hasRedacted40 = logLines40.some((l) => l.includes("[REDACTED]"));
+        hasRedacted40
+          ? ok("ENV-40: [REDACTED] appears in SSE logs (confirms substitution happened)")
+          : fail("ENV-40: [REDACTED] missing from SSE logs — scrubbing may not have run", logLines40.slice(0, 5).join("\n"));
+
+        // 'true' must NOT be replaced — the echo line should contain "VITE_SHORT_VAL=true" verbatim
+        const hasShortValUnchanged40 = logLines40.some((l) => l.includes("VITE_SHORT_VAL=true"));
+        hasShortValUnchanged40
+          ? ok("ENV-40: short value 'true' not redacted (< 8 chars)")
+          : fail("ENV-40: 'VITE_SHORT_VAL=true' missing from SSE logs", logLines40.slice(0, 5).join("\n"));
+      } finally {
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await pool.query(
+          "DELETE FROM app_env_vars WHERE app_id = $1 AND name IN ('VITE_SECRET_KEY','VITE_SHORT_VAL')",
+          [envAppId],
+        );
+      }
+    }
+
     // ── Cleanup ───────────────────────────────────────────────────────────────
+    await pool.query("DELETE FROM deployments WHERE app_id = $1", [envAppId]);
     await pool.query("DELETE FROM app_env_vars WHERE app_id IN ($1,$2,$3)", [envAppId, envAppNoFlyId, envAppSuspendedId]);
     await pool.query("DELETE FROM apps WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
     await pool.query("DELETE FROM api_keys WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
