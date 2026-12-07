@@ -10194,8 +10194,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.1"
-        ? ok("AK2b: CLI pack version is 0.3.1")
+      pack.version === "0.3.2"
+        ? ok("AK2b: CLI pack version is 0.3.2")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -10289,8 +10289,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.1"
-        ? ok("AK4b: MCP pack version is 0.3.1")
+      pack.version === "0.3.2"
+        ? ok("AK4b: MCP pack version is 0.3.2")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less

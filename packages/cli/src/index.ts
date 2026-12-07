@@ -15,7 +15,7 @@ const program = new Command();
 program
   .name("ssc")
   .description("Utir CLI")
-  .version("0.3.1");
+  .version("0.3.2");
 
 // ─── login ────────────────────────────────────────────────────────────────────
 program
