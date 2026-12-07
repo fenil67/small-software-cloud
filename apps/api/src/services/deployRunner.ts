@@ -412,12 +412,21 @@ export async function runFlyctlDeploy(
   dir: string,
   appName: string,
   deploymentId: string,
+  buildArgs: { name: string; value: string }[] = [],
 ): Promise<void> {
   log(deploymentId, `Deploying to Fly app: ${appName}`);
 
   const buildTimeoutMs = getDeployBuildTimeoutMs();
   const stallSilenceMs = getDeployStallSilenceMs();
   const flyArgs = ["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"];
+  // Append --build-arg NAME=VALUE for each public build-time var
+  for (const { name, value } of buildArgs) {
+    flyArgs.push("--build-arg", `${name}=${value}`);
+  }
+  // Values that must be redacted from flyctl output lines (the value side of --build-arg).
+  // Only redact values ≥8 chars — short values like "true" or "1" are not secret and
+  // would cause false positives in unrelated log output.
+  const buildArgValues = buildArgs.map((a) => a.value).filter((v) => v.length >= 8);
   // Stall check interval: fast in tests (SSC_TEST=1), 1 s in production.
   const stallCheckMs = process.env.SSC_TEST === "1" ? 50 : 1_000;
 
@@ -489,7 +498,11 @@ export async function runFlyctlDeploy(
         if (_resolved) return;
         const lines = chunk.toString().split("\n").filter(Boolean);
         for (const line of lines) {
-          const scrubbed = scrubSecrets(line);
+          let scrubbed = scrubSecrets(line);
+          // Redact build-arg values from flyctl output so they don't appear in SSE logs
+          for (const val of buildArgValues) {
+            scrubbed = scrubbed.split(val).join("[REDACTED]");
+          }
           outputLines.push(scrubbed);
           log(deploymentId, scrubbed);
           if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
@@ -800,6 +813,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     flyAppName = appName;
 
     // Step 3b: generate Dockerfile + fly.toml (lockfile-aware for Node)
+    let buildArgsForDeploy: { name: string; value: string }[] = [];
     { const t0 = Date.now(); stepLog(deploymentId, "generate_files");
       log(deploymentId, "Generating deploy files…");
       try {
@@ -813,7 +827,29 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           : { rows: [] as { name: string }[] };
         const appSecretNames = envRows.rows.map((r) => r.name);
 
-        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames);
+        // For static-build: collect public build-time vars to pass as --build-arg.
+        // Vars with public_value=NULL were set before migration 021; skip them and
+        // notify the user so they can re-run 'ssc env set' to include them in builds.
+        const publicVarRows = (appType.kind === "static-build" && appId)
+          ? await pool.query<{ name: string; public_value: string | null }>(
+              `SELECT name, public_value
+               FROM app_env_vars
+               WHERE app_id = $1
+                 AND name ~ '^(VITE_|REACT_APP_|NEXT_PUBLIC_|PUBLIC_)'
+               ORDER BY name`,
+              [appId],
+            )
+          : { rows: [] as { name: string; public_value: string | null }[] };
+
+        for (const row of publicVarRows.rows) {
+          if (row.public_value !== null) {
+            buildArgsForDeploy.push({ name: row.name, value: row.public_value });
+          } else {
+            log(deploymentId, `${row.name} was set before build-time support. Run 'ssc env set <app> ${row.name}' again to include it in builds.`);
+          }
+        }
+
+        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy);
         if (nodeVersionLog) log(deploymentId, nodeVersionLog);
       } catch (err) {
         stepLog(deploymentId, "generate_files", t0);
@@ -829,7 +865,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
 
     { const t0 = Date.now(); stepLog(deploymentId, "flyctl_deploy");
-      try { await runFlyctlDeploy(workDir, appName, deploymentId); }
+      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy); }
       catch (err) { stepLog(deploymentId, "flyctl_deploy", t0); throw err; }
       stepLog(deploymentId, "flyctl_deploy", t0); }
 

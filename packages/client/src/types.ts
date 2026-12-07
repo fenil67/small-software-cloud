@@ -89,6 +89,7 @@ export interface AppEnvVar {
   name: string;
   updated_at: string;
   updated_by_email: string | null;
+  is_public: boolean;
 }
 
 export interface EnvApplyResult {

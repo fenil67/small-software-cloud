@@ -94,7 +94,17 @@ REFUSED INPUTS (returns an error without uploading anything):
   • The user's home directory or filesystem root — too dangerous to zip.
   • Any directory with no project marker (package.json, requirements.txt, Dockerfile, index.html, etc.).
 
-FILES NEVER UPLOADED: .env, .env.*, *.key, *.pem, node_modules/, .git/ — always excluded from the zip.`,
+FILES NEVER UPLOADED: .env, .env.*, *.key, *.pem, node_modules/, .git/ — always excluded from the zip.
+
+DETECT FAILURES (failure_stage="detect"):
+  If the deploy fails at stage=detect it means Utir could not determine the app type.
+  The failure_message contains a ready-to-copy utir.json example.
+  To fix: create a utir.json file at the root of local_path with the suggested content,
+  then call deploy_app again with the same app_id and local_path.
+  Supported utir.json fields (all optional): type ("static"|"static-build"|"node"|"python"),
+  build (build command), output (build output directory), start (server start command), port (listen port).
+  Example for a Node server: {"type":"node","start":"node server.js"}
+  Example for a Vite app:    {"type":"static-build","build":"npm run build","output":"dist"}`,
       inputSchema: z.object({
         local_path: z
           .string()
