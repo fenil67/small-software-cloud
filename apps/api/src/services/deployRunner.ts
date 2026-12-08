@@ -45,6 +45,16 @@ function getDeployStallSilenceMs(): number {
   return Number.isFinite(v) && v > 0 ? v : 180_000; // 3 minutes default
 }
 
+/**
+ * Returns the --depot flag to pass to flyctl deploy.
+ * Only the exact string "true" (case-sensitive) enables Depot; anything else
+ * (unset, empty, "1", "yes", "TRUE") keeps the classic remote builder.
+ * Exported so unit tests can verify the mapping without spawning flyctl.
+ */
+export function flyDepotArg(): "--depot=true" | "--depot=false" {
+  return process.env.FLY_USE_DEPOT === "true" ? "--depot=true" : "--depot=false";
+}
+
 // ─── Step logger ──────────────────────────────────────────────────────────────
 // Logs to console (Railway logs), never to the SSE stream.
 // No secrets — do not pass user tokens or env values as step names.
@@ -414,11 +424,12 @@ export async function runFlyctlDeploy(
   deploymentId: string,
   buildArgs: { name: string; value: string }[] = [],
 ): Promise<void> {
-  log(deploymentId, `Deploying to Fly app: ${appName}`);
+  const depotArg = flyDepotArg();
+  log(deploymentId, `Deploying to Fly app: ${appName} (builder: ${depotArg === "--depot=true" ? "depot" : "classic"})`);
 
   const buildTimeoutMs = getDeployBuildTimeoutMs();
   const stallSilenceMs = getDeployStallSilenceMs();
-  const flyArgs = ["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"];
+  const flyArgs = ["deploy", "--remote-only", "--ha=false", depotArg, "--app", appName, "--yes"];
   // Append --build-arg NAME=VALUE for each public build-time var
   for (const { name, value } of buildArgs) {
     flyArgs.push("--build-arg", `${name}=${value}`);
