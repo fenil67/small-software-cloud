@@ -6882,16 +6882,55 @@ async function main(): Promise<void> {
     }
   }
 
-  // ── AE-M1 (.bak mutation): drop --depot=false → AE4 deploy-argv check fails ─
-  // Mutate deployRunner.ts to remove --depot=false from flyArgs.  A real deploy
-  // will produce a call without the flag; AE4's (e) assertion catches it.
+  // ── AE-FD: flyDepotArg() unit tests (no server needed) ───────────────────────
+  {
+    const { flyDepotArg } = require("../src/services/deployRunner") as { flyDepotArg: () => string };
+    const originalFda = process.env.FLY_USE_DEPOT;
+    try {
+      delete process.env.FLY_USE_DEPOT;
+      flyDepotArg() === "--depot=false"
+        ? ok("AE-FD1: FLY_USE_DEPOT unset → --depot=false")
+        : fail("AE-FD1: FLY_USE_DEPOT unset → expected --depot=false", flyDepotArg());
+
+      process.env.FLY_USE_DEPOT = "true";
+      flyDepotArg() === "--depot=true"
+        ? ok('AE-FD2: FLY_USE_DEPOT="true" → --depot=true')
+        : fail('AE-FD2: FLY_USE_DEPOT="true" → expected --depot=true', flyDepotArg());
+
+      process.env.FLY_USE_DEPOT = "TRUE";
+      flyDepotArg() === "--depot=false"
+        ? ok('AE-FD3: FLY_USE_DEPOT="TRUE" → --depot=false (case-sensitive)')
+        : fail('AE-FD3: FLY_USE_DEPOT="TRUE" → expected --depot=false', flyDepotArg());
+
+      process.env.FLY_USE_DEPOT = "1";
+      flyDepotArg() === "--depot=false"
+        ? ok('AE-FD4: FLY_USE_DEPOT="1" → --depot=false')
+        : fail('AE-FD4: FLY_USE_DEPOT="1" → expected --depot=false', flyDepotArg());
+
+      process.env.FLY_USE_DEPOT = "yes";
+      flyDepotArg() === "--depot=false"
+        ? ok('AE-FD5: FLY_USE_DEPOT="yes" → --depot=false')
+        : fail('AE-FD5: FLY_USE_DEPOT="yes" → expected --depot=false', flyDepotArg());
+
+      process.env.FLY_USE_DEPOT = "";
+      flyDepotArg() === "--depot=false"
+        ? ok('AE-FD6: FLY_USE_DEPOT="" → --depot=false')
+        : fail('AE-FD6: FLY_USE_DEPOT="" → expected --depot=false', flyDepotArg());
+    } finally {
+      if (originalFda === undefined) delete process.env.FLY_USE_DEPOT;
+      else process.env.FLY_USE_DEPOT = originalFda;
+    }
+  }
+
+  // ── AE-M1 (.bak mutation): flyDepotArg() always returns --depot=true →
+  //    AE4's (e) check for --depot=false fails
   {
     const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
     const bakPath = deployRunnerPath + ".bak";
     const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
 
-    const ORIGINAL_ARGS = `["deploy", "--remote-only", "--ha=false", "--depot=false", "--app", appName, "--yes"]`;
-    const MUTATED_ARGS  = `["deploy", "--remote-only", "--ha=false", "--app", appName, "--yes"] /* MUTATED — depot removed */`;
+    const ORIGINAL_ARGS = `  return process.env.FLY_USE_DEPOT === "true" ? "--depot=true" : "--depot=false";`;
+    const MUTATED_ARGS  = `  return "--depot=true"; /* MUTATED — always depot, bypass env-var guard */`;
     const mutatedSrc = originalSrc.replace(ORIGINAL_ARGS, MUTATED_ARGS);
 
     if (mutatedSrc === originalSrc) {
@@ -6979,8 +7018,8 @@ async function main(): Promise<void> {
         const aem1DeployCall = aem1Calls.find((a) => a.startsWith("deploy ")) ?? "";
 
         !aem1DeployCall.includes("--depot=false")
-          ? ok('AE-M1 (.bak): deploy argv missing --depot=false → "AE4: deploy argv contains --depot=false" FAILS — mutation killed')
-          : fail("AE-M1 (.bak): mutation not effective — --depot=false still present", aem1DeployCall.slice(0, 200));
+          ? ok('AE-M1 (.bak): flyDepotArg() returns --depot=true → AE4 (e) fails — mutation killed')
+          : fail("AE-M1 (.bak): mutation not effective — --depot=false still present in argv", aem1DeployCall.slice(0, 200));
 
         await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
         await pool.query("DELETE FROM orgs WHERE id=$1", [aem1OrgId]);
