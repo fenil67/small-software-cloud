@@ -206,10 +206,14 @@ function streamRequest(url: string, headers: Record<string, string>): Promise<st
 // running the suite twice produces identical fixture files (git status clean).
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_TS_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+// Plain date strings (YYYY-MM-DD) also change daily (e.g. deploy_series dates).
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function normalizeFixture(val: unknown): unknown {
   const uuidMap = new Map<string, string>();
   let uuidCounter = 0;
+  const dateMap = new Map<string, string>();
+  let dateCounter = 0;
 
   function normalize(v: unknown): unknown {
     if (typeof v === "string") {
@@ -222,6 +226,13 @@ function normalizeFixture(val: unknown): unknown {
         return uuidMap.get(v);
       }
       if (ISO_TS_PATTERN.test(v)) return "2026-01-01T00:00:00.000Z";
+      if (DATE_ONLY_PATTERN.test(v)) {
+        if (!dateMap.has(v)) {
+          dateCounter++;
+          dateMap.set(v, `2000-01-${String(dateCounter).padStart(2, "0")}`);
+        }
+        return dateMap.get(v);
+      }
       return v;
     }
     if (Array.isArray(v)) return v.map(normalize);

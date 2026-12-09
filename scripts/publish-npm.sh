@@ -171,6 +171,29 @@ for pkg in "${TARGETS[@]}"; do
   echo "Secret scan passed."
 done
 
+# ── Confirm before publishing ─────────────────────────────────────────────────
+
+if [[ "${DRY_RUN:-}" != "1" ]]; then
+  # Collect versions for the prompt
+  CONFIRM_PARTS=()
+  for pkg in "${TARGETS[@]}"; do
+    name="$(pkg_name "$pkg")"
+    pkg_dir="$TMPDIR_BUILD/packages/$pkg"
+    version="$(node -e "process.stdout.write(require('$pkg_dir/package.json').version)")"
+    CONFIRM_PARTS+=("${name}@${version}")
+  done
+  CONFIRM_LABEL="$(IFS=" and "; echo "${CONFIRM_PARTS[*]}")"
+
+  if [[ -t 0 ]]; then
+    echo ""
+    echo "Tests passed. Press ENTER to publish ${CONFIRM_LABEL} (Ctrl+C to cancel)"
+    read -r _CONFIRM
+  else
+    echo "ERROR: stdin is not a TTY. Refusing to publish non-interactively. Run from a terminal." >&2
+    exit 1
+  fi
+fi
+
 # ── Publish (or dry-run) ──────────────────────────────────────────────────────
 
 for pkg in "${TARGETS[@]}"; do
