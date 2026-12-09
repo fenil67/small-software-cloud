@@ -19,72 +19,72 @@
   "email_sending_configured": true,
   "deploy_series": [
     {
-      "date": "2026-11-22",
+      "date": "2000-01-01",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-23",
+      "date": "2000-01-02",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-24",
+      "date": "2000-01-03",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-25",
+      "date": "2000-01-04",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-26",
+      "date": "2000-01-05",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-27",
+      "date": "2000-01-06",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-28",
+      "date": "2000-01-07",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-29",
+      "date": "2000-01-08",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-11-30",
+      "date": "2000-01-09",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-12-01",
+      "date": "2000-01-10",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-12-02",
+      "date": "2000-01-11",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-12-03",
+      "date": "2000-01-12",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-12-04",
+      "date": "2000-01-13",
       "succeeded": 0,
       "failed": 0
     },
     {
-      "date": "2026-12-05",
+      "date": "2000-01-14",
       "succeeded": 7,
       "failed": 7
     }
