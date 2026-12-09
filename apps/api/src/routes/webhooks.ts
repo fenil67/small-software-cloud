@@ -224,13 +224,39 @@ webhookRouter.post("/clerk", async (req: Request, res: Response): Promise<void> 
         metadata: { clerk_org_id: clerkOrgId ?? "" },
       });
     } else if (event.type === "organizationMembership.created") {
-      const userId = (event.data.public_user_data as Record<string, string> | undefined)?.user_id;
-      const orgId  = (event.data.organization as Record<string, string> | undefined)?.id;
+      const clerkMemberUserId = (event.data.public_user_data as Record<string, string> | undefined)?.user_id;
+      const clerkMemberOrgId  = (event.data.organization as Record<string, string> | undefined)?.id;
+      // Look up local records so the activity entry shows a readable name
+      let memberEmail: string | null = null;
+      let memberUserId: string | null = null;
+      if (clerkMemberUserId) {
+        const { rows: uRows } = await pool.query<{ id: string; email: string }>(
+          "SELECT id, email FROM users WHERE clerk_user_id = $1 LIMIT 1",
+          [clerkMemberUserId],
+        );
+        memberEmail  = uRows[0]?.email  ?? null;
+        memberUserId = uRows[0]?.id     ?? null;
+      }
+      let orgNameVal: string | null = null;
+      if (clerkMemberOrgId) {
+        const { rows: oRows } = await pool.query<{ name: string }>(
+          "SELECT name FROM orgs WHERE clerk_org_id = $1 LIMIT 1",
+          [clerkMemberOrgId],
+        );
+        orgNameVal = oRows[0]?.name ?? null;
+      }
+      const memberMeta: Record<string, string> = {
+        clerk_user_id: clerkMemberUserId ?? "",
+        clerk_org_id: clerkMemberOrgId ?? "",
+      };
+      if (orgNameVal) memberMeta.org_name = orgNameVal;
       recordActivity({
         eventType: ActivityEventType.CLERK_MEMBERSHIP_CREATED,
         actorType: "clerk",
+        actorUserId: memberUserId,
+        actorEmail: memberEmail,
         requestId: svixId,
-        metadata: { clerk_user_id: userId ?? "", clerk_org_id: orgId ?? "" },
+        metadata: memberMeta,
       });
     } else if (event.type === "organizationMembership.updated") {
       const userId = (event.data.public_user_data as Record<string, string> | undefined)?.user_id;

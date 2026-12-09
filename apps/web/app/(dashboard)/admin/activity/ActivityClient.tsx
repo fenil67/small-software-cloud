@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useAuth } from "@clerk/nextjs";
 import type { ActivityEvent, ActivityListResponse, ActivitySummaryItem } from "../../../../lib/api-types";
-import { EVENT_META, CHIP_EVENT_TYPES, simpleDevice, type EventChip } from "../../../../lib/activity-events";
+import { getEventMeta, CHIP_EVENT_TYPES, simpleDevice, type EventChip } from "../../../../lib/activity-events";
 import { ErrorCard } from "../../../../components/dashboard/ErrorCard";
 
 interface ActivityClientProps {
@@ -366,8 +366,8 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
                 aria-label="Activity events"
                 style={{ listStyle: "none", margin: 0, padding: 0 }}
               >
-                {events.map((ev) => {
-                  const meta = EVENT_META[ev.event_type];
+                {events.filter((ev) => ev.event_type !== 'admin.activity_searched').map((ev) => {
+                  const meta = getEventMeta(ev.event_type);
                   const isSelected = selectedEvent?.id === ev.id;
                   return (
                     <li
@@ -394,14 +394,14 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
                       <span
                         style={{
                           fontSize: "12px",
-                          fontWeight: meta?.labelWeight ?? 400,
-                          color: meta?.labelColor ? `var(${meta.labelColor})` : "var(--fg-2)",
+                          fontWeight: meta.labelWeight ?? 400,
+                          color: meta.labelColor ? `var(${meta.labelColor})` : "var(--fg-2)",
                         }}
                       >
-                        {meta?.label ?? ev.event_type}
+                        {meta.label}
                       </span>
                       <span style={{ fontSize: "14px", color: "var(--fg)" }}>
-                        {meta ? meta.sentence(ev) : ev.event_type}
+                        {meta.sentence(ev)}
                       </span>
                     </li>
                   );
@@ -562,7 +562,7 @@ interface EventDetailPanelProps {
 }
 
 function EventDetailPanel({ event, onFilterByActor }: EventDetailPanelProps) {
-  const meta = EVENT_META[event.event_type];
+  const meta = getEventMeta(event.event_type);
 
   async function handleCopy() {
     try {
@@ -600,10 +600,10 @@ function EventDetailPanel({ event, onFilterByActor }: EventDetailPanelProps) {
           marginBottom: "8px",
         }}
       >
-        {meta?.chip ?? "Event"}
+        {meta.chip}
       </div>
       <div style={{ fontSize: "15px", fontWeight: 500, color: "var(--fg)", marginBottom: "16px" }}>
-        {meta ? meta.sentence(event) : event.event_type}
+        {meta.sentence(event)}
       </div>
       <dl
         style={{

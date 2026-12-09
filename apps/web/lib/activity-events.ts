@@ -1,4 +1,4 @@
-// Single source of truth: 29 event types → chip, human label, sentence.
+// Single source of truth: event types → chip, human label, sentence.
 
 export type EventChip =
   | 'Visits' | 'Refused' | 'Deploys' | 'Sharing'
@@ -26,7 +26,24 @@ export interface ActivityEventFields {
 }
 
 function actor(e: ActivityEventFields): string {
-  return e.actor_email ?? 'Someone';
+  const email = e.actor_email ?? 'A team member';
+  // For API key actors, append the key name when available
+  if (e.actor_type === 'api_key' && typeof e.metadata.key_name === 'string') {
+    return `${email} (key: ${e.metadata.key_name})`;
+  }
+  return email;
+}
+
+/** Returns a human-readable EventMeta for any event type, including unknown ones. */
+export function getEventMeta(eventType: string): EventMeta {
+  if (EVENT_META[eventType]) return EVENT_META[eventType];
+  // Generic fallback: "foo.bar_baz" → "Foo bar baz"
+  const readable = eventType.replace(/[._]/g, ' ').replace(/^./, c => c.toUpperCase());
+  return {
+    chip: 'Admin',
+    label: readable,
+    sentence: (e) => `${actor(e)} ${readable.toLowerCase()}`,
+  };
 }
 
 function roleLabel(role: string): string {
@@ -62,7 +79,7 @@ export const EVENT_META: Record<string, EventMeta> = {
   'clerk.org_created':       { chip: 'People',   label: 'People',      sentence: _e => 'A workspace was created' },
   'clerk.org_updated':       { chip: 'People',   label: 'People',      sentence: _e => 'A workspace was updated' },
   'clerk.org_deleted':       { chip: 'People',   label: 'People',      sentence: _e => 'A workspace was deleted' },
-  'clerk.membership_created':{ chip: 'People',   label: 'People',      sentence: e => `${actor(e)} joined a workspace` },
+  'clerk.membership_created':{ chip: 'People',   label: 'People',      sentence: e => `${actor(e)} joined ${typeof e.metadata.org_name === 'string' ? e.metadata.org_name : 'a workspace'}` },
   'clerk.membership_updated':{ chip: 'People',   label: 'People',      sentence: _e => 'Workspace membership updated' },
   'clerk.membership_deleted':{ chip: 'People',   label: 'People',      sentence: e => `${actor(e)} left a workspace` },
   'key.created':             { chip: 'API keys', label: 'API key',     sentence: e => `${actor(e)} created key "${typeof e.metadata.name === 'string' ? e.metadata.name : (e.target_id ?? '')}"` },
@@ -82,6 +99,9 @@ export const EVENT_META: Record<string, EventMeta> = {
   'member.role_changed':       { chip: 'People',    label: 'People',      sentence: e => `${actor(e)} changed a member's role to ${roleLabel(String(e.metadata.new_role ?? ''))}` },
   'member.removed':            { chip: 'People',    label: 'People',      sentence: e => `${actor(e)} removed a member from the workspace` },
   'member.left':               { chip: 'People',    label: 'People',      sentence: e => `${actor(e)} left the workspace` },
+  'env.set':                   { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} set ${String(e.metadata.name ?? 'a variable')} on ${appName(e)}` },
+  'env.unset':                 { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} removed ${String(e.metadata.name ?? 'a variable')} from ${appName(e)}` },
+  'user.account_deleted':      { chip: 'People',   label: 'People',      sentence: e => `${actor(e)} deleted their account` },
 };
 
 export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
@@ -89,10 +109,10 @@ export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
   'Refused':  ['access.refused'],
   'Deploys':  ['deploy.started', 'deploy.succeeded', 'deploy.failed'],
   'Sharing':  ['access.granted', 'access.revoked', 'access.pending_claimed', 'email.invite_queued', 'email.invite_sent', 'email.invite_failed'],
-  'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left'],
+  'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted'],
   'API keys': ['key.created', 'key.revoked', 'key.auth_failed'],
   'Watchdog': ['app.suspended', 'app.unsuspended', 'watchdog.alert'],
-  'Admin':    ['app.created', 'app.deleted', 'admin.activity_searched', 'admin.activity_exported', 'admin.person_erased'],
+  'Admin':    ['app.created', 'app.deleted', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset'],
   'Workspace': ['workspace.deleted'],
 };
 

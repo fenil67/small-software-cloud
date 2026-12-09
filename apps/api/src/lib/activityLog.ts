@@ -165,6 +165,33 @@ export function shouldThrottleAccessRefused(
   return true;
 }
 
+// ── Enrichment ───────────────────────────────────────────────────────────────
+// Auto-fills actorEmail from the users table when it is absent and actorUserId
+// is set, and adds metadata.key_name from api_keys when actorKeyId is set.
+// This keeps call sites simple: they never need to pass the email or key name.
+
+async function enrichForRecord(input: ActivityEventInput): Promise<ActivityEventInput> {
+  let { actorEmail, metadata } = input;
+
+  if (!actorEmail && input.actorUserId) {
+    const { rows } = await pool.query<{ email: string }>(
+      "SELECT email FROM users WHERE id = $1 LIMIT 1",
+      [input.actorUserId],
+    );
+    if (rows[0]?.email) actorEmail = rows[0].email;
+  }
+
+  if (input.actorKeyId && !metadata.key_name) {
+    const { rows } = await pool.query<{ name: string }>(
+      "SELECT name FROM api_keys WHERE id = $1 LIMIT 1",
+      [input.actorKeyId],
+    );
+    if (rows[0]?.name) metadata = { ...metadata, key_name: rows[0].name };
+  }
+
+  return { ...input, actorEmail, metadata };
+}
+
 // ── SQL helpers ───────────────────────────────────────────────────────────────
 
 function buildInsertQuery(input: ActivityEventInput): {
@@ -199,10 +226,13 @@ function buildInsertQuery(input: ActivityEventInput): {
 
 /**
  * Fire-and-forget activity write. Never throws. Best-effort.
+ * Enriches actorEmail and metadata.key_name from the DB before inserting.
  */
 export function recordActivity(input: ActivityEventInput): void {
-  const { text, values } = buildInsertQuery(input);
-  pool.query(text, values).catch((err) => {
+  enrichForRecord(input).then((enriched) => {
+    const { text, values } = buildInsertQuery(enriched);
+    return pool.query(text, values);
+  }).catch((err) => {
     console.error("[activityLog] recordActivity failed:", safeErr(err));
   });
 }
@@ -219,6 +249,7 @@ export async function recordActivityInTx(
     _insertFailureArmed = false;
     throw new Error("[test] forced activity insert failure");
   }
-  const { text, values } = buildInsertQuery(input);
+  const enriched = await enrichForRecord(input);
+  const { text, values } = buildInsertQuery(enriched);
   await client.query(text, values);
 }
