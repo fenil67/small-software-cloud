@@ -18108,13 +18108,131 @@ async function main(): Promise<void> {
       }
     }
 
+    // ── ENV-41: env.set via API key records actor_email, key_name, never the value
+    // Uses a key with created_by so the enrichment can fill in actor_email.
+    {
+      const e41Email = "env41-user@test.local";
+      const e41UserRow = await pool.query<{ id: string }>(
+        `INSERT INTO users (clerk_user_id, email) VALUES ('user_env41', $1)
+         ON CONFLICT (clerk_user_id) DO UPDATE SET email=$1 RETURNING id`,
+        [e41Email],
+      );
+      const e41UserId = e41UserRow.rows[0].id;
+      const e41KeyData = generateApiKey();
+      await pool.query(
+        `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes, created_by)
+         VALUES ($1,$2,$3,'env41-key',ARRAY['manage']::text[],$4)`,
+        [e41KeyData.keyPrefix, e41KeyData.keyHash, envOrgId, e41UserId],
+      );
+      const e41Headers = { Authorization: `Bearer ${e41KeyData.fullKey}` };
+      const secretValue = "s3cr3t-should-never-appear-in-log";
+
+      const e41R = await request("PUT", `/v1/apps/${envAppId}/env`, {
+        headers: e41Headers, body: { name: "SOME_VAR", value: secretValue },
+      });
+      e41R.status === 200
+        ? ok("ENV-41: PUT env via API key → 200")
+        : fail("ENV-41: expected 200", `${e41R.status} ${JSON.stringify(e41R.body)}`);
+
+      // Enrichment is async (fire-and-forget) — poll for the row
+      const e41Rows = await waitForRow<{
+        actor_email: string | null;
+        metadata: Record<string, unknown>;
+      }>(
+        `SELECT actor_email, metadata
+         FROM activity_events
+         WHERE event_type = 'env.set' AND app_id = $1
+         ORDER BY occurred_at DESC LIMIT 1`,
+        [envAppId],
+        (rows) => rows.length > 0 && rows[0].actor_email !== null,
+        3000,
+      );
+      const e41Row = e41Rows[0];
+
+      e41Row?.actor_email === e41Email
+        ? ok(`ENV-41: actor_email="${e41Row.actor_email}" (key owner email enriched)`)
+        : fail("ENV-41: actor_email not enriched", String(e41Row?.actor_email));
+
+      e41Row?.metadata?.key_name === "env41-key"
+        ? ok(`ENV-41: metadata.key_name="${e41Row.metadata.key_name}"`)
+        : fail("ENV-41: metadata.key_name missing or wrong", JSON.stringify(e41Row?.metadata));
+
+      e41Row?.metadata?.name === "SOME_VAR"
+        ? ok("ENV-41: metadata.name=SOME_VAR (variable name recorded)")
+        : fail("ENV-41: metadata.name missing or wrong", JSON.stringify(e41Row?.metadata));
+
+      // The secret value must NEVER appear anywhere in the recorded event
+      const e41Serialized = JSON.stringify(e41Row);
+      !e41Serialized.includes(secretValue)
+        ? ok("ENV-41: secret value not in activity event (never logged)")
+        : fail("ENV-41: secret value found in activity event — data leak!", e41Serialized);
+
+      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'SOME_VAR'", [envAppId]);
+      // users cleanup handled in main cleanup below
+    }
+
+    // ── ENV-42: env.unset via API key records actor_email and key_name ─────────
+    {
+      const e42Email = "env42-user@test.local";
+      const e42UserRow = await pool.query<{ id: string }>(
+        `INSERT INTO users (clerk_user_id, email) VALUES ('user_env42', $1)
+         ON CONFLICT (clerk_user_id) DO UPDATE SET email=$1 RETURNING id`,
+        [e42Email],
+      );
+      const e42UserId = e42UserRow.rows[0].id;
+      const e42KeyData = generateApiKey();
+      await pool.query(
+        `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes, created_by)
+         VALUES ($1,$2,$3,'env42-key',ARRAY['manage']::text[],$4)`,
+        [e42KeyData.keyPrefix, e42KeyData.keyHash, envOrgId, e42UserId],
+      );
+      // Insert a var to delete
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name) VALUES ($1, 'DEL_VAR')
+         ON CONFLICT DO NOTHING`,
+        [envAppId],
+      );
+      const e42Headers = { Authorization: `Bearer ${e42KeyData.fullKey}` };
+      const e42R = await request("DELETE", `/v1/apps/${envAppId}/env/DEL_VAR`, { headers: e42Headers });
+      e42R.status === 200
+        ? ok("ENV-42: DELETE env via API key → 200")
+        : fail("ENV-42: expected 200", `${e42R.status} ${JSON.stringify(e42R.body)}`);
+
+      const e42Rows = await waitForRow<{
+        actor_email: string | null;
+        metadata: Record<string, unknown>;
+      }>(
+        `SELECT actor_email, metadata
+         FROM activity_events
+         WHERE event_type = 'env.unset' AND app_id = $1
+         ORDER BY occurred_at DESC LIMIT 1`,
+        [envAppId],
+        (rows) => rows.length > 0 && rows[0].actor_email !== null,
+        3000,
+      );
+      const e42Row = e42Rows[0];
+
+      e42Row?.actor_email === e42Email
+        ? ok(`ENV-42: actor_email="${e42Row.actor_email}" enriched for env.unset`)
+        : fail("ENV-42: actor_email not enriched for env.unset", String(e42Row?.actor_email));
+
+      e42Row?.metadata?.key_name === "env42-key"
+        ? ok(`ENV-42: metadata.key_name="${e42Row.metadata.key_name}"`)
+        : fail("ENV-42: metadata.key_name missing or wrong", JSON.stringify(e42Row?.metadata));
+
+      e42Row?.metadata?.name === "DEL_VAR"
+        ? ok("ENV-42: metadata.name=DEL_VAR (variable name recorded)")
+        : fail("ENV-42: metadata.name missing or wrong", JSON.stringify(e42Row?.metadata));
+      // users cleanup handled in main cleanup below
+    }
+
     // ── Cleanup ───────────────────────────────────────────────────────────────
     await pool.query("DELETE FROM deployments WHERE app_id = $1", [envAppId]);
     await pool.query("DELETE FROM app_env_vars WHERE app_id IN ($1,$2,$3)", [envAppId, envAppNoFlyId, envAppSuspendedId]);
     await pool.query("DELETE FROM apps WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
     await pool.query("DELETE FROM api_keys WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
     await pool.query(
-      `DELETE FROM users WHERE clerk_user_id IN ('user_env_admin','user_env_member','user_env_viewer')`,
+      `DELETE FROM users WHERE clerk_user_id IN ('user_env_admin','user_env_member','user_env_viewer','user_env41','user_env42')`,
     );
     await pool.query("DELETE FROM orgs WHERE id IN ($1,$2)", [envOrgId, envOrgIdB]);
   }
