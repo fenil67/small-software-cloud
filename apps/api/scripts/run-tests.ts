@@ -19120,6 +19120,11 @@ async function main(): Promise<void> {
   //        no retry; stage=deploy.
   // SR-4: hard cap fires before stall timeout → deployment fails; stage=timeout;
   //        flyctl spawned exactly once.
+  // SR-5: silent pre-build (> stallSilenceMs silence then build line) → succeeds;
+  //        stall watcher not armed during silence; flyctl spawned once.
+  // SR-6: stall_after_machine (image pushed, machine created, then silent) →
+  //        machine_timeout; flyctl spawned once (no rebuild); machine-specific error
+  //        message; "[diagnostics] machine-list:" in SSE.
   // ════════════════════════════════════════════════════════════════════════════
   section("SR: Stall detection and retry logic");
   {
@@ -19428,7 +19433,74 @@ async function main(): Promise<void> {
         : fail("SR-5: expected spawn count=1", String(sr5Count));
     }
 
-    // Cleanup
+    // ── SR-6: stall_after_machine → machine_timeout, spawned once, right message, diagnostics in SSE
+    // Fake flyctl prints "image: ..." and "> Machine ... was created", then goes
+    // silent.  postPushSeen=true so the stall watcher resolves "machine_timeout",
+    // which should:  (1) NOT retry (spawn=1); (2) surface the "didn't start in time"
+    // message, NOT the registry-stall message; (3) run diagnostics (SSE contains
+    // "[diagnostics] machine-list:").
+    {
+      console.log(DIM("\n  SR-6: stall_after_machine → machine_timeout, no rebuild, diagnostics in SSE"));
+
+      await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_after_machine" } });
+      await resetSpawnLog();
+
+      const sr6Form = new FormData();
+      sr6Form.append("code", srZip, { filename: "app.zip", contentType: "application/zip" });
+      sr6Form.append("app_name", "sr6-app");
+      const sr6Intake = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(srKey), formData: sr6Form,
+      });
+      sr6Intake.status === 202
+        ? ok("SR-6: intake accepted (202)")
+        : fail("SR-6: intake should 202", `got ${sr6Intake.status} ${JSON.stringify(sr6Intake.body)}`);
+
+      const { deployment_id: sr6DepId } = sr6Intake.body as Record<string, string>;
+
+      const sr6Events = await streamRequest(`/v1/deployments/${sr6DepId}/stream`, authHeaders(srKey));
+      const sr6Parsed = sr6Events
+        .map((e) => { try { return JSON.parse(e) as Record<string, unknown>; } catch { return null; } })
+        .filter(Boolean) as Array<Record<string, unknown>>;
+
+      // Must fail with stage=timeout and the machine-specific message
+      const sr6Poll = await pollDeployment(sr6DepId, srKey, 8000);
+      sr6Poll.status === "failed"
+        ? ok("SR-6: deployment=failed (machine_timeout path)")
+        : fail("SR-6: expected status=failed", sr6Poll.status);
+
+      sr6Poll.failure_stage === "timeout"
+        ? ok("SR-6: failure_stage=timeout")
+        : fail("SR-6: expected failure_stage=timeout", String(sr6Poll.failure_stage));
+
+      // Message must be the machine-specific one, NOT the registry-stall one
+      const sr6ErrorEvent = sr6Parsed.find((e) => e.type === "error") as Record<string, unknown> | undefined;
+      const sr6Msg = typeof sr6ErrorEvent?.message === "string" ? sr6ErrorEvent.message : "";
+      (sr6Msg.includes("machine") || sr6Msg.includes("didn't start in time"))
+        ? ok("SR-6: error message is machine-timeout specific (not registry-stall)")
+        : fail("SR-6: error message is wrong", sr6Msg);
+
+      !(sr6Msg.includes("registry") || sr6Msg.includes("did not respond"))
+        ? ok("SR-6: message does not mention registry / 'did not respond'")
+        : fail("SR-6: machine_timeout message incorrectly mentions registry/did not respond", sr6Msg);
+
+      // Diagnostics must have run — SSE contains "[diagnostics] machine-list:"
+      const sr6HasDiag = sr6Parsed.some(
+        (e) => e.type === "log" && typeof e.message === "string" && (e.message as string).includes("machine-list"),
+      );
+      sr6HasDiag
+        ? ok("SR-6: SSE contains '[diagnostics] machine-list:' — diagnostics ran")
+        : fail("SR-6: SSE missing diagnostics machine-list line", JSON.stringify(sr6Parsed.filter((e) => e.type === "log").slice(-8)));
+
+      // flyctl spawned exactly once — no rebuild attempted
+      const sr6Count = await getSpawnCount();
+      sr6Count === 1
+        ? ok("SR-6: flyctl spawned exactly once — no rebuild after machine_timeout")
+        : fail("SR-6: expected spawn count=1 (no rebuild)", String(sr6Count));
+    }
+
+    // Cleanup — delete watchdog_alerts first (no CASCADE on apps.id FK)
+    await pool.query("DELETE FROM watchdog_alerts WHERE app_id IN (SELECT id FROM apps WHERE org_id=$1)", [srOrgId]);
     await pool.query("DELETE FROM orgs WHERE id=$1", [srOrgId]);
   }
 
@@ -19441,13 +19513,23 @@ async function main(): Promise<void> {
     const bakPath = deployRunnerPath + ".bak";
     const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
 
-    // Remove the retry block — replace it with an immediate throw
-    // Replace only the retry call+check — the existing throw on the next line stays,
-    // so the deployment fails with stage=timeout immediately on the first stall.
+    // Remove the retry block — replace it with an immediate throw.
+    // Replace the retry call, the success check, and the machine_timeout check
+    // (all use retryResult — removing the declaration leaves them dangling).
+    // The final throw on the next line stays, so the deployment fails with
+    // stage=timeout immediately on the first stall.
     const ORIGINAL_RETRY =
       `  const retryResult = await runOnce();\n` +
-      `  if (retryResult === "success") return;`;
-    const MUTATED_RETRY = `  // MUTATED \u2014 retry removed`;
+      `  if (retryResult === "success") return;\n` +
+      `\n` +
+      `  if (retryResult === "machine_timeout") {\n` +
+      `    await runFlyctlDiagnostics(appName, appId, deploymentId);\n` +
+      `    throw new DeployError(\n` +
+      `      "timeout",\n` +
+      `      "Your app was built, but its machine didn't start in time. Please deploy again.",\n` +
+      `    );\n` +
+      `  }\n`;
+    const MUTATED_RETRY = `  // MUTATED \u2014 retry removed\n`;
     const mutatedSrc = originalSrc.replace(ORIGINAL_RETRY, MUTATED_RETRY);
 
     if (mutatedSrc === originalSrc) {
@@ -19907,6 +19989,109 @@ async function main(): Promise<void> {
       } finally {
         fs.writeFileSync(dfPath, originalDf);
         fs.unlinkSync(bakPath);
+      }
+    }
+  }
+
+  // ── SR-M6 (.bak mutation): remove machine_timeout early-return → SR-6 no-rebuild check fails
+  // Mutate the `if (firstResult === "machine_timeout")` guard so it never matches.
+  // With stall_after_machine mode the code falls through to the registry-stall
+  // retry path → flyctl is spawned a second time → SR-6's spawn=1 assertion fails.
+  {
+    const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+    const bakPath = deployRunnerPath + ".bak";
+    const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+    const ORIGINAL_MT = `  if (firstResult === "machine_timeout") {`;
+    const MUTATED_MT  = `  if ((firstResult as string) === "machine_timeout_NEVER") { // MUTATED`;
+    const mutatedSrc = originalSrc.replace(ORIGINAL_MT, MUTATED_MT);
+
+    if (mutatedSrc === originalSrc) {
+      fail("SR-M6 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+    } else {
+      const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+      const killPort4099 = () => {
+        try {
+          execSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+
+      const startServer = () => {
+        const child = spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        fs.writeFileSync(bakPath, originalSrc);
+        fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        startServer();
+        await waitForServer(60);
+
+        const { rows: srm6OrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_srm6','SRM6 Org','srm6-org') RETURNING id",
+        );
+        const srm6OrgId = srm6OrgRows[0].id;
+        const { fullKey: srm6Key, keyPrefix: srm6KP, keyHash: srm6KH } = generateApiKey();
+        await pool.query(
+          `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+           VALUES ($1,'srm6-key',$2,$3,'{read,deploy,manage}')`,
+          [srm6OrgId, srm6KP, srm6KH],
+        );
+
+        await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+        await request("POST", "/test/set-deploy-timeouts", { body: { stallSilenceMs: 600, buildMs: 20000, hardCapMs: 30000 } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "stall_after_machine" } });
+        await request("POST", "/test/reset-flyctl-spawn-log");
+
+        const srm6Zip = await buildZip({
+          "package.json": JSON.stringify({ name: "srm6-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+          "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+        });
+        const srm6Form = new FormData();
+        srm6Form.append("code", srm6Zip, { filename: "app.zip", contentType: "application/zip" });
+        srm6Form.append("app_name", "srm6-app");
+        const srm6Intake = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(srm6Key), formData: srm6Form,
+        });
+        const { deployment_id: srm6DepId } = srm6Intake.body as Record<string, string>;
+
+        // Stream closes after the two stalls (registry-stall retry path now taken)
+        await streamRequest(`/v1/deployments/${srm6DepId}/stream`, authHeaders(srm6Key));
+
+        // Spawn count should be 2 — machine_timeout guard bypassed → retry fired
+        const srm6Count = ((await request("GET", "/test/flyctl-deploy-spawn-count")).body as { count?: number }).count ?? 0;
+
+        srm6Count >= 2
+          ? ok('SR-M6 (.bak): machine_timeout guard removed → retry fires → spawn count≥2 → "SR-6: flyctl spawned exactly once" FAILS — mutation killed')
+          : fail("SR-M6 (.bak): spawn count still 1 after removing machine_timeout guard — mutation not effective",
+              `spawnCount=${srm6Count}`);
+
+        await pool.query("DELETE FROM watchdog_alerts WHERE app_id IN (SELECT id FROM apps WHERE org_id=$1)", [srm6OrgId]);
+        await pool.query("DELETE FROM orgs WHERE id=$1", [srm6OrgId]);
+      } finally {
+        killPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        fs.writeFileSync(deployRunnerPath, originalSrc);
+        fs.unlinkSync(bakPath);
+        startServer();
+        await waitForServer(60);
       }
     }
   }

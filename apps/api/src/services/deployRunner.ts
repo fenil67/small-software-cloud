@@ -18,6 +18,7 @@ import { generateDeployFiles, sniffExposePort } from "./dockerfileGen";
 import { issueProxyToken } from "../lib/proxyCredentials";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { saveBuildLog } from "../lib/buildLogs";
+import { recordAlert } from "../lib/alerts";
 import { registerDeploy, unregisterDeploy } from "../lib/shutdown";
 
 const execFileP = promisify(execFile);
@@ -417,12 +418,126 @@ export function isBuildStartLine(line: string): boolean {
   return lc.includes("building image with") || lc.includes("pushing layer");
 }
 
+/**
+ * Returns true when a scrubbed flyctl output line indicates that the image has
+ * been built and pushed, or that a Fly Machine has been created.
+ * Once such a line is seen, any subsequent silence is a machine-start timeout
+ * (the registry responded fine) — not a registry stall.  Do not retry the build.
+ *
+ * Patterns match real flyctl output:
+ *   "==> Building image done"
+ *   "image: registry.fly.io/app:deployment-..."
+ *   "> Machine <id> [app] was created"
+ */
+export function isPostPushLine(line: string): boolean {
+  if (/building image done/i.test(line)) return true;
+  if (/^image:\s+/i.test(line)) return true;
+  if (/machine\s+\S+\s+.*was created/i.test(line)) return true;
+  return false;
+}
+
+/**
+ * Spawns `cmd args` and collects up to `maxLines` lines from stdout+stderr,
+ * killing the process after `timeoutMs`.  Never throws.
+ */
+function collectFlyctlLines(
+  cmd: string,
+  args: string[],
+  maxLines: number,
+  timeoutMs: number,
+): Promise<string[]> {
+  return new Promise<string[]>((resolveLines) => {
+    const lines: string[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const proc = require("child_process").spawn(cmd, args, {
+      env: flyctlEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const addLine = (l: string) => { if (lines.length < maxLines) lines.push(l); };
+    const onData = (chunk: Buffer) => {
+      chunk.toString().split("\n").filter(Boolean).forEach(addLine);
+    };
+    proc.stdout.on("data", onData);
+    proc.stderr.on("data", onData);
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* already exited */ }
+    }, timeoutMs);
+    const finish = () => { clearTimeout(timer); resolveLines(lines); };
+    proc.on("close", finish);
+    proc.on("error", finish);
+  });
+}
+
+/**
+ * Best-effort diagnostics after a machine-start timeout.
+ * Runs `flyctl machine list` + `flyctl logs`, logs a compact summary to the
+ * deployment's SSE stream, and posts to Discord via recordAlert.
+ * Never throws — all errors are swallowed.
+ */
+async function runFlyctlDiagnostics(
+  appName: string,
+  appId: string,
+  deploymentId: string,
+): Promise<void> {
+  try {
+    // ── flyctl machine list --json ──────────────────────────────────────────
+    let machineSummary = "machine-list: unavailable";
+    try {
+      const { stdout: mlOut } = await execFileP(
+        "flyctl",
+        ["machine", "list", "--app", appName, "--json"],
+        { env: flyctlEnv(), timeout: 10_000 },
+      );
+      const machines = JSON.parse(mlOut.trim() || "[]") as Array<{
+        id?: string; state?: string;
+        checks?: Array<{ name?: string; status?: string }>;
+      }>;
+      if (machines.length === 0) {
+        machineSummary = "machine-list: empty (no machines)";
+      } else {
+        const parts = machines.slice(0, 5).map((m) => {
+          const id = String(m.id ?? "?").slice(0, 14);
+          const state = String(m.state ?? "?");
+          const checks =
+            (m.checks ?? []).map((c) => `${c.name ?? "?"}=${c.status ?? "?"}`).join(",") ||
+            "no-checks";
+          return `${id} state=${state} checks=[${checks}]`;
+        });
+        machineSummary = `machine-list: [${parts.join("; ")}]`;
+      }
+    } catch { /* unavailable */ }
+
+    // ── flyctl logs --no-tail (last 40 lines) ───────────────────────────────
+    let logSummary = "app-logs: unavailable";
+    try {
+      const rawLines = await collectFlyctlLines(
+        "flyctl", ["logs", "--app", appName, "--no-tail"], 40, 15_000,
+      );
+      const scrubbed = rawLines.map(scrubSecrets);
+      if (scrubbed.length > 0) {
+        logSummary = `app-logs (${scrubbed.length} lines):\n${scrubbed.join("\n")}`;
+      }
+    } catch { /* unavailable */ }
+
+    log(deploymentId, `[diagnostics] ${machineSummary}`);
+    log(deploymentId, `[diagnostics] ${logSummary}`);
+
+    // Best-effort Discord alert with machine list summary
+    if (appId) {
+      await recordAlert("machine_start_timeout", appId, { message: machineSummary });
+    }
+  } catch (err) {
+    console.error("[deploy] diagnostics failed:", safeErr(err));
+  }
+}
+
 // Exported for unit testing (fake flyctl binary on PATH).
 export async function runFlyctlDeploy(
   dir: string,
   appName: string,
   deploymentId: string,
   buildArgs: { name: string; value: string }[] = [],
+  appId = "",
 ): Promise<void> {
   const depotArg = flyDepotArg();
   log(deploymentId, `Deploying to Fly app: ${appName} (builder: ${depotArg === "--depot=true" ? "depot" : "classic"})`);
@@ -446,8 +561,8 @@ export async function runFlyctlDeploy(
 
   // Run one flyctl attempt.  Resolves "success" (exit 0) or "stalled" (output
   // silent for stallSilenceMs).  Throws DeployError for a non-stall failure.
-  const runOnce = (): Promise<"success" | "stalled"> =>
-    new Promise<"success" | "stalled">((resolve, reject) => {
+  const runOnce = (): Promise<"success" | "stalled" | "machine_timeout"> =>
+    new Promise<"success" | "stalled" | "machine_timeout">((resolve, reject) => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const proc = require("child_process").spawn(
         "flyctl",
@@ -471,6 +586,9 @@ export async function runFlyctlDeploy(
       // True once a line matching isBuildStartLine() is seen.  The stall watcher
       // returns early until then — a silent builder wake-up is not a stall.
       let buildOutputStarted = false;
+      // True once the image has been pushed / a machine was created.  Silence after
+      // this point is a machine-start timeout, not a registry stall.
+      let postPushSeen = false;
 
       // Declare first so each timer can clear the other.
       let buildTimer!: ReturnType<typeof setTimeout>;
@@ -484,7 +602,7 @@ export async function runFlyctlDeploy(
         clearInterval(stallWatcher);
         clearTimeout(buildTimer);
         _activeProcesses.delete(deploymentId);
-        stepLog(deploymentId, "flyctl_stall_detected");
+        stepLog(deploymentId, postPushSeen ? "flyctl_machine_timeout" : "flyctl_stall_detected");
         const pid = proc.pid;
         if (pid !== undefined) {
           try { process.kill(-pid, "SIGINT"); } catch { /* already dead */ }
@@ -492,7 +610,7 @@ export async function runFlyctlDeploy(
             try { process.kill(-pid, "SIGKILL"); } catch { /* already dead */ }
           }, 20_000);
         }
-        resolve("stalled");
+        resolve(postPushSeen ? "machine_timeout" : "stalled");
       }, stallCheckMs);
 
       // Build timeout: overall hard cap for this single attempt.
@@ -516,7 +634,10 @@ export async function runFlyctlDeploy(
           }
           outputLines.push(scrubbed);
           log(deploymentId, scrubbed);
-          if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
+          if (!postPushSeen && isPostPushLine(scrubbed)) {
+            postPushSeen = true;
+            buildOutputStarted = true; // post-push implies build has started
+          } else if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
             buildOutputStarted = true;
           }
         }
@@ -560,14 +681,33 @@ export async function runFlyctlDeploy(
   const firstResult = await runOnce();
   if (firstResult === "success") return;
 
-  // ── Stall detected — retry exactly once ───────────────────────────────────
+  // ── Post-push silence: machine didn't start in time ───────────────────────
+  // Image was already built and pushed — no point rebuilding.
+  // Collect diagnostics, log them, and surface a targeted user message.
+  if (firstResult === "machine_timeout") {
+    await runFlyctlDiagnostics(appName, appId, deploymentId);
+    throw new DeployError(
+      "timeout",
+      "Your app was built, but its machine didn't start in time. Please deploy again.",
+    );
+  }
+
+  // ── Registry stall: retry the build once ──────────────────────────────────
   log(deploymentId, "Fly's image registry stalled. Retrying the build once…");
   stepLog(deploymentId, "flyctl_deploy_retry");
 
   const retryResult = await runOnce();
   if (retryResult === "success") return;
 
-  // ── Retry also stalled ────────────────────────────────────────────────────
+  if (retryResult === "machine_timeout") {
+    await runFlyctlDiagnostics(appName, appId, deploymentId);
+    throw new DeployError(
+      "timeout",
+      "Your app was built, but its machine didn't start in time. Please deploy again.",
+    );
+  }
+
+  // ── Both registry stalls exhausted ────────────────────────────────────────
   throw new DeployError(
     "timeout",
     "Fly's image registry did not respond. Please deploy again.",
@@ -876,7 +1016,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
 
     { const t0 = Date.now(); stepLog(deploymentId, "flyctl_deploy");
-      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy); }
+      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId); }
       catch (err) { stepLog(deploymentId, "flyctl_deploy", t0); throw err; }
       stepLog(deploymentId, "flyctl_deploy", t0); }
 

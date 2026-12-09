@@ -642,6 +642,36 @@ sleep 999
 exit 1
 `;
     fs.writeFileSync(_fakeFlyctlBin, stallOnceScript, { mode: 0o755 });
+  } else if (mode === "stall_after_machine") {
+    // Prints build lines + machine-created line (sets postPushSeen), then stalls.
+    // SR-6: verifies silence after machine creation → machine_timeout, no retry.
+    // Also handles `machine list` and `logs` subcommands for diagnostics.
+    try { fs.unlinkSync(_flyctlPidFile); } catch { /* not present yet */ }
+    const stallAfterMachineScript = `#!/bin/sh
+echo "$@" > ${_flyctlArgvFile}
+printf '%s\\n' "$*" >> ${_flyctlArgvLog}
+if [ "$1" = "secrets" ]; then
+  cat > ${_flyctlStdinFile}
+  exit 0
+fi
+if [ "$1" = "machine" ]; then
+  printf '[{"id":"mach-diag01","state":"starting","checks":[{"name":"listening","status":"failing"}]}]\\n'
+  exit 0
+fi
+if [ "$1" = "logs" ]; then
+  printf '2026-12-09T12:00:00Z app[mach-diag01] ord [info] Starting app\\n'
+  printf '2026-12-09T12:00:01Z app[mach-diag01] ord [warn] Health check failed\\n'
+  exit 0
+fi
+echo "==> Building image with Docker"
+echo "==> Pushing image layers"
+echo "image: registry.fly.io/app:deployment-01TEST"
+echo "> Machine mach-diag01 [app] was created"
+echo $$ > ${_flyctlPidFile}
+sleep 999
+exit 1
+`;
+    fs.writeFileSync(_fakeFlyctlBin, stallAfterMachineScript, { mode: 0o755 });
   } else if (mode === "silent_then_success") {
     // Silent for 2 s (no output at all), then prints a build start line and exits 0.
     // SR-5: verifies the stall watcher is NOT armed during the silent pre-build phase.
