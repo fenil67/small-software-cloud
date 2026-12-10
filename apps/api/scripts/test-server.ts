@@ -2100,6 +2100,13 @@ app.get("/test/drain-discord", (_req, res) => {
   res.json({ messages: _discordBodies.splice(0) });
 });
 
+// POST /test/reset-metrics-outage-state — resets in-memory consecutive-failure tracking
+// Does NOT clear watchdog_alerts rows; callers must DELETE as needed.
+app.post("/test/reset-metrics-outage-state", async (_req, res) => {
+  watchdogModule._resetMetricsOutageStateForTest();
+  res.json({ ok: true });
+});
+
 // GET /test/get-webhook-url — returns the actual ALERT_DISCORD_WEBHOOK_URL for log-leak assertions
 app.get("/test/get-webhook-url", (_req, res) => {
   res.json({ url: process.env.ALERT_DISCORD_WEBHOOK_URL ?? "" });

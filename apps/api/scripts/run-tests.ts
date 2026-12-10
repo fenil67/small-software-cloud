@@ -8195,10 +8195,12 @@ async function main(): Promise<void> {
         ? ok("AG5: ssc-proxy-image and unknown apps ignored by metrics")
         : fail("AG5: unknown apps should not produce alerts", ignoredAlerts.rows[0].n);
 
-      // Failing metrics endpoint → metrics_unavailable alert, no crash
+      // Failing metrics endpoint → metrics_unavailable alert after N consecutive failures
       await request("GET", "/test/drain-discord"); // clear prior messages before this check
       await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
-      await request("POST", "/test/run-metrics-round");
+      await request("POST", "/test/run-metrics-round"); // failure 1 — below threshold, no alert
+      await request("POST", "/test/run-metrics-round"); // failure 2 — below threshold, no alert
+      await request("POST", "/test/run-metrics-round"); // failure 3 — threshold reached, alert fires
       await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
       const metricsUnavail = await pool.query<{ n: string }>(
         "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable' AND app_id IS NULL",
@@ -8477,6 +8479,126 @@ async function main(): Promise<void> {
       r8NonAdmin.status === 403 && (r8NonAdmin.body as any).error === "admin_required"
         ? ok("AG8: non-admin Clerk → 403 on GET /v1/admin/alerts")
         : fail("AG8: non-admin should 403", String(r8NonAdmin.status));
+    }
+
+    // ── AG-MU: metrics_unavailable threshold + one-alert-per-outage ──────────
+    // Uses a targeted reset (not agReset) to preserve other watchdog_alerts rows.
+    {
+      async function agMuReset(): Promise<void> {
+        await request("POST", "/test/reset-metrics-outage-state");
+        await pool.query("DELETE FROM watchdog_alerts WHERE kind = 'metrics_unavailable'");
+        await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+        await request("GET", "/test/drain-discord");
+      }
+
+      // AG-MU-1: single failure → no alert (below threshold of 3)
+      await agMuReset();
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round");
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      const mu1 = await pool.query<{ n: string }>(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable'",
+      );
+      parseInt(mu1.rows[0].n) === 0
+        ? ok("AG-MU-1: 1 failure → no metrics_unavailable alert (below threshold)")
+        : fail("AG-MU-1: single failure must not alert", mu1.rows[0].n);
+      const mu1Discord = await request("GET", "/test/drain-discord");
+      (mu1Discord.body as any).messages.length === 0
+        ? ok("AG-MU-1: no Discord message on single failure")
+        : fail("AG-MU-1: Discord must not receive message on single failure", String((mu1Discord.body as any).messages.length));
+
+      // AG-MU-2: two consecutive failures → still no alert
+      await agMuReset();
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round");
+      await request("POST", "/test/run-metrics-round");
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      const mu2 = await pool.query<{ n: string }>(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable'",
+      );
+      parseInt(mu2.rows[0].n) === 0
+        ? ok("AG-MU-2: 2 consecutive failures → no alert")
+        : fail("AG-MU-2: two failures must not alert", mu2.rows[0].n);
+
+      // AG-MU-3: third consecutive failure → exactly one alert fires
+      await agMuReset();
+      await request("GET", "/test/drain-discord");
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round"); // 1
+      await request("POST", "/test/run-metrics-round"); // 2
+      await request("POST", "/test/run-metrics-round"); // 3 — alert fires
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      const mu3 = await pool.query<{ n: string }>(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable'",
+      );
+      parseInt(mu3.rows[0].n) === 1
+        ? ok("AG-MU-3: 3rd consecutive failure → exactly 1 alert stored")
+        : fail("AG-MU-3: expected 1 alert on 3rd failure", mu3.rows[0].n);
+      const mu3Discord = await request("GET", "/test/drain-discord");
+      (mu3Discord.body as any).messages.length >= 1
+        ? ok("AG-MU-3: Discord message sent on 3rd failure")
+        : fail("AG-MU-3: Discord should receive message on 3rd failure");
+
+      // AG-MU-4: fourth failure → no repeat alert (already alerted this outage)
+      await agMuReset();
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round"); // 1
+      await request("POST", "/test/run-metrics-round"); // 2
+      await request("POST", "/test/run-metrics-round"); // 3 — alert fires
+      await request("GET", "/test/drain-discord"); // discard alert Discord message
+      await request("POST", "/test/run-metrics-round"); // 4 — already alerted, no repeat
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      const mu4 = await pool.query<{ n: string }>(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable'",
+      );
+      // recordAlert has 6-hour dedup too, but the in-memory flag prevents even calling it
+      parseInt(mu4.rows[0].n) === 1
+        ? ok("AG-MU-4: 4th failure → no repeat alert (still 1 total)")
+        : fail("AG-MU-4: should not alert again within same outage", mu4.rows[0].n);
+      const mu4Discord = await request("GET", "/test/drain-discord");
+      (mu4Discord.body as any).messages.length === 0
+        ? ok("AG-MU-4: no Discord message on 4th failure")
+        : fail("AG-MU-4: Discord must not repeat within same outage", String((mu4Discord.body as any).messages.length));
+
+      // AG-MU-5: success resets the counter — fresh outage starts the count again
+      await agMuReset();
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round"); // 1 — below threshold
+      await request("POST", "/test/run-metrics-round"); // 2 — below threshold
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      await request("POST", "/test/run-metrics-round"); // success — counter resets
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round"); // 1 again — reset worked
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      const mu5 = await pool.query<{ n: string }>(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE kind = 'metrics_unavailable'",
+      );
+      parseInt(mu5.rows[0].n) === 0
+        ? ok("AG-MU-5: success resets counter; subsequent single failure → no alert")
+        : fail("AG-MU-5: success must reset counter", mu5.rows[0].n);
+
+      // AG-MU-6: recovery Discord message sent after outage resolves
+      await agMuReset();
+      await request("GET", "/test/drain-discord");
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: true } });
+      await request("POST", "/test/run-metrics-round"); // 1
+      await request("POST", "/test/run-metrics-round"); // 2
+      await request("POST", "/test/run-metrics-round"); // 3 — alert fires
+      await request("GET", "/test/drain-discord"); // discard alert Discord message
+      await request("POST", "/test/set-prometheus-fail", { body: { fail: false } });
+      await request("POST", "/test/run-metrics-round"); // success — recovery message
+      const mu6Discord = await request("GET", "/test/drain-discord");
+      const mu6Msgs = (mu6Discord.body as any).messages as Array<{ content: string }>;
+      mu6Msgs.length >= 1
+        ? ok("AG-MU-6: recovery Discord message sent when metrics resolve after alert")
+        : fail("AG-MU-6: expected recovery Discord message after outage resolved");
+      const mu6Content = mu6Msgs.map((m) => m.content).join("\n");
+      mu6Content.toLowerCase().includes("recover")
+        ? ok("AG-MU-6: recovery message contains 'recover'")
+        : fail("AG-MU-6: recovery message should mention recovery", mu6Content.slice(0, 200));
+
+      // End of AG-MU: clean up metrics_unavailable rows so AS fixture is unaffected
+      await agMuReset();
     }
   }
 
