@@ -20,6 +20,56 @@ import { queryCpuMetrics, queryEgressMetrics, type MetricSample } from "./flyMet
 import { listMachines, destroyMachine, checkFlyAppExists } from "../services/flyClient";
 import { ActivityEventType, recordActivityInTx } from "./activityLog";
 
+// ── Metrics outage tracking (in-memory, resets on restart) ───────────────────
+// State is intentionally per-process: a restart resets the counter, which is
+// fine — we only want to suppress duplicate alerts within a single outage.
+
+let _metricsFailureCount = 0;
+let _metricsOutageAlerted = false;
+
+/** Test-only: resets metrics outage tracking state. Never call in production. */
+export function _resetMetricsOutageStateForTest(): void {
+  _metricsFailureCount = 0;
+  _metricsOutageAlerted = false;
+}
+
+function getMetricsUnavailableThreshold(): number {
+  const raw = process.env.METRICS_UNAVAILABLE_THRESHOLD;
+  if (!raw) return 3;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 1 ? n : 3;
+}
+
+/** Posts a brief Discord message directly (best-effort, never throws). */
+async function postMetricsRecoveryMessage(consecutiveFailures: number): Promise<void> {
+  const webhookUrl = process.env.ALERT_DISCORD_WEBHOOK_URL;
+  if (!webhookUrl) return;
+  let parsed: URL;
+  try { parsed = new URL(webhookUrl); }
+  catch { return; }
+  const content = `[SSC] metrics recovered after ${consecutiveFailures} failed round(s)`;
+  const payload = Buffer.from(JSON.stringify({ content }), "utf8");
+  const isHttps = parsed.protocol === "https:";
+  const lib: typeof http | typeof https = isHttps ? https : http;
+  const port = parsed.port ? parseInt(parsed.port, 10) : (isHttps ? 443 : 80);
+  await new Promise<void>((resolve) => {
+    const req = lib.request(
+      {
+        hostname: parsed.hostname,
+        port,
+        path: parsed.pathname + (parsed.search ?? ""),
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": payload.length },
+      },
+      (res) => { res.resume(); resolve(); },
+    );
+    req.setTimeout(5000, () => { req.destroy(); resolve(); });
+    req.on("error", () => resolve());
+    req.write(payload);
+    req.end();
+  });
+}
+
 // ── Startup validation ────────────────────────────────────────────────────────
 
 /**
@@ -518,13 +568,16 @@ export async function runMetricsRound(): Promise<void> {
   let cpuSamples: MetricSample[] = [];
   let cpuError = false;
   let cpuErrReason = "";
-  try {
-    cpuSamples = await queryCpuMetrics();
-  } catch (err) {
-    cpuError = true;
-    cpuErrReason = metricsErrReason(err);
-    // safeErr scrubs any tokens; never log the error object directly.
-    console.error("[watchdog] CPU metrics query failed:", safeErr(err));
+  {
+    const t0 = Date.now();
+    try {
+      cpuSamples = await queryCpuMetrics();
+      console.log(`[watchdog] cpu query: ${Date.now() - t0}ms`);
+    } catch (err) {
+      cpuError = true;
+      cpuErrReason = metricsErrReason(err);
+      console.error(`[watchdog] cpu query failed (${Date.now() - t0}ms): ${cpuErrReason}`);
+    }
   }
 
   for (const { flyAppId, value } of cpuSamples) {
@@ -544,12 +597,16 @@ export async function runMetricsRound(): Promise<void> {
   let egressSamples: MetricSample[] = [];
   let egressError = false;
   let egressErrReason = "";
-  try {
-    egressSamples = await queryEgressMetrics();
-  } catch (err) {
-    egressError = true;
-    egressErrReason = metricsErrReason(err);
-    console.error("[watchdog] egress metrics query failed:", safeErr(err));
+  {
+    const t0 = Date.now();
+    try {
+      egressSamples = await queryEgressMetrics();
+      console.log(`[watchdog] egress query: ${Date.now() - t0}ms`);
+    } catch (err) {
+      egressError = true;
+      egressErrReason = metricsErrReason(err);
+      console.error(`[watchdog] egress query failed (${Date.now() - t0}ms): ${egressErrReason}`);
+    }
   }
 
   for (const { flyAppId, value } of egressSamples) {
@@ -565,14 +622,30 @@ export async function runMetricsRound(): Promise<void> {
     }
   }
 
-  // ── metrics_unavailable ────────────────────────────────────────────────────
+  // ── metrics_unavailable — threshold + one-alert-per-outage ───────────────
   if (cpuError || egressError) {
-    const parts = [
-      cpuError    ? `cpu: ${cpuErrReason}`    : "",
-      egressError ? `egress: ${egressErrReason}` : "",
-    ].filter(Boolean);
-    await recordAlert("metrics_unavailable", null, {
-      reason: parts.join("; "),
-    });
+    _metricsFailureCount++;
+    const threshold = getMetricsUnavailableThreshold();
+    console.log(`[watchdog] metrics unavailable (consecutive: ${_metricsFailureCount}, threshold: ${threshold})`);
+    if (_metricsFailureCount >= threshold && !_metricsOutageAlerted) {
+      const parts = [
+        cpuError    ? `cpu: ${cpuErrReason}`    : "",
+        egressError ? `egress: ${egressErrReason}` : "",
+      ].filter(Boolean);
+      await recordAlert("metrics_unavailable", null, {
+        reason: parts.join("; "),
+        consecutive_failures: _metricsFailureCount,
+      });
+      _metricsOutageAlerted = true;
+    }
+  } else {
+    // Both metrics succeeded — reset failure tracking
+    if (_metricsOutageAlerted) {
+      // Best-effort recovery message: no DB record, just Discord
+      await postMetricsRecoveryMessage(_metricsFailureCount).catch(() => {});
+      console.log(`[watchdog] metrics recovered after ${_metricsFailureCount} failed round(s)`);
+    }
+    _metricsFailureCount = 0;
+    _metricsOutageAlerted = false;
   }
 }
