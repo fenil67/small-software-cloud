@@ -1971,11 +1971,19 @@ app.get("/test/db-error", async (_req: Request, _res: Response, next: NextFuncti
 // SSC_VERIFY_BASE_URL (= this test server).  These routes simulate the proxy
 // sidecar's responses; mode is controlled via POST /test/set-verify-mode.
 
-let _verifyMode: "success" | "missing-proxy-header" | "wrong-redirect" | "down" = "success";
+let _verifyMode: "success" | "missing-proxy-header" | "wrong-redirect" | "down" | "new-proxy-login-redirect" | "login-redirect-no-header" | "other-redirect" = "success";
 
 app.post("/test/set-verify-mode", (req, res) => {
   const { mode } = req.body as { mode?: string };
-  if (mode === "success" || mode === "missing-proxy-header" || mode === "wrong-redirect" || mode === "down") {
+  if (
+    mode === "success" ||
+    mode === "missing-proxy-header" ||
+    mode === "wrong-redirect" ||
+    mode === "down" ||
+    mode === "new-proxy-login-redirect" ||
+    mode === "login-redirect-no-header" ||
+    mode === "other-redirect"
+  ) {
     _verifyMode = mode;
   }
   res.json({ ok: true, verifyMode: _verifyMode });
@@ -1984,7 +1992,7 @@ app.post("/test/set-verify-mode", (req, res) => {
 app.get("/__ssc/health", (_req, res) => {
   if (_verifyMode === "down") { res.status(503).json({}); return; }
   if (_verifyMode === "missing-proxy-header") { res.status(200).json({ ok: true }); return; }
-  // success and wrong-redirect both pass the health check
+  // all other modes pass the health check
   res.set("x-ssc-proxy", "1").status(200).json({ ok: true });
 });
 
@@ -2002,7 +2010,22 @@ app.get("/", (req, res, next) => {
     res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/wrong-path?app=${_FAKE_APP_UUID}`);
     return;
   }
-  // success
+  if (_verifyMode === "new-proxy-login-redirect") {
+    // New proxy redirects unauthenticated requests to its own /__ssc/login page
+    res.set("x-ssc-proxy", "1").redirect(302, `/__ssc/login?return=%2F&state=abc123`);
+    return;
+  }
+  if (_verifyMode === "login-redirect-no-header") {
+    // /__ssc/login redirect but without the x-ssc-proxy header — must fail
+    res.redirect(302, `/__ssc/login?return=%2F&state=abc123`);
+    return;
+  }
+  if (_verifyMode === "other-redirect") {
+    // Some unrecognised Location — must fail
+    res.set("x-ssc-proxy", "1").redirect(302, `https://evil.example/`);
+    return;
+  }
+  // success — old-proxy style: WEB_URL/access?app=…
   res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/access?app=${_FAKE_APP_UUID}`);
 });
 

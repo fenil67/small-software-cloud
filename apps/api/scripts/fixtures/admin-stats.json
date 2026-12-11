@@ -4,13 +4,13 @@
   "workspaces": 1,
   "workspaces_with_teammates": 1,
   "apps": {
-    "total": 48,
-    "live": 40,
+    "total": 53,
+    "live": 45,
     "suspended": 8
   },
   "deploys_today": {
-    "total": 14,
-    "failed": 7
+    "total": 19,
+    "failed": 10
   },
   "visits_today": 3,
   "refused_today": 0,
@@ -85,8 +85,8 @@
     },
     {
       "date": "2000-01-14",
-      "succeeded": 7,
-      "failed": 7
+      "succeeded": 9,
+      "failed": 10
     }
   ],
   "open_alerts": [

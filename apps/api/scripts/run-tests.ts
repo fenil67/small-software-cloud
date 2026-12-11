@@ -6870,6 +6870,168 @@ async function main(): Promise<void> {
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
     }
 
+    // ── VP: verifyProxy Location acceptance rules ─────────────────────────────
+    // These tests run real deployRunner (set-real-deploy) with flyctl mode "success"
+    // and vary only the _verifyMode to exercise all four Location acceptance cases.
+    // Use a dedicated org so the hourly deploy limit (10/hr) is independent of the
+    // AE tests that run earlier in the same section.
+    {
+      const { rows: vpOrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_vp','VP Org','vp-org') RETURNING id",
+      );
+      const vpOrgId = vpOrgRows[0].id;
+      const { fullKey: vpKey, keyPrefix: vpKP, keyHash: vpKH } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'vp-key',$3,$4)",
+        [vpOrgId, userId, vpKP, vpKH],
+      );
+
+      const vpZip = await buildZip({
+        "package.json": JSON.stringify({
+          name: "vp-test-app", version: "1.0.0",
+          scripts: { start: "node index.js" },
+        }),
+        "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+      });
+      const vpIntake = async (appName: string) => {
+        const form = new FormData();
+        form.append("code", vpZip, { filename: "app.zip", contentType: "application/zip" });
+        form.append("app_name", appName);
+        const r = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(vpKey), formData: form,
+        });
+        if (r.status !== 202) throw new Error(`intake returned ${r.status}: ${JSON.stringify(r.body)}`);
+        return r.body as { deployment_id: string; app_id: string };
+      };
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+
+      // VP-1: old-proxy redirect (WEB_URL/access?app=…) + x-ssc-proxy:1 → passes
+      {
+        await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+        const vp1 = await vpIntake("vp1-old-proxy");
+        const vp1Poll = await pollDeployment(vp1.deployment_id, vpKey, 15000);
+        vp1Poll.status === "success"
+          ? ok("VP-1: old-proxy Location (WEB_URL/access) passes verify")
+          : fail("VP-1: old-proxy Location should pass", `${vp1Poll.failure_stage}: ${vp1Poll.failure_message}`);
+        await resetFlyLog();
+      }
+
+      // VP-2: new-proxy redirect (/__ssc/login?…) + x-ssc-proxy:1 → passes
+      {
+        await request("POST", "/test/set-verify-mode", { body: { mode: "new-proxy-login-redirect" } });
+        const vp2 = await vpIntake("vp2-new-proxy");
+        const vp2Poll = await pollDeployment(vp2.deployment_id, vpKey, 15000);
+        vp2Poll.status === "success"
+          ? ok("VP-2: new-proxy Location (/__ssc/login?) passes verify")
+          : fail("VP-2: new-proxy /__ssc/login? Location should pass", `${vp2Poll.failure_stage}: ${vp2Poll.failure_message}`);
+        await resetFlyLog();
+      }
+
+      // VP-3: /__ssc/login redirect WITHOUT x-ssc-proxy header → fails
+      {
+        await request("POST", "/test/set-verify-mode", { body: { mode: "login-redirect-no-header" } });
+        const vp3 = await vpIntake("vp3-login-no-header");
+        const vp3Poll = await pollDeployment(vp3.deployment_id, vpKey, 15000);
+        vp3Poll.status === "failed" && vp3Poll.failure_stage === "verify"
+          ? ok("VP-3: /__ssc/login without x-ssc-proxy header fails verify")
+          : fail("VP-3: should fail — no proxy header", `status=${vp3Poll.status} stage=${vp3Poll.failure_stage}`);
+        await resetFlyLog();
+      }
+
+      // VP-4: some other Location (https://evil.example/) + x-ssc-proxy:1 → fails
+      {
+        await request("POST", "/test/set-verify-mode", { body: { mode: "other-redirect" } });
+        const vp4 = await vpIntake("vp4-other-redirect");
+        const vp4Poll = await pollDeployment(vp4.deployment_id, vpKey, 15000);
+        vp4Poll.status === "failed" && vp4Poll.failure_stage === "verify"
+          ? ok("VP-4: unrecognised Location fails verify")
+          : fail("VP-4: should fail — unrecognised Location", `status=${vp4Poll.status} stage=${vp4Poll.failure_stage}`);
+        await resetFlyLog();
+      }
+
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+
+      // VP-M1: mutation — remove /__ssc/login? branch → VP-2 fails
+      // Requires server restart because ts-node caches modules at startup.
+      {
+        const targetPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+        const bakPath = targetPath + ".bak";
+        let mutated = false;
+
+        const { execSync: vpExecSync, spawn: vpSpawn } = require("child_process") as typeof import("child_process");
+        const vpKillPort4099 = () => {
+          try {
+            vpExecSync(
+              `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+              ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+              { shell: "/bin/bash" },
+            );
+          } catch {}
+        };
+        const vpStartServer = () => {
+          const child = vpSpawn(
+            "npx",
+            ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+            {
+              cwd: path.resolve(__dirname, ".."),
+              env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+              stdio: "ignore",
+              detached: true,
+            },
+          );
+          child.unref();
+        };
+
+        try {
+          const src = fs.readFileSync(targetPath, "utf8");
+          const mutated_src = src.replace(
+            `loc.startsWith(expectedLocationPrefix) || loc.startsWith("/__ssc/login?")`,
+            `loc.startsWith(expectedLocationPrefix)`,
+          );
+          if (mutated_src === src) {
+            fail("VP-M1: could not apply mutation (pattern not found)");
+          } else {
+            fs.writeFileSync(bakPath, src);
+            fs.writeFileSync(targetPath, mutated_src);
+            mutated = true;
+
+            vpKillPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            vpStartServer();
+            await waitForServer(60);
+
+            await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+            await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+            await request("POST", "/test/set-verify-mode", { body: { mode: "new-proxy-login-redirect" } });
+
+            const vpm1 = await vpIntake("vpm1-mutation");
+            const vpm1Poll = await pollDeployment(vpm1.deployment_id, vpKey, 15000);
+            vpm1Poll.status === "failed" && vpm1Poll.failure_stage === "verify"
+              ? ok("VP-M1 (.bak): removing /__ssc/login? branch → new-proxy verify fails")
+              : fail("VP-M1 (.bak): mutation did not kill VP-2", `status=${vpm1Poll.status} stage=${vpm1Poll.failure_stage}`);
+
+            await resetFlyLog();
+          }
+        } finally {
+          vpKillPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (mutated && fs.existsSync(bakPath)) {
+            fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+            fs.unlinkSync(bakPath);
+          }
+          vpStartServer();
+          await waitForServer(60);
+          await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+          await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+          // Restore global high limit — VP-M1 restart drops the maxApps:50 set at suite start
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        }
+      }
+    }
+
     // ── AE7: egress policy failure → DeployError at "provision" ───────────────
     {
       await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
