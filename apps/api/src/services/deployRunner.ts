@@ -284,7 +284,7 @@ async function verifyProxy(appName: string, appId: string): Promise<void> {
         if (
           root.status === 302 &&
           root.headers["x-ssc-proxy"] === "1" &&
-          loc.startsWith(expectedLocationPrefix)
+          (loc.startsWith(expectedLocationPrefix) || loc.startsWith("/__ssc/login?"))
         ) {
           return; // proxy confirmed running
         }
