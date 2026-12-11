@@ -67,6 +67,10 @@ export const ActivityEventType = {
 
   ENV_SET:                  "env.set",
   ENV_UNSET:                "env.unset",
+
+  EMAIL_OTP_REQUESTED:      "email.otp_requested",
+  EMAIL_OTP_SIGNED_IN:      "email.otp_signed_in",
+  EMAIL_OTP_FAILED:         "email.otp_failed",
 } as const;
 
 export type ActivityEventTypeValue = (typeof ActivityEventType)[keyof typeof ActivityEventType];

@@ -28,6 +28,11 @@ export interface AccessState {
   reachable: boolean;
 }
 
+export interface EmailCodeState {
+  status: number;
+  body: object;
+}
+
 export class FakeApiServer {
   public exchange: ExchangeState = {
     status: 200,
@@ -38,11 +43,26 @@ export class FakeApiServer {
     body: { allowed: true },
     reachable: true,
   };
+  public emailCodeRequest: EmailCodeState = {
+    status: 200,
+    body: { ok: true },
+  };
+  public emailCodeVerify: EmailCodeState = {
+    status: 200,
+    body: { email: 'alice@example.com', ok: true },
+  };
+  public emailAccess: AccessState = {
+    status: 200,
+    body: { allowed: true },
+    reachable: true,
+  };
   public usedCodes = new Set<string>();
   public receivedExchangeToken: string | null = null;
   public receivedExchangeState: string | null = null;
   public receivedAccessToken: string | null = null;
   public accessCallCount = 0;
+  public receivedEmailRequestBody: { email?: string; client_ip?: string } | null = null;
+  public receivedEmailVerifyBody: { email?: string; code?: string } | null = null;
 
   private server: http.Server;
   public port = 0;
@@ -92,6 +112,34 @@ export class FakeApiServer {
         return;
       }
 
+      if (req.method === 'POST' && url.pathname === '/v1/proxy/email-codes/request') {
+        try {
+          this.receivedEmailRequestBody = JSON.parse(body) as { email?: string; client_ip?: string };
+        } catch { /* */ }
+        res.writeHead(this.emailCodeRequest.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(this.emailCodeRequest.body));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/proxy/email-codes/verify') {
+        try {
+          this.receivedEmailVerifyBody = JSON.parse(body) as { email?: string; code?: string };
+        } catch { /* */ }
+        res.writeHead(this.emailCodeVerify.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(this.emailCodeVerify.body));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/proxy/email-access') {
+        if (!this.emailAccess.reachable) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(this.emailAccess.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(this.emailAccess.body));
+        return;
+      }
+
       res.writeHead(404);
       res.end('not found');
     });
@@ -118,11 +166,16 @@ export class FakeApiServer {
       body: { user_id: 'user-abc', email: 'alice@example.com' },
     };
     this.accessState = { status: 200, body: { allowed: true }, reachable: true };
+    this.emailCodeRequest = { status: 200, body: { ok: true } };
+    this.emailCodeVerify = { status: 200, body: { email: 'alice@example.com', ok: true } };
+    this.emailAccess = { status: 200, body: { allowed: true }, reachable: true };
     this.usedCodes = new Set();
     this.receivedExchangeToken = null;
     this.receivedExchangeState = null;
     this.receivedAccessToken = null;
     this.accessCallCount = 0;
+    this.receivedEmailRequestBody = null;
+    this.receivedEmailVerifyBody = null;
   }
 }
 

@@ -11959,17 +11959,17 @@ async function main(): Promise<void> {
           fail(`AR-T1: failed to insert event type "${evType}"`, String(e));
         }
       }
-      insertedCount === 41
-        ? ok("AR-T1: all 41 event types inserted into activity_events")
-        : fail(`AR-T1: expected 41 insertable event types, got ${insertedCount}`);
+      insertedCount === 44
+        ? ok("AR-T1: all 44 event types inserted into activity_events")
+        : fail(`AR-T1: expected 44 insertable event types, got ${insertedCount}`);
 
       const { rows: countRows } = await pool.query<{ n: string }>(
         "SELECT COUNT(*) AS n FROM activity_events",
       );
       const n = parseInt(countRows[0].n, 10);
-      n === 41
-        ? ok("AR-T1: activity_events has exactly 41 rows after seeding")
-        : fail(`AR-T1: expected 41 rows, got ${n}`);
+      n === 44
+        ? ok("AR-T1: activity_events has exactly 44 rows after seeding")
+        : fail(`AR-T1: expected 44 rows, got ${n}`);
     }
 
     // ── T2: Secrets never stored in any activity_events column ────────────────
@@ -23072,6 +23072,7 @@ async function main(): Promise<void> {
           API_PUBLIC_URL: `https://api.test:${tgPort}`,
           WEB_URL: "https://app.test",
           LOG_INGEST_TOKEN: rlToken,
+          EMAIL_OTP_SECRET: "tg-otp-secret-for-prod-startup-test",
           // Override is set — but testOverride() must ignore it without SSC_TEST=1
           RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE: "100",
         };
@@ -23249,6 +23250,7 @@ async function main(): Promise<void> {
               API_PUBLIC_URL: `https://api.test:${tgmPort}`,
               WEB_URL: "https://app.test",
               LOG_INGEST_TOKEN: rlToken,
+              EMAIL_OTP_SECRET: "tg-otp-secret-for-prod-startup-test",
               RUNTIME_LOG_STREAM_MAX_CONCURRENT_OVERRIDE: "100",
             };
             delete tgmEnv["SSC_TEST"];
@@ -23340,6 +23342,465 @@ async function main(): Promise<void> {
 
     // Clean up ingest token after all RL tests
     await request("POST", "/test/set-log-ingest-token", { body: { token: null } });
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // EC: Email OTP sign-in — /email-codes/request, /email-codes/verify, /email-access
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    section("EC: Email OTP sign-in");
+
+    const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+
+    // Create a test user, org + app for email OTP tests
+    const ecUser = await pool.query<{ id: string }>(
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) RETURNING id",
+      ["clerk_user_ec_test", "ec-owner@example.com"],
+    );
+    const ecUserId = ecUser.rows[0].id;
+    const ecOrg = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,$2,$3) RETURNING id",
+      ["clerk_org_ec_test", "EC Test Org", "ec-test-org"],
+    );
+    const ecOrgId = ecOrg.rows[0].id;
+    const ecApp = await pool.query<{ id: string }>(
+      `INSERT INTO apps (org_id, name, slug, owner_id, subdomain, source_type)
+       VALUES ($1, $2, $3, $4, 'https://ec-test.fly.dev', 'zip') RETURNING id`,
+      [ecOrgId, "EC Test App", `ec-app-${Date.now()}`, ecUserId],
+    );
+    const ecAppId = ecApp.rows[0].id;
+    const ecToken = await issueProxyToken(ecAppId);
+    const ecHeaders = { Authorization: `Bearer ${ecToken}` };
+
+    const EC_EMAIL = "ec-viewer@example.com";
+    const EC_EMAIL_OTHER = "ec-other@example.com";
+
+    // Helper: get HMAC hash of a code using the test secret via the test endpoint
+    const getOtpHash = async (code: string): Promise<string> => {
+      const r = await request("POST", "/test/get-otp-hash", { body: { code } });
+      if (r.status !== 200) throw new Error(`getOtpHash failed: ${r.status} ${JSON.stringify(r.body)}`);
+      return (r.body as { hash: string }).hash;
+    };
+
+    // Insert pending_access row for EC_EMAIL
+    await pool.query(
+      "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+      [ecAppId, EC_EMAIL],
+    );
+
+    // ── EC-1: request code for valid email (on pending_access) → 200 ──────────
+    {
+      const r = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_EMAIL },
+        headers: ecHeaders,
+      });
+      r.status === 200
+        ? ok("EC-1: code requested for listed email → 200")
+        : fail("EC-1: expected 200", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-2: request code for email NOT on list → 403 ───────────────────────
+    {
+      const r = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: "unknown@example.com" },
+        headers: ecHeaders,
+      });
+      r.status === 403 && (r.body as any).error === "not_on_access_list"
+        ? ok("EC-2: unlisted email → 403 not_on_access_list")
+        : fail("EC-2: expected 403 not_on_access_list", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-3: request code 6 times in 1 hour → 6th returns 429 ───────────────
+    {
+      // Already sent 1 request in EC-1; send 4 more (total 5 — at the limit)
+      for (let i = 0; i < 4; i++) {
+        await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_EMAIL_OTHER },
+          headers: ecHeaders,
+        });
+        // Insert pending_access for EC_EMAIL_OTHER so it doesn't 403
+        await pool.query(
+          "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+          [ecAppId, EC_EMAIL_OTHER],
+        );
+      }
+      // We used EC_EMAIL_OTHER which had 0 requests; now send 5+1
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL_OTHER]);
+      await pool.query(
+        "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+        [ecAppId, EC_EMAIL_OTHER],
+      );
+      // Send exactly 5 to reach the limit
+      for (let i = 0; i < 5; i++) {
+        await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_EMAIL_OTHER },
+          headers: ecHeaders,
+        });
+      }
+      // 6th request should be 429
+      const r6 = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_EMAIL_OTHER },
+        headers: ecHeaders,
+      });
+      r6.status === 429
+        ? ok("EC-3: 6th OTP request within 1 hour → 429")
+        : fail("EC-3: expected 429 on 6th request", `got ${r6.status} ${JSON.stringify(r6.body)}`);
+    }
+
+    // ── EC-4: verify correct code → 200 { email, ok:true } ───────────────────
+    {
+      // Insert a fresh OTP row for EC_EMAIL with a known HMAC hash (code "111111")
+      const knownCode = "111111";
+      const knownHash = await getOtpHash(knownCode);
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at)
+         VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')`,
+        [ecAppId, EC_EMAIL, knownHash],
+      );
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: knownCode },
+        headers: ecHeaders,
+      });
+      r.status === 200 && (r.body as any).ok === true && (r.body as any).email === EC_EMAIL
+        ? ok("EC-4: correct code → 200 { email, ok:true }")
+        : fail("EC-4: expected 200 with email+ok", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-5: verify wrong code → 400 invalid_code ────────────────────────────
+    {
+      const hash = await getOtpHash("222222");
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at)
+         VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')`,
+        [ecAppId, EC_EMAIL, hash],
+      );
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: "999999" },
+        headers: ecHeaders,
+      });
+      r.status === 400 && (r.body as any).error === "invalid_code"
+        ? ok("EC-5: wrong code → 400 invalid_code")
+        : fail("EC-5: expected 400 invalid_code", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-6: verify after 5 wrong attempts → 429 max_attempts ───────────────
+    {
+      const hash = await getOtpHash("333333");
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at, attempts)
+         VALUES ($1, $2, $3, now() + INTERVAL '10 minutes', 5)`,
+        [ecAppId, EC_EMAIL, hash],
+      );
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: "333333" },
+        headers: ecHeaders,
+      });
+      r.status === 429 && (r.body as any).error === "max_attempts"
+        ? ok("EC-6: 5 prior attempts → 429 max_attempts")
+        : fail("EC-6: expected 429 max_attempts", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-7: verify expired code → 400 expired ───────────────────────────────
+    {
+      const hash = await getOtpHash("444444");
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at)
+         VALUES ($1, $2, $3, now() - INTERVAL '1 second')`,
+        [ecAppId, EC_EMAIL, hash],
+      );
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: "444444" },
+        headers: ecHeaders,
+      });
+      r.status === 400 && (r.body as any).error === "expired"
+        ? ok("EC-7: expired OTP → 400 expired")
+        : fail("EC-7: expected 400 expired", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-8: email-access check for email on pending_access → allowed:true ──
+    {
+      const r = await request("GET", `/v1/proxy/email-access?email=${encodeURIComponent(EC_EMAIL)}`, {
+        headers: ecHeaders,
+      });
+      r.status === 200 && (r.body as any).allowed === true
+        ? ok("EC-8: listed email → email-access allowed:true")
+        : fail("EC-8: expected allowed:true", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-9: email-access check for email NOT on list → allowed:false ────────
+    {
+      const r = await request("GET", `/v1/proxy/email-access?email=${encodeURIComponent("not-listed@example.com")}`, {
+        headers: ecHeaders,
+      });
+      r.status === 200 && (r.body as any).allowed === false
+        ? ok("EC-9: unlisted email → email-access allowed:false")
+        : fail("EC-9: expected allowed:false", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-10: second code request invalidates old code ───────────────────────
+    {
+      // Seed a known code for the email
+      const oldHash = await getOtpHash("777777");
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at)
+         VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')`,
+        [ecAppId, EC_EMAIL, oldHash],
+      );
+      // Request a new code — this should mark the old row consumed
+      await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_EMAIL },
+        headers: ecHeaders,
+      });
+      // The old code should now be rejected
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: "777777" },
+        headers: ecHeaders,
+      });
+      r.status === 400 && (r.body as any).error === "invalid_code"
+        ? ok("EC-10: second request invalidates older code → 400 invalid_code")
+        : fail("EC-10: old code should be invalid_code after re-request", `got ${r.status} ${JSON.stringify(r.body)}`);
+      // Clean up the new OTP row left by the request
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+    }
+
+    // ── EC-11: mixed-case email is normalised ─────────────────────────────────
+    {
+      const mixedEmail = "EC-Viewer@Example.COM";
+      // Request with mixed-case — should map to EC_EMAIL on pending_access
+      const rReq = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: mixedEmail },
+        headers: ecHeaders,
+      });
+      if (rReq.status !== 200) {
+        fail("EC-11: request with mixed-case email should return 200", `got ${rReq.status} ${JSON.stringify(rReq.body)}`);
+      } else {
+        // Get the hash for a fresh verify cycle
+        const { rows: otpRows } = await pool.query<{ code_hash: string }>(
+          "SELECT code_hash FROM email_otps WHERE app_id = $1 AND email = $2 AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1",
+          [ecAppId, EC_EMAIL],
+        );
+        // We can't verify (hash uses HMAC on the generated random code), but confirm
+        // the row was stored under the lowercase email (not mixed-case)
+        const { rows: storedRows } = await pool.query<{ email: string }>(
+          "SELECT email FROM email_otps WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
+          [ecAppId],
+        );
+        storedRows[0]?.email === EC_EMAIL
+          ? ok("EC-11: mixed-case email normalised to lowercase in DB row")
+          : fail("EC-11: expected email stored as lowercase", `got "${storedRows[0]?.email}"`);
+        await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      }
+    }
+
+    // ── EC-12a: IP rate limit uses body.client_ip — two IPs have separate limits
+    {
+      // Use a dedicated email to avoid interference from email+app rate limit
+      const EC_IP_EMAIL_A = "ec-ip-rl-a@example.com";
+      await pool.query(
+        "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+        [ecAppId, EC_IP_EMAIL_A],
+      );
+      // Clear any old OTP rows that could inflate the per-email+app count
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_A]);
+      await request("POST", "/test/reset-ip-otp-map", {});
+      // Send 10 requests from IP A — all under the IP limit (max 10)
+      for (let i = 0; i < 10; i++) {
+        await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_IP_EMAIL_A, client_ip: "203.0.113.1" },
+          headers: ecHeaders,
+        });
+        // Keep email+app count below 5 by deleting rows between requests
+        await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_A]);
+      }
+      // 11th from IP A → 429 (IP limit hit)
+      const rA11 = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_IP_EMAIL_A, client_ip: "203.0.113.1" },
+        headers: ecHeaders,
+      });
+      // 1st from IP B on same email — different IP bucket so not IP-429
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_A]);
+      const rB1 = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_IP_EMAIL_A, client_ip: "203.0.113.2" },
+        headers: ecHeaders,
+      });
+      await request("POST", "/test/reset-ip-otp-map", {});
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_A]);
+      rA11.status === 429 && rB1.status !== 429
+        ? ok("EC-12a: two IPs have separate rate limit buckets")
+        : fail("EC-12a: IP-based RL not per-IP", `IP-A 11th=${rA11.status}, IP-B 1st=${rB1.status}`);
+    }
+
+    // ── EC-12b: spoofed x-forwarded-for in body is not used (body.client_ip is)
+    {
+      const EC_IP_EMAIL_B = "ec-ip-rl-b@example.com";
+      await pool.query(
+        "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+        [ecAppId, EC_IP_EMAIL_B],
+      );
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_B]);
+      await request("POST", "/test/reset-ip-otp-map", {});
+      // Exhaust IP "198.51.100.1"
+      for (let i = 0; i < 10; i++) {
+        await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_IP_EMAIL_B, client_ip: "198.51.100.1" },
+          headers: ecHeaders,
+        });
+        await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_B]);
+      }
+      // 11th from "198.51.100.1" → 429
+      const rExhausted = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_IP_EMAIL_B, client_ip: "198.51.100.1" },
+        headers: ecHeaders,
+      });
+      // Different IP "198.51.100.2" → not 429 from IP limit
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_B]);
+      const rDiff = await request("POST", "/v1/proxy/email-codes/request", {
+        body: { email: EC_IP_EMAIL_B, client_ip: "198.51.100.2" },
+        headers: ecHeaders,
+      });
+      await request("POST", "/test/reset-ip-otp-map", {});
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_B]);
+      rExhausted.status === 429 && rDiff.status !== 429
+        ? ok("EC-12b: rate limit key is body.client_ip, different IPs are independent")
+        : fail("EC-12b: expected exhausted IP=429, different IP=not-429", `exhausted=${rExhausted.status}, diff=${rDiff.status}`);
+    }
+
+    // Helper: restart test server for EC mutations
+    const { execSync: ecExecSync, spawn: ecSpawn } = require("child_process") as typeof import("child_process");
+    const ecKillPort4099 = () => {
+      try {
+        ecExecSync(
+          `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+          ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+          { shell: "/bin/bash" },
+        );
+      } catch {}
+    };
+    const ecStartServer = () => {
+      const child = ecSpawn(
+        "npx",
+        ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+        {
+          cwd: path.resolve(__dirname, ".."),
+          env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+          stdio: "ignore",
+          detached: true,
+        },
+      );
+      child.unref();
+    };
+
+    // ── EC-M1: mutation — remove pending_access check → unlisted email gets OTP
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/proxy.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const src = fs.readFileSync(targetPath, "utf8");
+        // Remove the NOT on access list guard by inverting the condition
+        const mutated_src = src.replace(
+          "if (!accessRows[0]) {\n      res.status(403).json({ error: \"not_on_access_list\" });\n      return;\n    }",
+          "if (false && !accessRows[0]) {\n      res.status(403).json({ error: \"not_on_access_list\" });\n      return;\n    }",
+        );
+        if (mutated_src === src) {
+          fail("EC-M1: could not apply mutation (pattern not found)");
+        } else {
+          fs.writeFileSync(bakPath, src);
+          fs.writeFileSync(targetPath, mutated_src);
+          mutated = true;
+
+          ecKillPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          ecStartServer();
+          await waitForServer(60);
+
+          const r = await request("POST", "/v1/proxy/email-codes/request", {
+            body: { email: "definitely-not-listed@example.com" },
+            headers: ecHeaders,
+          });
+          r.status !== 403
+            ? ok("EC-M1 (.bak): mutation removes access guard → unlisted email gets OTP")
+            : fail("EC-M1 (.bak): mutation did not kill EC-2 (still 403)");
+        }
+      } finally {
+        ecKillPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        ecStartServer();
+        await waitForServer(60);
+        // Re-seed pending_access in case it was consumed during mutation
+        await pool.query(
+          "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+          [ecAppId, EC_EMAIL],
+        );
+      }
+    }
+
+    // ── EC-M2: mutation — remove attempt check → exhausted OTP still verifiable
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/proxy.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+      try {
+        const src = fs.readFileSync(targetPath, "utf8");
+        const mutated_src = src.replace(
+          "if (row.attempts >= 5) {\n        await client.query(\"ROLLBACK\");\n        res.status(429).json({ error: \"max_attempts\" });\n        return;\n      }",
+          "if (false && row.attempts >= 5) {\n        await client.query(\"ROLLBACK\");\n        res.status(429).json({ error: \"max_attempts\" });\n        return;\n      }",
+        );
+        if (mutated_src === src) {
+          fail("EC-M2: could not apply mutation (pattern not found)");
+        } else {
+          fs.writeFileSync(bakPath, src);
+          fs.writeFileSync(targetPath, mutated_src);
+          mutated = true;
+
+          ecKillPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          ecStartServer();
+          await waitForServer(60);
+
+          // Insert a row with 5 attempts and correct code
+          const code = "555555";
+          const hash = await getOtpHash(code);
+          await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+          await pool.query(
+            `INSERT INTO email_otps (app_id, email, code_hash, expires_at, attempts)
+             VALUES ($1, $2, $3, now() + INTERVAL '10 minutes', 5)`,
+            [ecAppId, EC_EMAIL, hash],
+          );
+          const r = await request("POST", "/v1/proxy/email-codes/verify", {
+            body: { email: EC_EMAIL, code },
+            headers: ecHeaders,
+          });
+          r.status !== 429
+            ? ok("EC-M2 (.bak): mutation removes attempt guard → exhausted OTP returns non-429")
+            : fail("EC-M2 (.bak): mutation did not kill EC-6 (still 429)");
+        }
+      } finally {
+        ecKillPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        ecStartServer();
+        await waitForServer(60);
+      }
+    }
+
+    // Clean up EC test data
+    await pool.query("DELETE FROM email_otps WHERE app_id = $1", [ecAppId]);
+    await pool.query("DELETE FROM pending_access WHERE app_id = $1", [ecAppId]);
+    await pool.query("DELETE FROM apps WHERE id = $1", [ecAppId]);
+    await pool.query("DELETE FROM orgs WHERE id = $1", [ecOrgId]);
   }
 
   // ════════════════════════════════════════════════════════════════════════════

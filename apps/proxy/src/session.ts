@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 export interface Session {
-  userId: string;
+  userId: string | null;  // null for email-verified sessions (no Utir account)
   email: string;
   expiresAt: number;
 }
@@ -16,16 +16,17 @@ export class SessionStore {
     if (this.timer.unref) this.timer.unref();
   }
 
-  create(userId: string, email: string): string {
+  create(userId: string | null, email: string, ttlOverride?: number): string {
     const id = randomBytes(32)
       .toString('base64')
       .replace(/\+/g, '-')
       .replace(/\//g, '_')
       .replace(/=/g, '');
+    const ttl = ttlOverride ?? this.ttlSeconds;
     this.sessions.set(id, {
       userId,
       email,
-      expiresAt: Date.now() + this.ttlSeconds * 1000,
+      expiresAt: Date.now() + ttl * 1000,
     });
     return id;
   }
