@@ -102,11 +102,14 @@ export const EVENT_META: Record<string, EventMeta> = {
   'env.set':                   { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} set ${String(e.metadata.name ?? 'a variable')} on ${appName(e)}` },
   'env.unset':                 { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} removed ${String(e.metadata.name ?? 'a variable')} from ${appName(e)}` },
   'user.account_deleted':      { chip: 'People',   label: 'People',      sentence: e => `${actor(e)} deleted their account` },
+  'email.otp_requested':       { chip: 'Visits',   label: 'Email code',  sentence: e => `Sign-in code requested for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
+  'email.otp_signed_in':       { chip: 'Visits',   label: 'Email sign-in', sentence: e => `${String(e.metadata.email ?? 'someone')} signed in to ${appName(e)} via email code` },
+  'email.otp_failed':          { chip: 'Refused',  label: 'Email failed', labelColor: '--orange', labelWeight: 500, sentence: e => `Wrong email code for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
 };
 
 export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
-  'Visits':   ['app.visit'],
-  'Refused':  ['access.refused'],
+  'Visits':   ['app.visit', 'email.otp_requested', 'email.otp_signed_in'],
+  'Refused':  ['access.refused', 'email.otp_failed'],
   'Deploys':  ['deploy.started', 'deploy.succeeded', 'deploy.failed'],
   'Sharing':  ['access.granted', 'access.revoked', 'access.pending_claimed', 'email.invite_queued', 'email.invite_sent', 'email.invite_failed'],
   'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted'],

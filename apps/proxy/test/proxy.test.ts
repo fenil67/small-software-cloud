@@ -150,14 +150,14 @@ describe('health', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('unauthenticated', () => {
-  it('HTML GET redirects to login URL with app= and encoded return=', async () => {
+  it('HTML GET redirects to /__ssc/login with return= and state=', async () => {
     const res = await httpRequest({
       url: `${proxyUrl}/some/path?q=1`,
       headers: { Accept: 'text/html,application/xhtml+xml' },
     });
     assert.equal(res.status, 302);
     const loc = res.headers.location ?? '';
-    assert.ok(loc.includes(`app=${encodeURIComponent(APP_ID)}`), `location: ${loc}`);
+    assert.ok(loc.startsWith('/__ssc/login'), `location should be /__ssc/login: ${loc}`);
     assert.ok(loc.includes('return='), `location missing return: ${loc}`);
     assert.ok(loc.includes(encodeURIComponent('/some/path?q=1')), `location: ${loc}`);
     assert.equal(res.headers['x-ssc-proxy'], '1');
@@ -685,7 +685,7 @@ describe('CSRF state parameter', () => {
     assert.ok(stateCookie.includes('HttpOnly'), 'missing HttpOnly');
     assert.ok(stateCookie.includes('Secure'), 'missing Secure');
     assert.ok(stateCookie.includes('SameSite=Lax'), 'missing SameSite=Lax');
-    assert.ok(stateCookie.includes('Max-Age=600'), 'missing Max-Age=600');
+    assert.ok(stateCookie.includes('Max-Age=1800'), 'missing Max-Age=1800');
     assert.ok(!stateCookie.includes('Domain='), 'should not set Domain');
 
     const loc = res.headers.location ?? '';
@@ -994,6 +994,276 @@ describe('logging prefix', () => {
       extract(loggerSrc, 'logger.ts'),
       extract(ingestSrc, 'logIngest.ts'),
       'PROXY_LOG_PREFIX mismatch between logger.ts and logIngest.ts',
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 17. Email OTP sign-in flow
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('email OTP sign-in', () => {
+  /** Helper: get the __ssc_state cookie + state value from an unauthenticated redirect. */
+  async function getLoginStatePair(): Promise<{ state: string; cookie: string }> {
+    const res = await httpRequest({
+      url: `${proxyUrl}/need-login`,
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(res.status, 302, 'expected redirect to login');
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const header = setCookies.find((c) => c.startsWith('__ssc_state='))!;
+    const cookie = header.split(';')[0].replace('__ssc_state=', '');
+    const loc = res.headers.location ?? '';
+    const state = new URL(loc, 'http://localhost').searchParams.get('state') ?? cookie;
+    return { state, cookie };
+  }
+
+  it('GET /__ssc/login renders HTML with Utir SSO link and email form', async () => {
+    const { state, cookie } = await getLoginStatePair();
+    const res = await httpRequest({
+      url: `${proxyUrl}/__ssc/login?return=%2F&state=${encodeURIComponent(state)}`,
+      headers: { Cookie: `__ssc_state=${cookie}`, Accept: 'text/html' },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('Sign in with Utir account'), 'missing Utir SSO link');
+    assert.ok(res.body.includes('Get a sign-in code'), 'missing email form button');
+    assert.ok(res.body.includes('/__ssc/login'), 'email form action missing');
+    assert.equal(res.headers['x-ssc-proxy'], '1');
+  });
+
+  it('POST /__ssc/login with valid email → 200 verify form + sets __ssc_verify_csrf cookie', async () => {
+    fakeApi.reset();
+    const { state, cookie } = await getLoginStatePair();
+    const body = `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`;
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body,
+    });
+    assert.equal(res.status, 200, `expected 200 but got ${res.status}: ${res.body.slice(0, 200)}`);
+    assert.ok(res.body.includes('/__ssc/verify'), 'verify form action missing');
+    assert.ok(res.body.includes('code'), 'code input missing');
+    // __ssc_verify_csrf cookie must be set
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const csrfCookie = setCookies.find((c) => c.startsWith('__ssc_verify_csrf='));
+    assert.ok(csrfCookie, '__ssc_verify_csrf cookie missing');
+    assert.ok(csrfCookie!.includes('SameSite=Strict'), 'SameSite=Strict missing on verify CSRF cookie');
+    assert.ok(csrfCookie!.includes('HttpOnly'), 'HttpOnly missing on verify CSRF cookie');
+  });
+
+  it('POST /__ssc/login with wrong state → 401', async () => {
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_state=correctstate',
+      },
+      body: 'email=alice%40example.com&state=wrongstate&return=%2F',
+    });
+    assert.equal(res.status, 401);
+  });
+
+  it('POST /__ssc/login when API returns 403 (not on list) → error page', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeRequest = { status: 403, body: { error: 'not_on_access_list' } };
+    const { state, cookie } = await getLoginStatePair();
+    const body = `email=nobody%40example.com&state=${encodeURIComponent(state)}&return=%2F`;
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body,
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('not on the access list'), `expected access-list message, got: ${res.body.slice(0, 200)}`);
+  });
+
+  it('POST /__ssc/verify with correct code → creates session and redirects', async () => {
+    fakeApi.reset();
+    // Set up email verify to succeed
+    fakeApi.emailCodeVerify = { status: 200, body: { email: 'alice@example.com', ok: true } };
+    // Also set email access check to allowed
+    fakeApi.emailAccess = { status: 200, body: { allowed: true }, reachable: true };
+
+    // Get a verify CSRF token via a successful login POST
+    const { state, cookie } = await getLoginStatePair();
+    const loginBody = `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2Fdash`;
+    const loginRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body: loginBody,
+    });
+    const setCookiesLogin = [loginRes.headers['set-cookie'] ?? []].flat();
+    const csrfCookieHeader = setCookiesLogin.find((c) => c.startsWith('__ssc_verify_csrf='))!;
+    const csrfToken = csrfCookieHeader.split(';')[0].replace('__ssc_verify_csrf=', '');
+    // Extract csrf value from the form (it's a hidden field in the HTML)
+    const csrfMatch = loginRes.body.match(/name="csrf" value="([^"]+)"/);
+    assert.ok(csrfMatch, 'csrf hidden field missing from verify page');
+    const csrfFormValue = csrfMatch![1];
+
+    // Submit the verify form
+    const verifyBody = `email=alice%40example.com&code=123456&csrf=${encodeURIComponent(csrfFormValue)}&return=%2Fdash`;
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_verify_csrf=${csrfToken}`,
+      },
+      body: verifyBody,
+    });
+    assert.equal(verifyRes.status, 302, `expected redirect, got ${verifyRes.status}: ${verifyRes.body.slice(0, 200)}`);
+    assert.equal(verifyRes.headers.location, '/dash');
+    // Session cookie set
+    const setCookiesVerify = [verifyRes.headers['set-cookie'] ?? []].flat();
+    const sessionCookie = setCookiesVerify.find((c) => c.startsWith('__ssc_session='));
+    assert.ok(sessionCookie, '__ssc_session cookie missing after email verify');
+    assert.ok(sessionCookie!.includes('Max-Age=2592000'), '30-day TTL missing');
+    // verify CSRF cookie expired
+    const expiredCsrf = setCookiesVerify.find((c) => c.startsWith('__ssc_verify_csrf=') && c.includes('Max-Age=0'));
+    assert.ok(expiredCsrf, '__ssc_verify_csrf should be expired after verify');
+  });
+
+  it('POST /__ssc/verify with wrong CSRF → 401', async () => {
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_verify_csrf=correcttoken',
+      },
+      body: 'email=alice%40example.com&code=123456&csrf=wrongtoken&return=%2F',
+    });
+    assert.equal(res.status, 401);
+  });
+
+  it('POST /__ssc/verify with wrong code (API 400) → re-renders verify form', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeVerify = { status: 400, body: { error: 'invalid_code' } };
+
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_verify_csrf=csrftoken123',
+      },
+      body: 'email=alice%40example.com&code=000000&csrf=csrftoken123&return=%2F',
+    });
+    assert.equal(verifyRes.status, 200, `expected 200, got ${verifyRes.status}`);
+    assert.ok(verifyRes.body.includes('/__ssc/verify'), 'verify form should be re-rendered');
+    // A new __ssc_verify_csrf cookie should be set so they can try again
+    const setCookies = [verifyRes.headers['set-cookie'] ?? []].flat();
+    const newCsrf = setCookies.find((c) => c.startsWith('__ssc_verify_csrf=') && !c.includes('Max-Age=0'));
+    assert.ok(newCsrf, 'a new verify CSRF cookie should be set for retry');
+  });
+
+  it('email session forwards x-ssc-user-email but not x-ssc-user-id', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeVerify = { status: 200, body: { email: 'alice@example.com', ok: true } };
+    fakeApi.emailAccess = { status: 200, body: { allowed: true }, reachable: true };
+
+    // Get a session via email verify
+    const { state, cookie } = await getLoginStatePair();
+    const loginRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body: `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    const setCL = [loginRes.headers['set-cookie'] ?? []].flat();
+    const csrfH = setCL.find((c) => c.startsWith('__ssc_verify_csrf='))!;
+    const csrfToken = csrfH.split(';')[0].replace('__ssc_verify_csrf=', '');
+    const csrfMatch = loginRes.body.match(/name="csrf" value="([^"]+)"/);
+    const csrfFormValue = csrfMatch![1];
+
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_verify_csrf=${csrfToken}`,
+      },
+      body: `email=alice%40example.com&code=123456&csrf=${encodeURIComponent(csrfFormValue)}&return=%2F`,
+    });
+    const setCV = [verifyRes.headers['set-cookie'] ?? []].flat();
+    const sessionCookieH = setCV.find((c) => c.startsWith('__ssc_session='))!;
+    const sid = sessionCookieH.split(';')[0].replace('__ssc_session=', '');
+
+    // Now make a request with the email session
+    const echoRes = await httpRequest({
+      url: `${proxyUrl}/echo`,
+      headers: { Cookie: `__ssc_session=${sid}` },
+    });
+    assert.equal(echoRes.status, 200);
+    const body = JSON.parse(echoRes.body) as { headers: Record<string, string> };
+    assert.equal(body.headers['x-ssc-user-email'], 'alice@example.com', 'email header missing');
+    assert.ok(!body.headers['x-ssc-user-id'], 'x-ssc-user-id should be absent for email sessions');
+  });
+
+  it('Fly-Client-IP header is forwarded as client_ip to the API', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
+
+    const { state, cookie } = await getLoginStatePair();
+    await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+        'Fly-Client-IP': '203.0.113.42',
+      },
+      body: `email=test%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    assert.equal(
+      fakeApi.receivedEmailRequestBody?.client_ip,
+      '203.0.113.42',
+      'Fly-Client-IP should be forwarded as client_ip',
+    );
+  });
+
+  it('x-forwarded-for is NOT used as client_ip (Fly-Client-IP takes precedence, falls back to socket)', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
+
+    const { state, cookie } = await getLoginStatePair();
+    await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+        'x-forwarded-for': '198.51.100.99',
+        // No Fly-Client-IP header — should fall back to socket address (127.0.0.1)
+      },
+      body: `email=test%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    assert.notEqual(
+      fakeApi.receivedEmailRequestBody?.client_ip,
+      '198.51.100.99',
+      'x-forwarded-for must not be used as client_ip',
+    );
+    // Socket address should be 127.0.0.1 in tests
+    assert.equal(
+      fakeApi.receivedEmailRequestBody?.client_ip,
+      '127.0.0.1',
+      'client_ip should fall back to socket address when no Fly-Client-IP',
     );
   });
 });

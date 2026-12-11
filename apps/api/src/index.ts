@@ -89,6 +89,15 @@ installProcessHandlers();
     process.exit(1);
   }
 
+  // EMAIL_OTP_SECRET is required for email OTP sign-in
+  if (!process.env.EMAIL_OTP_SECRET && process.env.SSC_TEST !== "1") {
+    console.error(
+      "[startup] FATAL: EMAIL_OTP_SECRET is required for email OTP sign-in. " +
+        "Generate with: openssl rand -hex 32",
+    );
+    process.exit(1);
+  }
+
 })();
 
 import { healthRouter } from "./routes/health";

@@ -14,6 +14,9 @@ import { asyncHandler } from "../lib/asyncHandler";
 import { resolveProxyToken } from "../lib/proxyCredentials";
 import { ensureUser } from "../lib/clerkSync";
 import { ActivityEventType, recordActivity, recordActivityInTx, shouldThrottleAccessRefused } from "../lib/activityLog";
+import { buildOtpEmail } from "../lib/email/otpEmail";
+import { getEmailSender } from "../lib/email/sender";
+import { safeErr } from "../lib/safeErr";
 
 export const proxyRouter = Router();
 
@@ -46,12 +49,55 @@ function safeReturnPath(raw: string | null | undefined): string {
   return raw; // return original URL-encoded form for use in Location/query params
 }
 
+/**
+ * Hash an OTP code with HMAC-SHA256 keyed by EMAIL_OTP_SECRET.
+ * Returns null and responds 503 if the secret is not configured.
+ */
+function hashOtpCode(code: string, res: Response): string | null {
+  const secret = process.env.EMAIL_OTP_SECRET;
+  if (!secret) {
+    res.status(503).json({ error: "service_unavailable", message: "Email OTP is not configured" });
+    return null;
+  }
+  return crypto.createHmac("sha256", secret).update(code).digest("hex");
+}
+
 /** Extract proxy-token app_id from Authorization header, or return null. */
 async function resolveProxyAuth(req: Request): Promise<string | null> {
   const h = req.headers.authorization;
   if (!h?.startsWith("Bearer ")) return null;
   const token = h.slice("Bearer ".length).trim();
   return resolveProxyToken(token);
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function isValidEmail(s: string): boolean {
+  return /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(s);
+}
+
+// ── Per-IP in-memory rate limit for OTP requests ──────────────────────────────
+// 10 requests per 5 minutes per IP (resets on window expiry)
+
+interface IpRlEntry { count: number; windowStart: number }
+const _ipOtpMap = new Map<string, IpRlEntry>();
+const _IP_OTP_MAX = 10;
+const _IP_OTP_WINDOW_MS = 5 * 60 * 1000;
+
+function checkIpOtpLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = _ipOtpMap.get(ip);
+  if (!entry || now - entry.windowStart > _IP_OTP_WINDOW_MS) {
+    _ipOtpMap.set(ip, { count: 1, windowStart: now });
+    return false; // not limited
+  }
+  entry.count++;
+  return entry.count > _IP_OTP_MAX;
+}
+
+/** Reset for tests only. */
+export function _resetIpOtpMapForTest(): void {
+  _ipOtpMap.clear();
 }
 
 // ── POST /codes ───────────────────────────────────────────────────────────────
@@ -384,6 +430,308 @@ proxyRouter.get(
            AND a.suspended_at IS NULL
        ) AS allowed`,
       [appId, userId],
+    );
+
+    res.status(200).json({ allowed: rows[0].allowed });
+  }),
+);
+
+// ── POST /email-codes/request ─────────────────────────────────────────────────
+// Proxy-token auth. Validates email is on pending_access, generates OTP, sends email.
+
+proxyRouter.post(
+  "/email-codes/request",
+  asyncHandler(async (req: Request, res: Response) => {
+    const appId = await resolveProxyAuth(req);
+    if (!appId) {
+      res.status(401).json({ error: "invalid_proxy_token" });
+      return;
+    }
+
+    const body = req.body as { email?: string; client_ip?: string };
+    const rawEmail = typeof body.email === "string" ? body.email.toLowerCase().trim() : "";
+    if (!rawEmail || !isValidEmail(rawEmail)) {
+      res.status(400).json({ error: "validation_error", message: "email is required and must be valid" });
+      return;
+    }
+
+    // Per-IP rate limit
+    const clientIp = typeof body.client_ip === "string" ? body.client_ip : "";
+    if (clientIp && checkIpOtpLimit(clientIp)) {
+      res.status(429).json({ error: "too_many_requests" });
+      return;
+    }
+
+    // App must exist, not be deleted, org not deleted, not suspended
+    const { rows: appRows } = await pool.query<{ suspended_at: Date | null }>(
+      `SELECT a.suspended_at
+       FROM apps a
+       JOIN orgs o ON o.id = a.org_id AND o.deleted_at IS NULL
+       WHERE a.id = $1 AND a.deleted_at IS NULL`,
+      [appId],
+    );
+    if (!appRows[0]) {
+      res.status(404).json({ error: "app_not_found" });
+      return;
+    }
+    if (appRows[0].suspended_at !== null) {
+      res.status(403).json({ error: "app_suspended" });
+      return;
+    }
+
+    // Email must be on pending_access or app_access (via users.email)
+    const { rows: accessRows } = await pool.query(
+      `SELECT 1
+       FROM pending_access
+       WHERE app_id = $1 AND email = $2
+       UNION ALL
+       SELECT 1
+       FROM app_access aa
+       JOIN users u ON u.id = aa.user_id
+       WHERE aa.app_id = $1 AND lower(trim(u.email)) = $2
+       LIMIT 1`,
+      [appId, rawEmail],
+    );
+    if (!accessRows[0]) {
+      res.status(403).json({ error: "not_on_access_list" });
+      return;
+    }
+
+    // Per-email+app rate limit: max 5 OTP requests per hour
+    const { rows: rlRows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*) AS cnt
+       FROM email_otps
+       WHERE app_id = $1 AND email = $2 AND created_at > now() - INTERVAL '1 hour'`,
+      [appId, rawEmail],
+    );
+    if (parseInt(rlRows[0].cnt, 10) >= 5) {
+      res.status(429).json({ error: "too_many_requests" });
+      return;
+    }
+
+    // Generate 6-digit OTP (never logged)
+    const codeNum = crypto.randomInt(0, 1_000_000);
+    const code = String(codeNum).padStart(6, "0");
+    const codeHash = hashOtpCode(code, res);
+    if (codeHash === null) return;
+
+    // Invalidate any older unconsumed codes for this app+email before inserting new one
+    await pool.query(
+      `UPDATE email_otps SET consumed_at = now()
+       WHERE app_id = $1 AND email = $2 AND consumed_at IS NULL`,
+      [appId, rawEmail],
+    );
+
+    await pool.query(
+      `INSERT INTO email_otps (app_id, email, code_hash, expires_at)
+       VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')`,
+      [appId, rawEmail, codeHash],
+    );
+
+    // Send email (fire and forget — do not reveal send failure to caller)
+    const sender = getEmailSender();
+    if (sender) {
+      // Fetch app name for the email subject
+      const { rows: nameRows } = await pool.query<{ name: string }>(
+        "SELECT name FROM apps WHERE id = $1",
+        [appId],
+      );
+      const appName = nameRows[0]?.name ?? "this app";
+      const { subject, html, text } = buildOtpEmail({ appName, code });
+      sender.send({
+        to: rawEmail,
+        subject,
+        html,
+        text,
+        idempotencyKey: `otp-${appId}-${rawEmail}-${Date.now()}`,
+      }).catch((err: unknown) => {
+        console.error(`[email-otp] send failed for app ${appId}: ${safeErr(err)}`);
+      });
+    }
+
+    recordActivity({
+      eventType: ActivityEventType.EMAIL_OTP_REQUESTED,
+      actorType: "system",
+      appId,
+      ip: clientIp || null,
+      metadata: { email: rawEmail },
+    });
+
+    res.status(200).json({ ok: true });
+  }),
+);
+
+// ── POST /email-codes/verify ──────────────────────────────────────────────────
+// Proxy-token auth. Verifies OTP code and returns {email, ok:true} on success.
+
+proxyRouter.post(
+  "/email-codes/verify",
+  asyncHandler(async (req: Request, res: Response) => {
+    const appId = await resolveProxyAuth(req);
+    if (!appId) {
+      res.status(401).json({ error: "invalid_proxy_token" });
+      return;
+    }
+
+    const body = req.body as { email?: string; code?: string; client_ip?: string };
+    const rawEmail = typeof body.email === "string" ? body.email.toLowerCase().trim() : "";
+    const rawCode = typeof body.code === "string" ? body.code.trim() : "";
+    const clientIp = typeof body.client_ip === "string" ? body.client_ip : "";
+
+    if (!rawEmail || !rawCode) {
+      res.status(400).json({ error: "invalid_code" });
+      return;
+    }
+
+    // App must still exist and not be suspended
+    const { rows: appRows } = await pool.query<{ suspended_at: Date | null }>(
+      `SELECT a.suspended_at
+       FROM apps a
+       JOIN orgs o ON o.id = a.org_id AND o.deleted_at IS NULL
+       WHERE a.id = $1 AND a.deleted_at IS NULL`,
+      [appId],
+    );
+    if (!appRows[0] || appRows[0].suspended_at !== null) {
+      res.status(403).json({ error: "app_not_accessible" });
+      return;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      // Find the latest unconsumed OTP for this app+email, lock for update
+      const { rows } = await client.query<{
+        id: string;
+        code_hash: string;
+        expires_at: Date;
+        attempts: number;
+        consumed_at: Date | null;
+      }>(
+        `SELECT id, code_hash, expires_at, attempts, consumed_at
+         FROM email_otps
+         WHERE app_id = $1 AND email = $2 AND consumed_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [appId, rawEmail],
+      );
+
+      const rollbackAndDeny = async (errorCode: string) => {
+        await client.query("ROLLBACK");
+        res.status(400).json({ error: errorCode });
+      };
+
+      const row = rows[0];
+      if (!row) { await rollbackAndDeny("invalid_code"); return; }
+      if (new Date() > new Date(row.expires_at)) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ error: "expired" });
+        return;
+      }
+      if (row.attempts >= 5) {
+        await client.query("ROLLBACK");
+        res.status(429).json({ error: "max_attempts" });
+        return;
+      }
+
+      const submittedHash = hashOtpCode(rawCode, res);
+      if (submittedHash === null) { await client.query("ROLLBACK").catch(() => {}); return; }
+      const a = Buffer.from(submittedHash, "hex");
+      const b = Buffer.from(row.code_hash, "hex");
+      const codeMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+      if (!codeMatch) {
+        await client.query(
+          "UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1",
+          [row.id],
+        );
+        await client.query("COMMIT");
+
+        recordActivity({
+          eventType: ActivityEventType.EMAIL_OTP_FAILED,
+          actorType: "system",
+          appId,
+          ip: clientIp || null,
+          metadata: { email: rawEmail, attempts: row.attempts + 1 },
+        });
+
+        // If now exhausted, return max_attempts
+        if (row.attempts + 1 >= 5) {
+          res.status(429).json({ error: "max_attempts" });
+        } else {
+          res.status(400).json({ error: "invalid_code" });
+        }
+        return;
+      }
+
+      // Mark consumed
+      await client.query(
+        "UPDATE email_otps SET consumed_at = now() WHERE id = $1",
+        [row.id],
+      );
+      await client.query("COMMIT");
+
+      recordActivity({
+        eventType: ActivityEventType.EMAIL_OTP_SIGNED_IN,
+        actorType: "system",
+        appId,
+        ip: clientIp || null,
+        metadata: { email: rawEmail },
+      });
+
+      res.status(200).json({ email: rawEmail, ok: true });
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }),
+);
+
+// ── GET /email-access ─────────────────────────────────────────────────────────
+// Proxy-token auth. Checks whether an email has access to this app.
+// Used by the proxy for sessions that have no Utir user_id.
+
+proxyRouter.get(
+  "/email-access",
+  asyncHandler(async (req: Request, res: Response) => {
+    const appId = await resolveProxyAuth(req);
+    if (!appId) {
+      res.status(401).json({ error: "invalid_proxy_token" });
+      return;
+    }
+
+    const email = req.query.email as string | undefined;
+    if (!email || !isValidEmail(email.toLowerCase().trim())) {
+      res.status(200).json({ allowed: false });
+      return;
+    }
+    const normalizedEmail = email.toLowerCase().trim();
+
+    const { rows } = await pool.query<{ allowed: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM pending_access pa
+         JOIN apps a ON a.id = pa.app_id
+         JOIN orgs o ON o.id = a.org_id AND o.deleted_at IS NULL
+         WHERE pa.app_id = $1
+           AND pa.email = $2
+           AND a.deleted_at IS NULL
+           AND a.suspended_at IS NULL
+         UNION ALL
+         SELECT 1
+         FROM app_access aa
+         JOIN users u ON u.id = aa.user_id
+         JOIN apps a ON a.id = aa.app_id
+         JOIN orgs o ON o.id = a.org_id AND o.deleted_at IS NULL
+         WHERE aa.app_id = $1
+           AND lower(trim(u.email)) = $2
+           AND a.deleted_at IS NULL
+           AND a.suspended_at IS NULL
+       ) AS allowed`,
+      [appId, normalizedEmail],
     );
 
     res.status(200).json({ allowed: rows[0].allowed });

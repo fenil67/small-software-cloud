@@ -40,6 +40,7 @@ function apiGet(
 
 export class AccessCache {
   private cache = new Map<string, CacheEntry>();
+  private emailCache = new Map<string, CacheEntry>();
   // Extra grace period when API is unreachable: 5 minutes beyond normal TTL
   private static readonly STALE_GRACE_MS = 5 * 60 * 1000;
 
@@ -105,7 +106,46 @@ export class AccessCache {
     return { allowed: false, deleteSession: true };
   }
 
+  async checkByEmail(email: string): Promise<AccessResult> {
+    const ttlMs = this.ttlSeconds * 1000;
+    const now = Date.now();
+    const cached = this.emailCache.get(email);
+
+    if (cached && now - cached.cachedAt < ttlMs) {
+      return { allowed: cached.allowed, deleteSession: !cached.allowed };
+    }
+
+    try {
+      const url = `${this.apiUrl}/v1/proxy/email-access?email=${encodeURIComponent(email)}`;
+      const result = await apiGet(url, this.token);
+
+      if (result.status === 200) {
+        let parsed: { allowed?: boolean } = {};
+        try { parsed = JSON.parse(result.body) as { allowed?: boolean }; } catch { /* */ }
+        if (parsed.allowed === true) {
+          this.emailCache.set(email, { allowed: true, cachedAt: now });
+          return { allowed: true, deleteSession: false };
+        }
+        this.emailCache.delete(email);
+        return { allowed: false, deleteSession: true };
+      }
+
+      if (result.status === 401 || result.status === 403 || result.status === 404) {
+        this.emailCache.delete(email);
+        return { allowed: false, deleteSession: true };
+      }
+
+      return this.unreachable(cached, now, ttlMs);
+    } catch {
+      return this.unreachable(cached, now, ttlMs);
+    }
+  }
+
   invalidate(userId: string): void {
     this.cache.delete(userId);
+  }
+
+  invalidateEmail(email: string): void {
+    this.emailCache.delete(email);
   }
 }

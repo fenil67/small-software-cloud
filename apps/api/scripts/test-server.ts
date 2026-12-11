@@ -26,6 +26,8 @@ process.env.CLERK_SECRET_KEY = "sk_test_fake";
 process.env.SSC_TEST = "1";
 // Fake Resend API key — enables email outbox in test mode
 process.env.RESEND_API_KEY = "re_test_fake";
+// EMAIL_OTP_SECRET — fixed test secret for HMAC-SHA256 OTP hashing
+process.env.EMAIL_OTP_SECRET = "test-otp-secret-for-unit-tests-00000000";
 // PLATFORM_ADMIN_CLERK_IDS: use env override if provided, otherwise default to
 // a single well-known test admin ID used by AF tests.
 if (!process.env.PLATFORM_ADMIN_CLERK_IDS) {
@@ -483,7 +485,7 @@ flyModule.destroyFlyApp = async (appName: string) => {
 // Must use require() here — import statements are hoisted before this body runs.
 const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
 const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
-const { proxyRouter } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
+const { proxyRouter, _resetIpOtpMapForTest } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
 const { apiKeysRouter } = require("../src/routes/apiKeys") as typeof import("../src/routes/apiKeys");
@@ -2105,6 +2107,26 @@ app.get("/test/drain-discord", (_req, res) => {
 app.post("/test/reset-metrics-outage-state", async (_req, res) => {
   watchdogModule._resetMetricsOutageStateForTest();
   res.json({ ok: true });
+});
+
+// POST /test/reset-ip-otp-map — clears in-memory per-IP OTP rate limit
+app.post("/test/reset-ip-otp-map", (_req, res) => {
+  _resetIpOtpMapForTest();
+  res.json({ ok: true });
+});
+
+// POST /test/get-otp-hash { code } — returns HMAC-SHA256 hash of an OTP code using the test secret
+// Allows EC tests to build known hashes without hardcoding the secret in multiple places.
+app.post("/test/get-otp-hash", (req, res) => {
+  const { createHmac } = require("crypto") as typeof import("crypto");
+  const { code } = req.body as { code?: string };
+  if (typeof code !== "string" || !code) {
+    res.status(400).json({ error: "code is required" });
+    return;
+  }
+  const secret = process.env.EMAIL_OTP_SECRET ?? "";
+  const hash = createHmac("sha256", secret).update(code).digest("hex");
+  res.json({ hash });
 });
 
 // GET /test/get-webhook-url — returns the actual ALERT_DISCORD_WEBHOOK_URL for log-leak assertions

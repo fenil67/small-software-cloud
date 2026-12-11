@@ -152,6 +152,11 @@ const EXPIRED_STATE_COOKIE =
   `__ssc_state=; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; ` +
   `Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 
+/** Expire the verify CSRF cookie immediately. */
+const EXPIRED_VERIFY_CSRF_COOKIE =
+  `__ssc_verify_csrf=; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; ` +
+  `Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+
 function proxyHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { 'X-SSC-Proxy': '1', ...extra };
 }
@@ -193,6 +198,157 @@ function send302(
   res.end();
 }
 
+// ── HTML utilities ────────────────────────────────────────────────────────────
+
+function escHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function maskEmail(email: string): string {
+  const at = email.indexOf('@');
+  if (at < 0) return email;
+  const local = email.slice(0, at);
+  const domain = email.slice(at);
+  if (local.length <= 1) return email;
+  return local[0] + '***' + domain;
+}
+
+/** Read the request body as a UTF-8 string (URL-encoded forms are small). */
+function readBodyAsText(req: http.IncomingMessage, maxBytes = 65536): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** Render the login page (GET /__ssc/login). */
+function renderLoginPage(returnVal: string, stateVal: string): string {
+  const eReturn = escHtml(returnVal);
+  const eState = escHtml(stateVal);
+  // Build the Utir SSO URL — same params as the old handleUnauth redirect
+  const utirUrl =
+    `${config.LOGIN_URL}?app=${encodeURIComponent(config.APP_ID)}` +
+    `&return=${encodeURIComponent(returnVal)}&state=${encodeURIComponent(stateVal)}`;
+  const eUtirUrl = escHtml(utirUrl);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sign in to access this app</title>
+  <style>
+    body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
+    .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
+    h1{font-size:18px;font-weight:600;margin:0 0 24px}
+    .btn{display:block;width:100%;padding:10px 16px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;text-align:center;text-decoration:none;box-sizing:border-box;line-height:1.5}
+    .btn-primary{background:#0d0d0d;color:#fff}
+    .btn-outline{background:#fff;color:#0d0d0d;border:1px solid #d4d4d4;margin-top:8px}
+    .sep{text-align:center;color:#aaa;font-size:13px;margin:16px 0}
+    input[type=email]{width:100%;padding:9px 12px;border:1px solid #d4d4d4;border-radius:8px;font-size:14px;box-sizing:border-box;margin-bottom:8px;outline:none}
+    input[type=email]:focus{border-color:#0d0d0d}
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>Sign in to access this app</h1>
+  <a href="${eUtirUrl}" class="btn btn-primary">Sign in with Utir account</a>
+  <div class="sep">or</div>
+  <form method="POST" action="/__ssc/login">
+    <input type="hidden" name="return" value="${eReturn}">
+    <input type="hidden" name="state" value="${eState}">
+    <input type="email" name="email" placeholder="your@email.com" required autocomplete="email">
+    <button type="submit" class="btn btn-outline">Get a sign-in code</button>
+  </form>
+</div>
+</body>
+</html>`;
+}
+
+/** Render the verify page (shown after a code is sent). */
+function renderVerifyPage(email: string, returnVal: string, csrfToken: string): string {
+  const eEmail = escHtml(email);
+  const eMasked = escHtml(maskEmail(email));
+  const eReturn = escHtml(returnVal);
+  const eCsrf = escHtml(csrfToken);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Enter your sign-in code</title>
+  <style>
+    body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
+    .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
+    h1{font-size:18px;font-weight:600;margin:0 0 8px}
+    p{font-size:14px;color:#555;margin:0 0 20px}
+    .btn{display:block;width:100%;padding:10px 16px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;text-align:center;box-sizing:border-box}
+    .btn-primary{background:#0d0d0d;color:#fff}
+    input[type=text]{width:100%;padding:9px 12px;border:1px solid #d4d4d4;border-radius:8px;font-size:24px;font-weight:600;letter-spacing:0.2em;text-align:center;box-sizing:border-box;margin-bottom:8px;outline:none;font-family:ui-monospace,monospace}
+    input[type=text]:focus{border-color:#0d0d0d}
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>Check your email</h1>
+  <p>We sent a 6-digit code to <strong>${eMasked}</strong>. It expires in 10 minutes.</p>
+  <form method="POST" action="/__ssc/verify">
+    <input type="hidden" name="return" value="${eReturn}">
+    <input type="hidden" name="email" value="${eEmail}">
+    <input type="hidden" name="csrf" value="${eCsrf}">
+    <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+    <button type="submit" class="btn btn-primary">Sign in</button>
+  </form>
+</div>
+</body>
+</html>`;
+}
+
+/** Render an error page with a try-again link. */
+function renderErrorPage(message: string, returnVal: string): string {
+  const eMessage = escHtml(message);
+  const eReturn = escHtml(returnVal);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Error</title>
+  <style>
+    body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
+    .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
+    h1{font-size:18px;font-weight:600;margin:0 0 12px}
+    p{font-size:14px;color:#555;margin:0 0 20px}
+    a{color:#0d0d0d;font-size:14px}
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>Sign-in error</h1>
+  <p>${eMessage}</p>
+  <a href="/__ssc/login?return=${encodeURIComponent(eReturn)}">Try again</a>
+</div>
+</body>
+</html>`;
+}
+
 // ── Unauthenticated response ──────────────────────────────────────────────────
 
 function handleUnauth(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -218,12 +374,11 @@ function handleUnauth(req: http.IncomingMessage, res: http.ServerResponse): void
 
   const rawPath = (req.url ?? '/');
   const returnParam = encodeURIComponent(rawPath);
-  const loginUrl =
-    `${config.LOGIN_URL}?app=${encodeURIComponent(config.APP_ID)}` +
-    `&return=${returnParam}&state=${encodeURIComponent(state)}`;
+  const loginUrl = `/__ssc/login?return=${returnParam}&state=${encodeURIComponent(state)}`;
 
+  // 1800s = 30 minutes — enough time to complete the login flow
   const stateCookie =
-    `__ssc_state=${state}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`;
+    `__ssc_state=${state}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=1800`;
 
   send302(res, loginUrl, { 'Set-Cookie': stateCookie });
 }
@@ -313,11 +468,226 @@ function handleLogout(req: http.IncomingMessage, res: http.ServerResponse): void
   send302(res, '/', { 'Set-Cookie': EXPIRED_COOKIE });
 }
 
+/** Extract the best available client IP for rate limiting.
+ * Uses Fly-Client-IP (set by Fly's infrastructure, cannot be spoofed by visitors),
+ * falling back to socket.remoteAddress. Never trusts x-forwarded-for.
+ */
+function getClientIp(req: http.IncomingMessage): string {
+  const flyIp = req.headers['fly-client-ip'];
+  if (flyIp) return Array.isArray(flyIp) ? flyIp[0] : flyIp;
+  return req.socket.remoteAddress ?? '';
+}
+
+/** GET /__ssc/login — renders login page with Utir SSO link + email form. */
+function handleLoginGet(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const rawUrl = req.url ?? '/';
+  const qs = getSearch(rawUrl);
+  const params = new URLSearchParams(qs.startsWith('?') ? qs.slice(1) : qs);
+  const returnVal = safeReturnPath(params.get('return')) || '/';
+  const stateVal = params.get('state') ?? '';
+
+  sendHtml(res, 200, renderLoginPage(returnVal, stateVal));
+}
+
+/** POST /__ssc/login — validates CSRF state, calls API to request OTP, renders verify form. */
+async function handleLoginPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  let bodyText = '';
+  try {
+    bodyText = await readBodyAsText(req);
+  } catch {
+    sendHtml(res, 400, '<h1>400 Bad Request</h1>');
+    return;
+  }
+
+  const params = new URLSearchParams(bodyText);
+  const email = (params.get('email') ?? '').toLowerCase().trim();
+  const stateParam = params.get('state') ?? '';
+  const returnVal = safeReturnPath(params.get('return')) || '/';
+
+  // Verify CSRF state
+  const cookies = parseCookies(req.headers.cookie);
+  const stateCookie = cookies.get('__ssc_state') ?? '';
+  if (!stateParam || !stateCookie) {
+    sendHtml(res, 401, '<h1>401 Unauthorized</h1>');
+    return;
+  }
+  const a = Buffer.from(stateParam);
+  const b = Buffer.from(stateCookie);
+  const maxLen = Math.max(a.length, b.length);
+  const aPadded = Buffer.concat([a, Buffer.alloc(maxLen - a.length)]);
+  const bPadded = Buffer.concat([b, Buffer.alloc(maxLen - b.length)]);
+  const stateOk = a.length === b.length && timingSafeEqual(aPadded, bPadded);
+  if (!stateOk) {
+    sendHtml(res, 401, '<h1>401 Unauthorized</h1>');
+    return;
+  }
+
+  if (!email) {
+    sendHtml(res, 400, renderErrorPage('Please enter a valid email address.', returnVal));
+    return;
+  }
+
+  try {
+    const clientIp = getClientIp(req);
+    const result = await apiPost(
+      `${config.API_URL}/v1/proxy/email-codes/request`,
+      config.PROXY_TOKEN,
+      { email, client_ip: clientIp },
+    );
+
+    if (result.status === 403) {
+      sendHtml(res, 200, renderErrorPage(
+        'Your email address is not on the access list for this app.',
+        returnVal,
+      ));
+      return;
+    }
+
+    if (result.status === 429) {
+      sendHtml(res, 200, renderErrorPage(
+        'Too many sign-in attempts. Please try again later.',
+        returnVal,
+      ));
+      return;
+    }
+
+    if (result.status !== 200) {
+      sendHtml(res, 200, renderErrorPage(
+        'Could not send a sign-in code. Please try again.',
+        returnVal,
+      ));
+      return;
+    }
+
+    // Generate verify CSRF token
+    const csrfToken = randomBytes(16)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=/g, '');
+
+    const verifyCsrfCookie =
+      `__ssc_verify_csrf=${csrfToken}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfToken), {
+      'Set-Cookie': verifyCsrfCookie,
+    });
+  } catch {
+    sendHtml(res, 200, renderErrorPage(
+      'Could not send a sign-in code. Please try again.',
+      returnVal,
+    ));
+  }
+}
+
+// 30 days in seconds for email-verified session TTL
+const EMAIL_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+
+/** POST /__ssc/verify — validates verify CSRF, calls API to verify OTP, creates session. */
+async function handleVerifyPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  let bodyText = '';
+  try {
+    bodyText = await readBodyAsText(req);
+  } catch {
+    sendHtml(res, 400, '<h1>400 Bad Request</h1>');
+    return;
+  }
+
+  const params = new URLSearchParams(bodyText);
+  const email = (params.get('email') ?? '').toLowerCase().trim();
+  const code = (params.get('code') ?? '').trim();
+  const csrfBody = params.get('csrf') ?? '';
+  const returnVal = safeReturnPath(params.get('return')) || '/';
+
+  // Verify CSRF: __ssc_verify_csrf cookie must match form field
+  const cookies = parseCookies(req.headers.cookie);
+  const csrfCookie = cookies.get('__ssc_verify_csrf') ?? '';
+  if (!csrfBody || !csrfCookie) {
+    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+  const ca = Buffer.from(csrfBody);
+  const cb = Buffer.from(csrfCookie);
+  const cLen = Math.max(ca.length, cb.length);
+  const caPad = Buffer.concat([ca, Buffer.alloc(cLen - ca.length)]);
+  const cbPad = Buffer.concat([cb, Buffer.alloc(cLen - cb.length)]);
+  const csrfOk = ca.length === cb.length && timingSafeEqual(caPad, cbPad);
+  if (!csrfOk) {
+    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+
+  if (!email || !code) {
+    sendHtml(res, 400, renderErrorPage('Email and code are required.', returnVal), {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+
+  try {
+    const clientIp = getClientIp(req);
+    const result = await apiPost(
+      `${config.API_URL}/v1/proxy/email-codes/verify`,
+      config.PROXY_TOKEN,
+      { email, code, client_ip: clientIp },
+    );
+
+    if (result.status === 429) {
+      sendHtml(res, 200, renderErrorPage(
+        'Too many incorrect attempts. Please request a new code.',
+        returnVal,
+      ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
+      return;
+    }
+
+    if (result.status !== 200) {
+      // Regenerate verify CSRF so user can try again
+      const newCsrf = randomBytes(16)
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=/g, '');
+      const newCsrfCookie =
+        `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf), {
+        'Set-Cookie': newCsrfCookie,
+      });
+      return;
+    }
+
+    // Success — create session for this email (no userId)
+    const sessionId = sessions.create(null, email, EMAIL_SESSION_TTL_SECONDS);
+    const sessionCookie =
+      `__ssc_session=${sessionId}; Path=/; HttpOnly; Secure; SameSite=Lax; ` +
+      `Max-Age=${EMAIL_SESSION_TTL_SECONDS}`;
+
+    send302(res, returnVal, {
+      'Set-Cookie': [EXPIRED_VERIFY_CSRF_COOKIE, sessionCookie],
+    });
+  } catch {
+    sendHtml(res, 200, renderErrorPage(
+      'Could not verify your code. Please try again.',
+      returnVal,
+    ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
+  }
+}
+
 // ── Forwarding ────────────────────────────────────────────────────────────────
 
 function buildForwardHeaders(
   req: http.IncomingMessage,
-  userId: string,
+  userId: string | null,
   email: string,
 ): Record<string, string | string[]> {
   const hbh = hopByHopSet(req.headers);
@@ -351,8 +721,10 @@ function buildForwardHeaders(
     }
   }
 
-  // SSC context headers
-  out['x-ssc-user-id'] = userId;
+  // SSC context headers — x-ssc-user-id only for Utir-authenticated sessions
+  if (userId !== null) {
+    out['x-ssc-user-id'] = userId;
+  }
   out['x-ssc-user-email'] = email;
   out['x-forwarded-proto'] = 'https';
   out['x-forwarded-host'] = (req.headers.host as string) ?? '';
@@ -404,7 +776,7 @@ function filterResponseHeaders(
 function forwardRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  userId: string,
+  userId: string | null,
   email: string,
 ): void {
   const rawUrl = req.url ?? '/';
@@ -448,7 +820,7 @@ function tunnelWebSocket(
   req: http.IncomingMessage,
   socket: net.Socket,
   head: Buffer,
-  userId: string,
+  userId: string | null,
   email: string,
 ): void {
   const fwdHeaders = buildForwardHeaders(req, userId, email);
@@ -565,6 +937,21 @@ async function handleRequest(
       accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
+    if (pathname === '/__ssc/login' && method === 'GET') {
+      handleLoginGet(req, res);
+      accessLog(method, rawUrl, res.statusCode, start);
+      return;
+    }
+    if (pathname === '/__ssc/login' && method === 'POST') {
+      await handleLoginPost(req, res);
+      accessLog(method, rawUrl, res.statusCode, start);
+      return;
+    }
+    if (pathname === '/__ssc/verify' && method === 'POST') {
+      await handleVerifyPost(req, res);
+      accessLog(method, rawUrl, res.statusCode, start);
+      return;
+    }
     if (pathname.startsWith('/__ssc/')) {
       sendHtml(res, 404, '<h1>404 Not Found</h1>');
       accessLog(method, rawUrl, 404, start);
@@ -583,9 +970,11 @@ async function handleRequest(
     }
 
     // ── Access check ─────────────────────────────────────────────────────────
-    const { allowed, deleteSession } = await access.check(session.userId);
-    if (!allowed) {
-      if (deleteSession && sid) {
+    const accessResult = session.userId !== null
+      ? await access.check(session.userId)
+      : await access.checkByEmail(session.email);
+    if (!accessResult.allowed) {
+      if (accessResult.deleteSession && sid) {
         sessions.delete(sid);
       }
       // Expire the cookie
@@ -632,9 +1021,11 @@ async function handleUpgrade(
       return;
     }
 
-    const { allowed, deleteSession } = await access.check(session.userId);
-    if (!allowed) {
-      if (deleteSession && sid) sessions.delete(sid);
+    const upgradeAccess = session.userId !== null
+      ? await access.check(session.userId)
+      : await access.checkByEmail(session.email);
+    if (!upgradeAccess.allowed) {
+      if (upgradeAccess.deleteSession && sid) sessions.delete(sid);
       socket.write(
         'HTTP/1.1 401 Unauthorized\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
       );
