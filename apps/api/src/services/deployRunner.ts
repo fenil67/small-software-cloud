@@ -20,6 +20,7 @@ import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { saveBuildLog } from "../lib/buildLogs";
 import { recordAlert } from "../lib/alerts";
 import { registerDeploy, unregisterDeploy } from "../lib/shutdown";
+import { isProxyLoginRedirect } from "../lib/watchdog";
 
 const execFileP = promisify(execFile);
 
@@ -266,12 +267,9 @@ async function verifyProxy(appName: string, appId: string): Promise<void> {
       ? process.env.SSC_VERIFY_BASE_URL
       : `https://${appName}.fly.dev`;
   const webUrl = process.env.WEB_URL ?? "";
-  // In test mode we only check the prefix without the specific UUID, since the
-  // fake endpoint doesn't have access to the per-deploy appId.
-  const expectedLocationPrefix =
-    process.env.SSC_TEST === "1"
-      ? `${webUrl}/access?app=`
-      : `${webUrl}/access?app=${appId}`;
+  // In test mode pass an empty appId so isProxyLoginRedirect checks only the
+  // prefix ("${webUrl}/access?app=") — the fake server doesn't know the real UUID.
+  const effectiveAppId = process.env.SSC_TEST === "1" ? "" : appId;
 
   const deadline = Date.now() + VERIFY_TIMEOUT_MS;
 
@@ -284,7 +282,7 @@ async function verifyProxy(appName: string, appId: string): Promise<void> {
         if (
           root.status === 302 &&
           root.headers["x-ssc-proxy"] === "1" &&
-          (loc.startsWith(expectedLocationPrefix) || loc.startsWith("/__ssc/login?"))
+          isProxyLoginRedirect(loc, effectiveAppId, webUrl)
         ) {
           return; // proxy confirmed running
         }

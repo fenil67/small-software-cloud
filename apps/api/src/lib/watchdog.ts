@@ -285,6 +285,23 @@ function probePath(url: string): Promise<PathResult> {
   });
 }
 
+// ── Shared proxy-redirect acceptance helper ───────────────────────────────────
+
+/**
+ * Returns true if `location` is a valid unauthenticated-redirect from our proxy:
+ *   • Old proxy: redirects to "${webUrl}/access?app=${appId}" (dashboard login-hop)
+ *   • New proxy: redirects to "/__ssc/login?…"              (self-hosted login page)
+ *
+ * Both are only valid when accompanied by x-ssc-proxy:1 and status 302 (checked
+ * by callers). The helper is exported so deployRunner can share the same logic.
+ */
+export function isProxyLoginRedirect(location: string, appId: string, webUrl: string): boolean {
+  return (
+    location.startsWith(`${webUrl}/access?app=${appId}`) ||
+    location.startsWith("/__ssc/login?")
+  );
+}
+
 // ── Probe classification ──────────────────────────────────────────────────────
 
 type ClassifyResult =
@@ -329,7 +346,7 @@ export function classifyProbe(
 
   const correctLocation =
     typeof root.location === "string" &&
-    root.location.startsWith(`${webUrl}/access?app=${appId}`);
+    isProxyLoginRedirect(root.location, appId, webUrl);
   const rootCorrect =
     root.statusCode === 302 && root.hasProxyHeader && correctLocation;
 

@@ -26,6 +26,7 @@ import http from "http";
 import https from "https";
 import { Pool } from "pg";
 import { generateApiKey, hashApiKey } from "../src/lib/apiKeys";
+import { isProxyLoginRedirect } from "../src/lib/watchdog";
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
@@ -6954,10 +6955,11 @@ async function main(): Promise<void> {
       await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
 
-      // VP-M1: mutation — remove /__ssc/login? branch → VP-2 fails
+      // VP-M1: mutation — remove /__ssc/login? branch from isProxyLoginRedirect → VP-2 fails
+      // Targets watchdog.ts (shared helper used by both verifyProxy and classifyProbe).
       // Requires server restart because ts-node caches modules at startup.
       {
-        const targetPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+        const targetPath = path.resolve(__dirname, "../src/lib/watchdog.ts");
         const bakPath = targetPath + ".bak";
         let mutated = false;
 
@@ -6987,12 +6989,13 @@ async function main(): Promise<void> {
 
         try {
           const src = fs.readFileSync(targetPath, "utf8");
+          // Remove " ||\n    location.startsWith("/__ssc/login?")" from isProxyLoginRedirect
           const mutated_src = src.replace(
-            `loc.startsWith(expectedLocationPrefix) || loc.startsWith("/__ssc/login?")`,
-            `loc.startsWith(expectedLocationPrefix)`,
+            ` ||\n    location.startsWith("/__ssc/login?")`,
+            ``,
           );
           if (mutated_src === src) {
-            fail("VP-M1: could not apply mutation (pattern not found)");
+            fail("VP-M1: could not apply mutation (pattern not found in watchdog.ts)");
           } else {
             fs.writeFileSync(bakPath, src);
             fs.writeFileSync(targetPath, mutated_src);
@@ -8761,6 +8764,183 @@ async function main(): Promise<void> {
 
       // End of AG-MU: clean up metrics_unavailable rows so AS fixture is unaffected
       await agMuReset();
+    }
+
+    // ── AG-NP: new-proxy /__ssc/login? redirect — watchdog healthy verdict ─────
+    // The email-code proxy redirects unauthenticated visitors to its own
+    // /__ssc/login?… page instead of ${WEB_URL}/access?app=<id>.
+    // The watchdog must treat this as a healthy probe result (not EXPOSED).
+    {
+      // ── Direct unit tests of isProxyLoginRedirect helper ──────────────────
+      const fakeWebUrl = "https://app.utir.dev";
+      const fakeAppId  = "00000000-0000-0000-0000-000000000001";
+
+      // Old-proxy style redirect — always accepted
+      isProxyLoginRedirect(`${fakeWebUrl}/access?app=${fakeAppId}`, fakeAppId, fakeWebUrl)
+        ? ok("AG-NP unit: old-proxy redirect accepted")
+        : fail("AG-NP unit: old-proxy redirect should be accepted");
+
+      // New-proxy style redirect — accepted regardless of appId/webUrl
+      isProxyLoginRedirect("/__ssc/login?return=%2F&state=abc123", fakeAppId, fakeWebUrl)
+        ? ok("AG-NP unit: new-proxy /__ssc/login? redirect accepted")
+        : fail("AG-NP unit: new-proxy /__ssc/login? redirect should be accepted");
+
+      // /__ssc/login without query string — rejected (must have query string to avoid false positives)
+      isProxyLoginRedirect("/__ssc/login", fakeAppId, fakeWebUrl)
+        ? fail("AG-NP unit: /__ssc/login (no ?) should be rejected")
+        : ok("AG-NP unit: /__ssc/login (no ?) is correctly rejected");
+
+      // Wrong Location
+      isProxyLoginRedirect("https://evil.example/", fakeAppId, fakeWebUrl)
+        ? fail("AG-NP unit: evil.example should be rejected")
+        : ok("AG-NP unit: evil.example correctly rejected");
+
+      // Old-proxy redirect for wrong appId — rejected
+      isProxyLoginRedirect(`${fakeWebUrl}/access?app=wrong-id`, fakeAppId, fakeWebUrl)
+        ? fail("AG-NP unit: wrong appId should be rejected")
+        : ok("AG-NP unit: wrong appId correctly rejected");
+
+      // ── AG-NP-1: new-proxy-login-redirect probe → NOT suspended ───────────
+      {
+        await agReset();
+        const { appId: np1AppId } = await makeDeployedApp("ag-np1-fly", "ag-np1-app");
+        await request("POST", "/test/set-app-probe-mode", {
+          body: { flyAppId: "ag-np1-fly", mode: "new-proxy-login-redirect", appId: np1AppId },
+        });
+
+        await request("POST", "/test/run-probe-round");
+
+        const np1App = await pool.query<{ suspended_at: Date | null }>(
+          "SELECT suspended_at FROM apps WHERE id = $1", [np1AppId],
+        );
+        np1App.rows[0]?.suspended_at === null
+          ? ok("AG-NP-1: new-proxy /__ssc/login? redirect → app NOT suspended")
+          : fail("AG-NP-1: app should not be suspended for new-proxy login redirect");
+
+        const np1Alerts = await pool.query<{ kind: string }>(
+          "SELECT kind FROM watchdog_alerts WHERE app_id = $1", [np1AppId],
+        );
+        np1Alerts.rows.length === 0
+          ? ok("AG-NP-1: new-proxy login redirect → no watchdog alert")
+          : fail("AG-NP-1: should produce no alert", JSON.stringify(np1Alerts.rows));
+      }
+
+      // ── AG-NP-2: login-redirect-no-header → EXPOSED (missing x-ssc-proxy) ──
+      {
+        await agReset();
+        const { appId: np2AppId } = await makeDeployedApp("ag-np2-fly", "ag-np2-app");
+        await request("POST", "/test/set-app-probe-mode", {
+          body: { flyAppId: "ag-np2-fly", mode: "login-redirect-no-header", appId: np2AppId },
+        });
+
+        await request("POST", "/test/run-probe-round");
+
+        const np2App = await pool.query<{ suspended_at: Date | null }>(
+          "SELECT suspended_at FROM apps WHERE id = $1", [np2AppId],
+        );
+        np2App.rows[0]?.suspended_at !== null
+          ? ok("AG-NP-2: /__ssc/login? without x-ssc-proxy header → app SUSPENDED (EXPOSED)")
+          : fail("AG-NP-2: missing header must cause suspension");
+      }
+
+      // ── AG-NP-3: other-redirect → EXPOSED (wrong Location) ───────────────
+      {
+        await agReset();
+        const { appId: np3AppId } = await makeDeployedApp("ag-np3-fly", "ag-np3-app");
+        await request("POST", "/test/set-app-probe-mode", {
+          body: { flyAppId: "ag-np3-fly", mode: "other-redirect", appId: np3AppId },
+        });
+
+        await request("POST", "/test/run-probe-round");
+
+        const np3App = await pool.query<{ suspended_at: Date | null }>(
+          "SELECT suspended_at FROM apps WHERE id = $1", [np3AppId],
+        );
+        np3App.rows[0]?.suspended_at !== null
+          ? ok("AG-NP-3: https://evil.example/ redirect → app SUSPENDED (EXPOSED)")
+          : fail("AG-NP-3: unrecognised Location must cause suspension");
+      }
+
+      // ── AG-NP-M: mutation — remove /__ssc/login? branch → AG-NP-1 fails ──
+      // Targets isProxyLoginRedirect in watchdog.ts (same target as VP-M1).
+      // Requires server restart because ts-node caches modules at startup.
+      {
+        const npTargetPath = path.resolve(__dirname, "../src/lib/watchdog.ts");
+        const npBakPath = npTargetPath + ".bak";
+        let npMutated = false;
+
+        const { execSync: npExecSync, spawn: npSpawn } = require("child_process") as typeof import("child_process");
+        const npKillPort4099 = () => {
+          try {
+            npExecSync(
+              `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+              ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+              { shell: "/bin/bash" },
+            );
+          } catch {}
+        };
+        const npStartServer = () => {
+          const child = npSpawn(
+            "npx",
+            ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+            {
+              cwd: path.resolve(__dirname, ".."),
+              env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+              stdio: "ignore",
+              detached: true,
+            },
+          );
+          child.unref();
+        };
+
+        try {
+          const src = fs.readFileSync(npTargetPath, "utf8");
+          const mutated_src = src.replace(
+            ` ||\n    location.startsWith("/__ssc/login?")`,
+            ``,
+          );
+          if (mutated_src === src) {
+            fail("AG-NP-M: could not apply mutation (pattern not found in watchdog.ts)");
+          } else {
+            fs.writeFileSync(npBakPath, src);
+            fs.writeFileSync(npTargetPath, mutated_src);
+            npMutated = true;
+
+            npKillPort4099();
+            await new Promise<void>((r) => setTimeout(r, 1500));
+            npStartServer();
+            await waitForServer(60);
+
+            // Set the probe to new-proxy-login-redirect — with the mutation this
+            // should now be classified EXPOSED and suspend the app
+            await agReset();
+            const { appId: npmAppId } = await makeDeployedApp("ag-npm-fly", "ag-npm-app");
+            await request("POST", "/test/set-app-probe-mode", {
+              body: { flyAppId: "ag-npm-fly", mode: "new-proxy-login-redirect", appId: npmAppId },
+            });
+
+            await request("POST", "/test/run-probe-round");
+
+            const npmApp = await pool.query<{ suspended_at: Date | null }>(
+              "SELECT suspended_at FROM apps WHERE id = $1", [npmAppId],
+            );
+            npmApp.rows[0]?.suspended_at !== null
+              ? ok("AG-NP-M (.bak): removing /__ssc/login? branch → new-proxy probe causes suspension (mutation killed)")
+              : fail("AG-NP-M (.bak): mutation did not kill AG-NP-1 — /__ssc/login? branch still accepted");
+          }
+        } finally {
+          npKillPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          if (npMutated && fs.existsSync(npBakPath)) {
+            fs.writeFileSync(npTargetPath, fs.readFileSync(npBakPath, "utf8"));
+            fs.unlinkSync(npBakPath);
+          }
+          npStartServer();
+          await waitForServer(60);
+          // Restore global high limit — restart drops the maxApps:50 set at suite start
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        }
+      }
     }
   }
 

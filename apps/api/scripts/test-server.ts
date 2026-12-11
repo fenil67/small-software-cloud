@@ -2044,7 +2044,7 @@ app.get("/_probe/:flyAppId/__ssc/health", (req, res) => {
   if (mode === "exposed-no-health-sig" || mode === "exposed-health-no-sig-root-5xx") {
     res.status(200).json({ ok: true }); return; // no x-ssc-proxy header
   }
-  // healthy / exposed-no-sig / exposed-wrong-redirect — health has the proxy header
+  // healthy / exposed-no-sig / exposed-wrong-redirect / new-proxy-* modes — health has the proxy header
   res.set("x-ssc-proxy", "1").status(200).json({ ok: true });
 });
 
@@ -2070,6 +2070,21 @@ app.get("/_probe/:flyAppId/", (req, res) => {
       .redirect(302, `${webUrl}/wrong-path?app=${appId}`);
     return;
   }
+  if (mode === "new-proxy-login-redirect") {
+    // New email-code proxy: 302 + x-ssc-proxy:1 + /__ssc/login? — must be healthy
+    res.set("x-ssc-proxy", "1").redirect(302, `/__ssc/login?return=%2F&state=abc123`);
+    return;
+  }
+  if (mode === "login-redirect-no-header") {
+    // /__ssc/login? redirect without x-ssc-proxy header — must be treated as EXPOSED
+    res.redirect(302, `/__ssc/login?return=%2F&state=abc123`);
+    return;
+  }
+  if (mode === "other-redirect") {
+    // Unrecognised Location — must be treated as EXPOSED
+    res.set("x-ssc-proxy", "1").redirect(302, `https://evil.example/`);
+    return;
+  }
   // healthy / exposed-no-health-sig — correct redirect with real appId
   res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/access?app=${appId}`);
 });
@@ -2085,7 +2100,7 @@ app.post("/test/set-app-probe-mode", (req, res) => {
     flyAppId?: string; mode?: string; appId?: string;
   };
   if (!flyAppId) { res.status(400).json({ error: "flyAppId required" }); return; }
-  const validModes = ["healthy", "exposed-no-sig", "exposed-no-health-sig", "exposed-wrong-redirect", "unreachable", "exposed-health-no-sig-root-5xx", "exposed-root-no-sig-health-5xx"];
+  const validModes = ["healthy", "exposed-no-sig", "exposed-no-health-sig", "exposed-wrong-redirect", "unreachable", "exposed-health-no-sig-root-5xx", "exposed-root-no-sig-health-5xx", "new-proxy-login-redirect", "login-redirect-no-header", "other-redirect"];
   if (mode && !validModes.includes(mode)) {
     res.status(400).json({ error: `invalid mode; valid: ${validModes.join(", ")}` }); return;
   }
