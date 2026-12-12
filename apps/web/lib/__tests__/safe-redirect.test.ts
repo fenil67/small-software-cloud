@@ -96,7 +96,7 @@ describe("safeRedirectPath – hostile inputs return /", () => {
   });
 
   it("rejects relative ../escape", () => {
-    expect(safeRedirectPath("../secret", ORIGIN)).toBe("/");
+    expect(safeRedirectPath("../secret", ORIGIN)).toBe("/"); // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret
   });
 
   // Backslash open-redirect

@@ -22,12 +22,12 @@ if (_dbUrl.includes("rlwy.net") || _dbUrl.includes("railway.app")) {
 // Must be set before any imports
 process.env.FLY_API_TOKEN = "test-token";
 process.env.FLY_ORG_SLUG = "test-org";
-process.env.CLERK_SECRET_KEY = "sk_test_fake";
+process.env.CLERK_SECRET_KEY = "sk_test_fake"; // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret
 process.env.SSC_TEST = "1";
 // Fake Resend API key — enables email outbox in test mode
-process.env.RESEND_API_KEY = "re_test_fake";
+process.env.RESEND_API_KEY = "re_test_fake"; // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_api_key
 // EMAIL_OTP_SECRET — fixed test secret for HMAC-SHA256 OTP hashing
-process.env.EMAIL_OTP_SECRET = "test-otp-secret-for-unit-tests-00000000";
+process.env.EMAIL_OTP_SECRET = "test-otp-secret-for-unit-tests-00000000"; // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret
 // PLATFORM_ADMIN_CLERK_IDS: use env override if provided, otherwise default to
 // a single well-known test admin ID used by AF tests.
 if (!process.env.PLATFORM_ADMIN_CLERK_IDS) {
@@ -1238,7 +1238,7 @@ app.post("/test/sign-webhook-event", (req, res) => {
 
   // Compute signature: HMAC-SHA256(base64decode(secret after "whsec_"), "<id>.<ts>.<body>")
   const { createHmac } = require("crypto") as typeof import("crypto");
-  const secretBytes = Buffer.from(secret.slice("whsec_".length), "base64");
+  const secretBytes = Buffer.from(secret.slice("whsec_".length), "base64"); // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret
   const signedPayload = `${svixId}.${svixTimestamp}.${rawBody}`;
   const sig = createHmac("sha256", secretBytes).update(signedPayload).digest("base64");
 
@@ -2057,7 +2057,7 @@ app.get("/_probe/:flyAppId/__ssc/health", (req, res) => {
 app.get("/_probe/:flyAppId/", (req, res) => {
   const mode = _appProbeModes.get(req.params.flyAppId) ?? "healthy";
   const webUrl = process.env.WEB_URL ?? "";
-  const appId  = _probeAppIds.get(req.params.flyAppId) ?? "00000000-0000-0000-0000-000000000000";
+  const appId  = _probeAppIds.get(req.params.flyAppId) ?? "00000000-0000-0000-0000-000000000000"; // nosemgrep: ajinabraham.njsscan.redirect.open_redirect.express_open_redirect
 
   if (mode === "unreachable" || mode === "exposed-health-no-sig-root-5xx") {
     res.status(503).json({ error: "unavailable" }); return;
@@ -2086,7 +2086,7 @@ app.get("/_probe/:flyAppId/", (req, res) => {
     return;
   }
   // healthy / exposed-no-health-sig — correct redirect with real appId
-  res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/access?app=${appId}`);
+  res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/access?app=${appId}`); // nosemgrep: ajinabraham.njsscan.redirect.open_redirect.express_open_redirect
 });
 
 // Map from fly_app_id → app UUID (needed to generate correct redirect Location)
