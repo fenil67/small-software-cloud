@@ -23898,15 +23898,20 @@ async function main(): Promise<void> {
         body: { email: EC_EMAIL },
         headers: ecHeaders,
       });
-      // The old code should now be rejected
+      // Delete the NEW unconsumed row so there is no active code — proving the old one was invalidated
+      await pool.query(
+        "DELETE FROM email_otps WHERE app_id = $1 AND email = $2 AND consumed_at IS NULL",
+        [ecAppId, EC_EMAIL],
+      );
+      // The old code should now be rejected with code_not_found (no unconsumed row)
       const r = await request("POST", "/v1/proxy/email-codes/verify", {
         body: { email: EC_EMAIL, code: "777777" },
         headers: ecHeaders,
       });
-      r.status === 400 && (r.body as any).error === "invalid_code"
-        ? ok("EC-10: second request invalidates older code → 400 invalid_code")
-        : fail("EC-10: old code should be invalid_code after re-request", `got ${r.status} ${JSON.stringify(r.body)}`);
-      // Clean up the new OTP row left by the request
+      r.status === 400 && (r.body as any).error === "code_not_found"
+        ? ok("EC-10: second request invalidates older code → 400 code_not_found")
+        : fail("EC-10: old code should be code_not_found after re-request", `got ${r.status} ${JSON.stringify(r.body)}`);
+      // Clean up remaining OTP rows
       await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
     }
 
@@ -24010,6 +24015,68 @@ async function main(): Promise<void> {
       rExhausted.status === 429 && rDiff.status !== 429
         ? ok("EC-12b: rate limit key is body.client_ip, different IPs are independent")
         : fail("EC-12b: expected exhausted IP=429, different IP=not-429", `exhausted=${rExhausted.status}, diff=${rDiff.status}`);
+    }
+
+    // ── EC-13: wrong code → 400 invalid_code with attempts_remaining ─────────
+    {
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      const code = "999999";
+      const wrongCode = "000000";
+      const hash = await getOtpHash(code);
+      await pool.query(
+        `INSERT INTO email_otps (app_id, email, code_hash, expires_at, attempts)
+         VALUES ($1, $2, $3, now() + INTERVAL '10 minutes', 0)`,
+        [ecAppId, EC_EMAIL, hash],
+      );
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: wrongCode },
+        headers: ecHeaders,
+      });
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      r.status === 400 && (r.body as any).error === "invalid_code" && typeof (r.body as any).attempts_remaining === "number"
+        ? ok("EC-13: wrong code → 400 invalid_code with attempts_remaining in body")
+        : fail("EC-13: expected 400 invalid_code with attempts_remaining", `got ${r.status} ${JSON.stringify(r.body)}`);
+      (r.body as any).attempts_remaining === 4
+        ? ok("EC-13: attempts_remaining = 4 after 1st wrong attempt")
+        : fail("EC-13: expected attempts_remaining=4", `got ${(r.body as any).attempts_remaining}`);
+    }
+
+    // ── EC-14: no unconsumed OTP → 400 code_not_found ────────────────────────
+    {
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      const r = await request("POST", "/v1/proxy/email-codes/verify", {
+        body: { email: EC_EMAIL, code: "000000" },
+        headers: ecHeaders,
+      });
+      r.status === 400 && (r.body as any).error === "code_not_found"
+        ? ok("EC-14: no unconsumed OTP → 400 code_not_found")
+        : fail("EC-14: expected 400 code_not_found", `got ${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // ── EC-15: email sending disabled (sender null) → 200, OTP stored in DB ──
+    {
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      // Disable email sender temporarily
+      await request("POST", "/test/disable-email-sender");
+      try {
+        const r = await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_EMAIL },
+          headers: ecHeaders,
+        });
+        r.status === 200
+          ? ok("EC-15: request succeeds even when email sender disabled")
+          : fail("EC-15: expected 200 with disabled sender", `got ${r.status} ${JSON.stringify(r.body)}`);
+        const dbRow = await pool.query<{ id: string }>(
+          "SELECT id FROM email_otps WHERE app_id = $1 AND email = $2 AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1",
+          [ecAppId, EC_EMAIL],
+        );
+        dbRow.rows.length === 1
+          ? ok("EC-15: OTP row stored in DB even when email sender disabled")
+          : fail("EC-15: OTP row missing — request did not complete", `rows=${dbRow.rows.length}`);
+      } finally {
+        await request("POST", "/test/enable-email-sender");
+        await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+      }
     }
 
     // Helper: restart test server for EC mutations

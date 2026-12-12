@@ -2153,6 +2153,18 @@ app.post("/test/reset-ip-otp-map", (_req, res) => {
   res.json({ ok: true });
 });
 
+// POST /test/disable-email-sender — disables email sender for testing
+app.post("/test/disable-email-sender", (_req, res) => {
+  disableEmailSender();
+  res.json({ ok: true });
+});
+
+// POST /test/enable-email-sender — restores the memory sender
+app.post("/test/enable-email-sender", (_req, res) => {
+  setEmailSender(_memorySender);
+  res.json({ ok: true });
+});
+
 // POST /test/get-otp-hash { code } — returns HMAC-SHA256 hash of an OTP code using the test secret
 // Allows EC tests to build known hashes without hardcoding the secret in multiple places.
 app.post("/test/get-otp-hash", (req, res) => {
