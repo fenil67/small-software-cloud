@@ -241,19 +241,19 @@ describe('callback', () => {
     assert.equal(fakeApi.receivedExchangeToken, `Bearer ${PROXY_TOKEN}`);
   });
 
-  it('invalid code (API returns non-200) gives 401 with no session cookie', async () => {
+  it('invalid code (API returns non-200) → 200 error page, no session cookie', async () => {
     fakeApi.exchange = { status: 400, body: { error: 'bad code' } };
     const { state, cookie } = await getStatePair();
     const res = await httpRequest({
       url: `${proxyUrl}/__ssc/callback?code=bad&return=/&state=${encodeURIComponent(state)}`,
       headers: { Cookie: `__ssc_state=${cookie}` },
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
     const setCookie = [res.headers['set-cookie'] ?? ''].flat().join('');
     assert.ok(!setCookie.includes('__ssc_session='), 'no session cookie on failure');
   });
 
-  it('reused code gives 401 and no new session cookie', async () => {
+  it('reused code → 200 error page, no session cookie', async () => {
     const { state: s1, cookie: c1 } = await getStatePair();
     // First use — succeeds
     await httpRequest({
@@ -266,16 +266,19 @@ describe('callback', () => {
       url: `${proxyUrl}/__ssc/callback?code=once&return=/&state=${encodeURIComponent(s2)}`,
       headers: { Cookie: `__ssc_state=${c2}` },
     });
-    assert.equal(res2.status, 401);
+    assert.equal(res2.status, 200);
+    const setCookie = [res2.headers['set-cookie'] ?? ''].flat().join('');
+    assert.ok(!setCookie.includes('__ssc_session='), 'no session cookie on reuse');
   });
 
-  it('missing code gives 401', async () => {
+  it('missing code → 200 login page (not bare 401)', async () => {
     const { state, cookie } = await getStatePair();
     const res = await httpRequest({
       url: `${proxyUrl}/__ssc/callback?return=/&state=${encodeURIComponent(state)}`,
       headers: { Cookie: `__ssc_state=${cookie}` },
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('Get a sign-in code'), 'should re-render login page');
   });
 });
 
@@ -692,21 +695,23 @@ describe('CSRF state parameter', () => {
     assert.ok(loc.includes('state='), 'state missing from login URL');
   });
 
-  it('callback without state cookie returns 401', async () => {
+  it('callback without state cookie → 200 login page (not bare 401)', async () => {
     const res = await httpRequest({
       url: `${proxyUrl}/__ssc/callback?code=x&return=/&state=anything`,
       // no Cookie header
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('Get a sign-in code'), 'should re-render login page');
   });
 
-  it('callback with wrong state returns 401', async () => {
+  it('callback with wrong state → 200 login page (not bare 401)', async () => {
     const { cookie } = await getStatePair();
     const res = await httpRequest({
       url: `${proxyUrl}/__ssc/callback?code=y&return=/&state=wrongstate`,
       headers: { Cookie: `__ssc_state=${cookie}` },
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('Get a sign-in code'), 'should re-render login page');
   });
 
   it('callback always expires __ssc_state cookie, even on success', async () => {
@@ -1055,7 +1060,8 @@ describe('email OTP sign-in', () => {
     assert.ok(csrfCookie!.includes('HttpOnly'), 'HttpOnly missing on verify CSRF cookie');
   });
 
-  it('POST /__ssc/login with wrong state → 401', async () => {
+  it('POST /__ssc/login with wrong state → 200 login page (not bare 401)', async () => {
+    fakeApi.reset();
     const res = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1065,7 +1071,15 @@ describe('email OTP sign-in', () => {
       },
       body: 'email=alice%40example.com&state=wrongstate&return=%2F',
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('Get a sign-in code'), 'should re-render login page');
+    assert.ok(!res.body.includes('401 Unauthorized'), 'must not show bare 401');
+    // A new state cookie must be issued so the user can retry
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const newState = setCookies.find((c) => c.startsWith('__ssc_state=') && !c.includes('Max-Age=0'));
+    assert.ok(newState, 'a fresh __ssc_state cookie must be set');
+    // No code should have been sent to the API
+    assert.equal(fakeApi.receivedEmailRequestBody, null, 'no OTP must be requested on state mismatch');
   });
 
   it('POST /__ssc/login when API returns 403 (not on list) → verify form shown (user enumeration prevention)', async () => {
@@ -1452,6 +1466,110 @@ describe('email OTP sign-in', () => {
       resendRes.body.includes('expired') || resendRes.body.includes('session'),
       'should show session-expired message on CSRF mismatch',
     );
+  });
+
+  it('POST /__ssc/login stale state cookie → 200 login page, notice, fresh cookie, no code sent', async () => {
+    fakeApi.reset();
+    // Cookie value does NOT match the form field (simulates expired/stale state cookie)
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_state=stalecookie',
+      },
+      body: 'email=bob%40example.com&state=differentvalue&return=%2Fdashboard',
+    });
+    assert.equal(res.status, 200, `expected 200, got ${res.status}`);
+    // Login page re-rendered (not verify page, not error page)
+    assert.ok(res.body.includes('Get a sign-in code'), 'login form should be shown');
+    assert.ok(!res.body.includes('401 Unauthorized'), 'must not show bare 401');
+    // Notice must be present
+    assert.ok(
+      res.body.includes('expired') || res.body.includes('That page expired'),
+      `notice must mention expiry, got: ${res.body.slice(0, 200)}`,
+    );
+    // Fresh __ssc_state cookie must be set so user can retry
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const freshState = setCookies.find((c) => c.startsWith('__ssc_state=') && !c.includes('Max-Age=0'));
+    assert.ok(freshState, 'a fresh __ssc_state cookie must be issued');
+    // No OTP code must have been requested
+    assert.equal(fakeApi.receivedEmailRequestBody, null, 'no OTP must be sent on state mismatch');
+  });
+
+  it('POST /__ssc/login missing state cookie → 200 login page, notice, fresh state cookie', async () => {
+    fakeApi.reset();
+    // No Cookie header at all — simulates fully expired or missing cookie
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'email=carol%40example.com&state=anyvalue&return=%2F',
+    });
+    assert.equal(res.status, 200, `expected 200, got ${res.status}`);
+    assert.ok(res.body.includes('Get a sign-in code'), 'login form should be shown');
+    assert.ok(!res.body.includes('401 Unauthorized'), 'must not show bare 401');
+    assert.ok(
+      res.body.includes('expired') || res.body.includes('That page expired'),
+      'notice must mention expiry',
+    );
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const freshState = setCookies.find((c) => c.startsWith('__ssc_state=') && !c.includes('Max-Age=0'));
+    assert.ok(freshState, 'a fresh __ssc_state cookie must be issued');
+    assert.equal(fakeApi.receivedEmailRequestBody, null, 'no OTP must be sent');
+  });
+
+  it('POST /__ssc/login with valid state → verify form shown (unchanged behavior)', async () => {
+    fakeApi.reset();
+    const { state, cookie } = await getLoginStatePair();
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body: `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('/__ssc/verify'), 'verify form should be shown for valid state');
+    assert.ok(!res.body.includes('expired'), 'no notice for valid state submission');
+  });
+
+  it('no bare "401 Unauthorized" HTML from any browser-accessible proxy endpoint', async () => {
+    fakeApi.reset();
+
+    // POST /__ssc/login — wrong state
+    const r1 = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: '__ssc_state=x' },
+      body: 'email=test%40example.com&state=wrong&return=%2F',
+    });
+    assert.ok(!r1.body.includes('401 Unauthorized'), 'POST /__ssc/login wrong state must not return 401 HTML');
+
+    // POST /__ssc/login — missing cookie
+    const r2 = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'email=test%40example.com&state=anystate&return=%2F',
+    });
+    assert.ok(!r2.body.includes('401 Unauthorized'), 'POST /__ssc/login missing cookie must not return 401 HTML');
+
+    // GET /__ssc/callback — no code
+    const r3 = await httpRequest({
+      url: `${proxyUrl}/__ssc/callback?return=%2F`,
+    });
+    assert.ok(!r3.body.includes('401 Unauthorized'), 'GET /__ssc/callback no code must not return 401 HTML');
+
+    // GET /__ssc/callback — wrong state
+    const { cookie: stCookie } = await getStatePair();
+    const r4 = await httpRequest({
+      url: `${proxyUrl}/__ssc/callback?code=abc&return=%2F&state=wrongstate`,
+      headers: { Cookie: `__ssc_state=${stCookie}` },
+    });
+    assert.ok(!r4.body.includes('401 Unauthorized'), 'GET /__ssc/callback wrong state must not return 401 HTML');
   });
 });
 
