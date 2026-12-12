@@ -238,7 +238,11 @@ function readBodyAsText(req: http.IncomingMessage, maxBytes = 65536): Promise<st
 }
 
 /** Render the login page (GET /__ssc/login). */
-function renderLoginPage(returnVal: string, stateVal: string): string {
+function renderLoginPage(
+  returnVal: string,
+  stateVal: string,
+  opts?: { noticeMsg?: string; email?: string },
+): string {
   const eReturn = escHtml(returnVal);
   const eState = escHtml(stateVal);
   // Build the Utir SSO URL — same params as the old handleUnauth redirect
@@ -246,6 +250,7 @@ function renderLoginPage(returnVal: string, stateVal: string): string {
     `${config.LOGIN_URL}?app=${encodeURIComponent(config.APP_ID)}` +
     `&return=${encodeURIComponent(returnVal)}&state=${encodeURIComponent(stateVal)}`;
   const eUtirUrl = escHtml(utirUrl);
+  const eEmail = opts?.email ? escHtml(opts.email) : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -256,24 +261,26 @@ function renderLoginPage(returnVal: string, stateVal: string): string {
   <style>
     body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
     .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
-    h1{font-size:18px;font-weight:600;margin:0 0 24px}
+    h1{font-size:18px;font-weight:600;margin:0 0 16px}
     .btn{display:block;width:100%;padding:10px 16px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;text-align:center;text-decoration:none;box-sizing:border-box;line-height:1.5}
     .btn-primary{background:#0d0d0d;color:#fff}
     .btn-outline{background:#fff;color:#0d0d0d;border:1px solid #d4d4d4;margin-top:8px}
     .sep{text-align:center;color:#aaa;font-size:13px;margin:16px 0}
     input[type=email]{width:100%;padding:9px 12px;border:1px solid #d4d4d4;border-radius:8px;font-size:14px;box-sizing:border-box;margin-bottom:8px;outline:none}
     input[type=email]:focus{border-color:#0d0d0d}
+    .msg-notice{margin:0 0 20px;padding:10px 12px;background:#f9f9f9;border:1px solid #e0e0e0;border-radius:8px;font-size:13px;color:#555}
   </style>
 </head>
 <body>
 <div class="card">
   <h1>Sign in to access this app</h1>
+  ${opts?.noticeMsg ? `<div class="msg-notice">${escHtml(opts.noticeMsg)}</div>` : ''}
   <a href="${eUtirUrl}" class="btn btn-primary">Sign in with Utir account</a>
   <div class="sep">or</div>
   <form method="POST" action="/__ssc/login">
     <input type="hidden" name="return" value="${eReturn}">
     <input type="hidden" name="state" value="${eState}">
-    <input type="email" name="email" placeholder="your@email.com" required autocomplete="email">
+    <input type="email" name="email" placeholder="your@email.com" required autocomplete="email"${eEmail ? ` value="${eEmail}"` : ''}>
     <button type="submit" class="btn btn-outline">Get a sign-in code</button>
   </form>
 </div>
@@ -439,8 +446,22 @@ async function handleCallback(
   // Always expire the state cookie, whatever the outcome
   const expireState = EXPIRED_STATE_COOKIE;
 
+  /** Re-render the login page with a fresh state token (expires old, issues new). */
+  const reloginPage = (noticeMsg: string): void => {
+    const freshState = randomBytes(16)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=/g, '');
+    const freshStateCookie =
+      `__ssc_state=${freshState}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=1800`;
+    sendHtml(res, 200, renderLoginPage(returnPath, freshState, { noticeMsg }), {
+      'Set-Cookie': [expireState, freshStateCookie],
+    });
+  };
+
   if (!code) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+    reloginPage('That page expired. Please sign in again.');
     return;
   }
 
@@ -449,7 +470,7 @@ async function handleCallback(
   const stateCookie = cookies.get('__ssc_state') ?? '';
 
   if (!stateParam || !stateCookie) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+    reloginPage('That page expired. Please sign in again.');
     return;
   }
 
@@ -462,7 +483,7 @@ async function handleCallback(
   const stateOk = a.length === b.length && timingSafeEqual(aPadded, bPadded);
 
   if (!stateOk) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+    reloginPage('That page expired. Please sign in again.');
     return;
   }
 
@@ -474,13 +495,17 @@ async function handleCallback(
     );
 
     if (result.status !== 200) {
-      sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+        'Set-Cookie': expireState,
+      });
       return;
     }
 
     const body = result.body as { user_id?: string; email?: string };
     if (!body.user_id || !body.email) {
-      sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+        'Set-Cookie': expireState,
+      });
       return;
     }
 
@@ -492,7 +517,9 @@ async function handleCallback(
     // Set both cookies: expire state, set session
     send302(res, returnPath, { 'Set-Cookie': [expireState, sessionCookie] });
   } catch {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', { 'Set-Cookie': expireState });
+    sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+      'Set-Cookie': expireState,
+    });
   }
 }
 
@@ -542,21 +569,33 @@ async function handleLoginPost(
   const stateParam = params.get('state') ?? '';
   const returnVal = safeReturnPath(params.get('return')) || '/';
 
-  // Verify CSRF state
+  // Verify CSRF state: __ssc_state cookie must match the hidden form field.
   const cookies = parseCookies(req.headers.cookie);
   const stateCookie = cookies.get('__ssc_state') ?? '';
-  if (!stateParam || !stateCookie) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>');
-    return;
-  }
-  const a = Buffer.from(stateParam);
-  const b = Buffer.from(stateCookie);
-  const maxLen = Math.max(a.length, b.length);
-  const aPadded = Buffer.concat([a, Buffer.alloc(maxLen - a.length)]);
-  const bPadded = Buffer.concat([b, Buffer.alloc(maxLen - b.length)]);
-  const stateOk = a.length === b.length && timingSafeEqual(aPadded, bPadded);
+  const stateOk = (() => {
+    if (!stateParam || !stateCookie) return false;
+    const a = Buffer.from(stateParam);
+    const b = Buffer.from(stateCookie);
+    const maxLen = Math.max(a.length, b.length);
+    const aPadded = Buffer.concat([a, Buffer.alloc(maxLen - a.length)]);
+    const bPadded = Buffer.concat([b, Buffer.alloc(maxLen - b.length)]);
+    return a.length === b.length && timingSafeEqual(aPadded, bPadded);
+  })();
   if (!stateOk) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>');
+    // State cookie expired or missing (tab open > 30 min, old session, page reload).
+    // Re-render login with fresh state so the user can retry without seeing a bare 401.
+    // Pre-fill email from submitted form; never send a code on a mismatched request.
+    const freshState = randomBytes(16)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=/g, '');
+    const freshStateCookie =
+      `__ssc_state=${freshState}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=1800`;
+    sendHtml(res, 200, renderLoginPage(returnVal, freshState, {
+      noticeMsg: 'That page expired. Please enter your email again.',
+      email,
+    }), { 'Set-Cookie': freshStateCookie });
     return;
   }
 
