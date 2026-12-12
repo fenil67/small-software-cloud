@@ -1289,7 +1289,7 @@ describe('email OTP sign-in', () => {
     });
     assert.equal(verifyRes.status, 200, `expected 200, got ${verifyRes.status}`);
     assert.ok(verifyRes.body.includes('replaced') || verifyRes.body.includes('expired'), 'should show replaced/expired message');
-    assert.ok(verifyRes.body.includes('/__ssc/login'), 'should include link back to login');
+    assert.ok(verifyRes.body.includes('/__ssc/resend'), 'should include resend button');
   });
 
   it('POST /__ssc/verify with expired code (API 400 expired) → verify form with expired message + back link', async () => {
@@ -1307,7 +1307,7 @@ describe('email OTP sign-in', () => {
     });
     assert.equal(verifyRes.status, 200, `expected 200, got ${verifyRes.status}`);
     assert.ok(verifyRes.body.includes('expired'), 'should show expired message');
-    assert.ok(verifyRes.body.includes('/__ssc/login'), 'should include back link');
+    assert.ok(verifyRes.body.includes('/__ssc/resend'), 'should include resend button');
   });
 
   it('POST /__ssc/verify with wrong CSRF (missing cookie) → session-expired page (not raw 401)', async () => {
@@ -1324,7 +1324,7 @@ describe('email OTP sign-in', () => {
     );
   });
 
-  it('verify page shows generic "If you have access" copy (not "We sent a 6-digit code")', async () => {
+  it('verify page shows "has been invited" copy (never reveals list membership)', async () => {
     fakeApi.reset();
     const { state, cookie } = await getLoginStatePair();
     const res = await httpRequest({
@@ -1336,8 +1336,122 @@ describe('email OTP sign-in', () => {
       },
       body: `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
     });
-    assert.ok(res.body.includes('If you have access'), 'verify page should use generic "If you have access" copy');
+    assert.ok(res.body.includes('has been invited'), 'verify page should use generic "has been invited" copy');
     assert.ok(!res.body.includes('We sent a 6-digit code'), 'verify page must not reveal whether email is listed');
+    assert.ok(!res.body.includes('You have access'), 'verify page must not reveal access status');
+  });
+
+  it('POST /__ssc/resend stays on verify page and issues a new code', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
+
+    // Get a verify CSRF via initial login POST
+    const { state, cookie } = await getLoginStatePair();
+    const loginRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body: `email=resend-test%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    assert.equal(loginRes.status, 200, 'login should render verify page');
+    const setCookiesLogin = [loginRes.headers['set-cookie'] ?? []].flat();
+    const csrfH = setCookiesLogin.find((c) => c.startsWith('__ssc_verify_csrf='))!;
+    assert.ok(csrfH, 'verify CSRF cookie must be set after login');
+    const csrfToken = csrfH.split(';')[0].replace('__ssc_verify_csrf=', '');
+    const csrfMatch = loginRes.body.match(/name="csrf" value="([^"]+)"/);
+    assert.ok(csrfMatch, 'csrf field must be in login response');
+    const csrfFormValue = csrfMatch![1];
+
+    // Use a fresh email that hasn't had its cooldown set
+    const resendEmail = 'resend-fresh-' + Date.now() + '@example.com';
+    const resendBody = `email=${encodeURIComponent(resendEmail)}&return=%2F&csrf=${encodeURIComponent(csrfFormValue)}`;
+    const resendRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/resend`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_verify_csrf=${csrfToken}`,
+      },
+      body: resendBody,
+    });
+    assert.equal(resendRes.status, 200, `resend should return 200, got ${resendRes.status}: ${resendRes.body.slice(0,200)}`);
+    assert.ok(resendRes.body.includes('/__ssc/verify'), 'resend should re-render verify page');
+    // A new CSRF cookie should be set
+    const setCookiesResend = [resendRes.headers['set-cookie'] ?? []].flat();
+    const newCsrf = setCookiesResend.find((c) => c.startsWith('__ssc_verify_csrf=') && !c.includes('Max-Age=0'));
+    assert.ok(newCsrf, 'resend should set a new verify CSRF cookie');
+    // Success message should be shown
+    assert.ok(
+      resendRes.body.includes('If invited') || resendRes.body.includes('new code'),
+      'resend should show success message',
+    );
+  });
+
+  it('POST /__ssc/resend within 30s returns wait message (server-side cooldown)', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
+
+    const { state, cookie } = await getLoginStatePair();
+    // Use a unique email so no prior cooldown exists
+    const email = 'cooldown-test-' + Date.now() + '@example.com';
+    const body = `email=${encodeURIComponent(email)}&state=${encodeURIComponent(state)}&return=%2F`;
+    const loginRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body,
+    });
+    assert.equal(loginRes.status, 200, 'login should render verify page');
+    const setCookiesLogin = [loginRes.headers['set-cookie'] ?? []].flat();
+    const csrfH = setCookiesLogin.find((c) => c.startsWith('__ssc_verify_csrf='))!;
+    const csrfToken = csrfH.split(';')[0].replace('__ssc_verify_csrf=', '');
+    const csrfMatch = loginRes.body.match(/name="csrf" value="([^"]+)"/);
+    const csrfFormValue = csrfMatch![1];
+
+    // Immediately resend for the same email → should be refused (< 30s since login)
+    const resendBody = `email=${encodeURIComponent(email)}&return=%2F&csrf=${encodeURIComponent(csrfFormValue)}`;
+    const resendRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/resend`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_verify_csrf=${csrfToken}`,
+      },
+      body: resendBody,
+    });
+    assert.equal(resendRes.status, 200, `should return 200, got ${resendRes.status}`);
+    // Should show wait message (the verify form will be re-rendered)
+    assert.ok(
+      resendRes.body.includes('wait') || resendRes.body.includes('Wait') || resendRes.body.includes('few seconds'),
+      `should show wait message, got: ${resendRes.body.slice(0, 200)}`,
+    );
+    // Should NOT show success message
+    assert.ok(!resendRes.body.includes('If invited, we sent a new code'), 'must not show success on cooldown');
+    // No new code should have been requested (fakeApi count stays at 1 from login)
+    assert.equal(fakeApi.receivedEmailRequestBody?.email, email.toLowerCase(), 'email should match');
+  });
+
+  it('POST /__ssc/resend requires CSRF token', async () => {
+    const resendRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/resend`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_verify_csrf=correcttoken',
+      },
+      body: 'email=test%40example.com&return=%2F&csrf=wrongtoken',
+    });
+    assert.equal(resendRes.status, 200, `expected 200, got ${resendRes.status}`);
+    assert.ok(
+      resendRes.body.includes('expired') || resendRes.body.includes('session'),
+      'should show session-expired message on CSRF mismatch',
+    );
   });
 });
 

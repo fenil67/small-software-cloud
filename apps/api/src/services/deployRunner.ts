@@ -998,7 +998,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           }
         }
 
-        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy);
+        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy, app.name);
         if (nodeVersionLog) log(deploymentId, nodeVersionLog);
       } catch (err) {
         stepLog(deploymentId, "generate_files", t0);

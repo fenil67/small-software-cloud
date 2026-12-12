@@ -485,7 +485,7 @@ flyModule.destroyFlyApp = async (appName: string) => {
 // Must use require() here — import statements are hoisted before this body runs.
 const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
 const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
-const { proxyRouter, _resetIpOtpMapForTest } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
+const { proxyRouter, _resetIpOtpMapForTest, _resetEmailAppOtpMapForTest } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
 const { apiKeysRouter } = require("../src/routes/apiKeys") as typeof import("../src/routes/apiKeys");
@@ -2150,6 +2150,12 @@ app.post("/test/reset-metrics-outage-state", async (_req, res) => {
 // POST /test/reset-ip-otp-map — clears in-memory per-IP OTP rate limit
 app.post("/test/reset-ip-otp-map", (_req, res) => {
   _resetIpOtpMapForTest();
+  res.json({ ok: true });
+});
+
+// POST /test/reset-email-app-otp-map — clears in-memory per-email+app OTP rate limit
+app.post("/test/reset-email-app-otp-map", (_req, res) => {
+  _resetEmailAppOtpMapForTest();
   res.json({ ok: true });
 });
 

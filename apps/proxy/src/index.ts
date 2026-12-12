@@ -286,10 +286,9 @@ function renderVerifyPage(
   email: string,
   returnVal: string,
   csrfToken: string,
-  opts?: { errorMsg?: string; backHint?: boolean },
+  opts?: { errorMsg?: string; successMsg?: string; countdownSecs?: number },
 ): string {
   const eEmail = escHtml(email);
-  const eMasked = escHtml(maskEmail(email));
   const eReturn = escHtml(returnVal);
   const eCsrf = escHtml(csrfToken);
 
@@ -306,9 +305,11 @@ function renderVerifyPage(
     p{font-size:14px;color:#555;margin:0 0 20px}
     .btn{display:block;width:100%;padding:10px 16px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;text-align:center;box-sizing:border-box}
     .btn-primary{background:#0d0d0d;color:#fff}
+    .btn-outline{background:#fff;color:#0d0d0d;border:1px solid #d4d4d4;margin-top:8px}
     input[type=text]{width:100%;padding:9px 12px;border:1px solid #d4d4d4;border-radius:8px;font-size:24px;font-weight:600;letter-spacing:0.2em;text-align:center;box-sizing:border-box;margin-bottom:8px;outline:none;font-family:ui-monospace,monospace}
     input[type=text]:focus{border-color:#0d0d0d}
     .msg-error{margin:12px 0 4px;padding:10px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#991b1b}
+    .msg-success{margin:12px 0 4px;padding:10px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;font-size:13px;color:#166534}
     .msg-hint{font-size:13px;margin:8px 0 0;color:#555}
     .msg-hint a{color:#0d0d0d}
   </style>
@@ -316,7 +317,7 @@ function renderVerifyPage(
 <body>
 <div class="card">
   <h1>Check your email</h1>
-  <p>If you have access, we sent a code to <strong>${eMasked}</strong>. It expires in 10 minutes.</p>
+  <p>If <strong>${eEmail}</strong> has been invited to <strong>${escHtml(config.APP_DISPLAY_NAME || 'this app')}</strong>, we've sent a 6-digit code. No email after a minute? You may not be invited yet — ask the app's owner to share it with you.</p>
   <form method="POST" action="/__ssc/verify">
     <input type="hidden" name="return" value="${eReturn}">
     <input type="hidden" name="email" value="${eEmail}">
@@ -324,8 +325,32 @@ function renderVerifyPage(
     <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
     <button type="submit" class="btn btn-primary">Sign in</button>
   </form>
+  ${opts?.successMsg ? `<div class="msg-success">${escHtml(opts.successMsg)}</div>` : ''}
   ${opts?.errorMsg ? `<div class="msg-error">${escHtml(opts.errorMsg)}</div>` : ''}
-  ${opts?.backHint ? `<p class="msg-hint"><a href="/__ssc/login?return=${eReturn}">Request a new code</a></p>` : ''}
+  <form method="POST" action="/__ssc/resend" style="margin-top:16px">
+    <input type="hidden" name="email" value="${eEmail}">
+    <input type="hidden" name="return" value="${eReturn}">
+    <input type="hidden" name="csrf" value="${eCsrf}">
+    <button type="submit" id="resend-btn" class="btn btn-outline">Send a new code</button>
+  </form>
+  <p id="resend-hint" class="msg-hint" style="display:none">Wait <span id="resend-countdown">30</span>s before requesting another code.</p>
+  ${(opts?.countdownSecs ?? 0) > 0 ? `<script>
+(function(){
+  var secs=${opts!.countdownSecs!};
+  var btn=document.getElementById('resend-btn');
+  var hint=document.getElementById('resend-hint');
+  var cd=document.getElementById('resend-countdown');
+  if(!btn||!hint||!cd)return;
+  btn.disabled=true;
+  hint.style.display='';
+  cd.textContent=String(secs);
+  var t=setInterval(function(){
+    secs--;
+    if(secs<=0){clearInterval(t);btn.disabled=false;hint.style.display='none';}
+    else{cd.textContent=String(secs);}
+  },1000);
+})();
+</script>` : ''}
 </div>
 </body>
 </html>`;
@@ -558,7 +583,8 @@ async function handleLoginPost(
         .replace(/=/g, '');
       const deniedCsrfCookie =
         `__ssc_verify_csrf=${deniedCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
-      sendHtml(res, 200, renderVerifyPage(email, returnVal, deniedCsrf), {
+      resendCooldownMap.set(email, Date.now());
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, deniedCsrf, { countdownSecs: 30 }), {
         'Set-Cookie': deniedCsrfCookie,
       });
       return;
@@ -590,7 +616,8 @@ async function handleLoginPost(
     const verifyCsrfCookie =
       `__ssc_verify_csrf=${csrfToken}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
 
-    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfToken), {
+    resendCooldownMap.set(email, Date.now());
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfToken, { countdownSecs: 30 }), {
       'Set-Cookie': verifyCsrfCookie,
     });
   } catch {
@@ -603,6 +630,10 @@ async function handleLoginPost(
 
 // 30 days in seconds for email-verified session TTL
 const EMAIL_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+
+/** Per-email last-sent timestamp (ms) for resend rate limiting. */
+const resendCooldownMap = new Map<string, number>();
+const RESEND_COOLDOWN_MS = 30_000;
 
 /** POST /__ssc/verify — validates verify CSRF, calls API to verify OTP, creates session. */
 async function handleVerifyPost(
@@ -680,13 +711,10 @@ async function handleVerifyPost(
 
       const apiBody = result.body as { error?: string; attempts_remaining?: number };
       let errorMsg: string;
-      let backHint = false;
       if (apiBody.error === 'code_not_found') {
         errorMsg = 'This code was replaced or has expired. Use the newest code we sent.';
-        backHint = true;
       } else if (apiBody.error === 'expired') {
         errorMsg = 'This code has expired.';
-        backHint = true;
       } else {
         // invalid_code — show attempts remaining when available
         const rem = typeof apiBody.attempts_remaining === 'number' ? apiBody.attempts_remaining : null;
@@ -695,7 +723,7 @@ async function handleVerifyPost(
           : 'Wrong code, try again.';
       }
 
-      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, { errorMsg, backHint }), {
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, { errorMsg }), {
         'Set-Cookie': newCsrfCookie,
       });
       return;
@@ -715,6 +743,117 @@ async function handleVerifyPost(
       'Could not verify your code. Please try again.',
       returnVal,
     ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
+  }
+}
+
+/** POST /__ssc/resend — reissues an OTP code for the same email, with 30s cooldown. */
+async function handleResendPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  let bodyText = '';
+  try {
+    bodyText = await readBodyAsText(req);
+  } catch {
+    sendHtml(res, 400, '<h1>400 Bad Request</h1>');
+    return;
+  }
+
+  const params = new URLSearchParams(bodyText);
+  const email = (params.get('email') ?? '').toLowerCase().trim();
+  const csrfBody = params.get('csrf') ?? '';
+  const returnVal = safeReturnPath(params.get('return')) || '/';
+
+  // Verify CSRF: __ssc_verify_csrf cookie must match form field
+  const cookies = parseCookies(req.headers.cookie);
+  const csrfCookie = cookies.get('__ssc_verify_csrf') ?? '';
+  if (!csrfBody || !csrfCookie) {
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+  const ca = Buffer.from(csrfBody);
+  const cb = Buffer.from(csrfCookie);
+  const cLen = Math.max(ca.length, cb.length);
+  const caPad = Buffer.concat([ca, Buffer.alloc(cLen - ca.length)]);
+  const cbPad = Buffer.concat([cb, Buffer.alloc(cLen - cb.length)]);
+  const csrfOk = ca.length === cb.length && timingSafeEqual(caPad, cbPad);
+  if (!csrfOk) {
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+
+  if (!email) {
+    sendHtml(res, 400, renderErrorPage('Email is required.', returnVal), {
+      'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
+    });
+    return;
+  }
+
+  // Server-side 30s cooldown (works without JavaScript)
+  const lastSent = resendCooldownMap.get(email) ?? 0;
+  const msSinceLast = Date.now() - lastSent;
+  if (msSinceLast < RESEND_COOLDOWN_MS) {
+    // Too soon — re-render verify page with wait message, keep existing CSRF
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfBody, {
+      errorMsg: 'Please wait a few seconds before requesting another code.',
+    }));
+    return;
+  }
+
+  try {
+    const clientIp = getClientIp(req);
+    const result = await apiPost(
+      `${config.API_URL}/v1/proxy/email-codes/request`,
+      config.PROXY_TOKEN,
+      { email, client_ip: clientIp },
+    );
+
+    // Generate a fresh CSRF token for the re-rendered page
+    const newCsrf = randomBytes(16)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=/g, '');
+    const newCsrfCookie =
+      `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+
+    if (result.status === 429) {
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
+        errorMsg: 'Too many sign-in attempts. Please try again later.',
+      }), { 'Set-Cookie': newCsrfCookie });
+      return;
+    }
+
+    if (result.status !== 200 && result.status !== 403) {
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
+        errorMsg: 'Could not send a sign-in code. Please try again.',
+      }), { 'Set-Cookie': newCsrfCookie });
+      return;
+    }
+
+    // For both 200 (code sent) and 403 (not on list): same page, same message.
+    // Set cooldown timestamp before rendering.
+    resendCooldownMap.set(email, Date.now());
+
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
+      successMsg: 'If invited, we sent a new code.',
+      countdownSecs: 30,
+    }), { 'Set-Cookie': newCsrfCookie });
+  } catch {
+    const newCsrf = randomBytes(16)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=/g, '');
+    const newCsrfCookie =
+      `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
+      errorMsg: 'Could not send a sign-in code. Please try again.',
+    }), { 'Set-Cookie': newCsrfCookie });
   }
 }
 
@@ -984,6 +1123,11 @@ async function handleRequest(
     }
     if (pathname === '/__ssc/verify' && method === 'POST') {
       await handleVerifyPost(req, res);
+      accessLog(method, rawUrl, res.statusCode, start);
+      return;
+    }
+    if (pathname === '/__ssc/resend' && method === 'POST') {
+      await handleResendPost(req, res);
       accessLog(method, rawUrl, res.statusCode, start);
       return;
     }
