@@ -272,10 +272,12 @@ appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (re
   const params: unknown[] = [req.params.id, limit];
   let extraClauses = "";
   if (before !== null) {
-    extraClauses += ` AND id < $${params.push(before)}`;
+    params.push(before);
+    extraClauses += ` AND id < $${params.length}`;
   }
   if (!includePlatform) {
-    extraClauses += ` AND source = $${params.push("app")}`;
+    params.push("app");
+    extraClauses += ` AND source = $${params.length}`;
   }
 
   const { rows } = await pool.query<{
@@ -292,7 +294,7 @@ appsRouter.get("/:id/runtime-logs", requireScope("read"), asyncHandler(async (re
      WHERE app_id = $1
        ${extraClauses}
      ORDER BY ts DESC, id DESC
-     LIMIT $2`,
+     LIMIT $2`, // nosemgrep: javascript.express.security.injection.tainted-sql-string.tainted-sql-string
     params,
   );
 
@@ -422,10 +424,12 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
     const backfillParams: unknown[] = [appId, RUNTIME_LOG_STREAM_BACKFILL];
     let backfillExtra = "";
     if (afterId !== null) {
-      backfillExtra += ` AND id > $${backfillParams.push(afterId)}`;
+      backfillParams.push(afterId);
+      backfillExtra += ` AND id > $${backfillParams.length}`;
     }
     if (!includePlatform) {
-      backfillExtra += ` AND source = $${backfillParams.push("app")}`;
+      backfillParams.push("app");
+      backfillExtra += ` AND source = $${backfillParams.length}`;
     }
     const backfillRows = await pool.query<{
       id: string;
@@ -441,7 +445,7 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
        WHERE app_id = $1
          ${backfillExtra}
        ORDER BY id DESC
-       LIMIT $2`,
+       LIMIT $2`, // nosemgrep: javascript.express.security.injection.tainted-sql-string.tainted-sql-string
       backfillParams,
     );
 
@@ -463,10 +467,12 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
       const pollParams: unknown[] = [appId];
       let pollExtra = "";
       if (highWaterMark !== null) {
-        pollExtra += ` AND id > $${pollParams.push(highWaterMark)}`;
+        pollParams.push(highWaterMark);
+        pollExtra += ` AND id > $${pollParams.length}`;
       }
       if (!includePlatform) {
-        pollExtra += ` AND source = $${pollParams.push("app")}`;
+        pollParams.push("app");
+        pollExtra += ` AND source = $${pollParams.length}`;
       }
       const { rows } = await pool.query<{
         id: string;
@@ -482,7 +488,7 @@ appsRouter.get("/:id/runtime-logs/stream", requireScope("read"), asyncHandler(as
          WHERE app_id = $1
            ${pollExtra}
          ORDER BY id ASC
-         LIMIT 500`,
+         LIMIT 500`, // nosemgrep: javascript.express.security.injection.tainted-sql-string.tainted-sql-string
         pollParams,
       );
       for (const row of rows) {

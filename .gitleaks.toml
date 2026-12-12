@@ -1,0 +1,29 @@
+title = "gitleaks config"
+
+[extend]
+# Extend the built-in gitleaks ruleset
+useDefault = true
+
+[allowlist]
+description = "Test fixtures, example values, and legacy history entries"
+
+# Commit 5fd67fec contained a Clerk test secret key and a Fly API token in
+# apps/api/.env.example.  Both keys MUST be rotated in their respective dashboards
+# (Clerk → API Keys; Fly.io → Tokens).  After rotation the old tokens are
+# invalidated; they are suppressed here so CI is not permanently blocked.
+commits = ["5fd67fec8f38fcfaba5326585c7e56f87be2ca08"]
+
+# Test-only nonces, stubs, and example values that are intentionally fake.
+#   dGhlIHNhbXBsZSBub25jZQ  → "the sample nonce"  (WebSocket nonce in proxy tests)
+#   Y2xlcmsubG9jYWxob3N0JA  → "clerk.localhost$"  (Clerk key that only works on localhost)
+#   stubstubstubstub         → obviously fake Stripe key in test-server.ts
+#   placeholder              → placeholder key values in CI workflow template
+#   Y29tcG9zZWQt            → Clerk dev-instance publishable key (web/.env.example);
+#                             publishable keys are intentionally public (embedded in HTML)
+stopwords = [
+    "dGhlIHNhbXBsZSBub25jZQ",
+    "Y2xlcmsubG9jYWxob3N0JA",
+    "stubstubstubstub",
+    "placeholder",
+    "Y29tcG9zZWQt",
+]

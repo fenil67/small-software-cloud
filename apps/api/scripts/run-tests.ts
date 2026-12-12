@@ -23142,7 +23142,7 @@ async function main(): Promise<void> {
         let mutated = false;
         try {
           const src = fs.readFileSync(targetPath, "utf8");
-          const needle = "  if (!includePlatform) {\n    extraClauses += ` AND source = $${params.push(\"app\")}`;\n  }";
+          const needle = "  if (!includePlatform) {\n    params.push(\"app\");\n    extraClauses += ` AND source = $${params.length}`;\n  }";
           if (!src.includes(needle)) {
             fail("RL-M10b: could not find source filter to mutate in apps.ts (read API)");
           } else {

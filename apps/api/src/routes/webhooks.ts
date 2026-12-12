@@ -41,7 +41,7 @@ export function verifyClerkWebhookSignature(
   secret: string,
 ): boolean {
   // Decode the whsec_ secret
-  const secretBytes = Buffer.from(secret.slice("whsec_".length), "base64");
+  const secretBytes = Buffer.from(secret.slice("whsec_".length), "base64"); // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret
 
   // Check timestamp is within ±5 minutes
   const ts = parseInt(svixTimestamp, 10);

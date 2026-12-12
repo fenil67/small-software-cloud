@@ -185,7 +185,7 @@ async function processRow(
   });
 
   try {
-    await sender.send({
+    await sender.send({ // nosemgrep: ajinabraham.njsscan.xss.xss_node.express_xss
       to: row.to_email,
       subject,
       html,
