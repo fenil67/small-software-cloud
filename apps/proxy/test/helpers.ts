@@ -356,6 +356,7 @@ export interface ProxyEnv {
   APP_PORT: string;
   SESSION_TTL_SECONDS?: string;
   ACCESS_CACHE_SECONDS?: string;
+  SSC_APP_NAME?: string;
 }
 
 export interface ProxyProcess {

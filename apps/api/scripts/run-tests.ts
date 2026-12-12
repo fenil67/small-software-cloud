@@ -23971,6 +23971,7 @@ async function main(): Promise<void> {
       });
       // 1st from IP B on same email — different IP bucket so not IP-429
       await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_A]);
+      await request("POST", "/test/reset-email-app-otp-map", {});
       const rB1 = await request("POST", "/v1/proxy/email-codes/request", {
         body: { email: EC_IP_EMAIL_A, client_ip: "203.0.113.2" },
         headers: ecHeaders,
@@ -24006,6 +24007,7 @@ async function main(): Promise<void> {
       });
       // Different IP "198.51.100.2" → not 429 from IP limit
       await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_IP_EMAIL_B]);
+      await request("POST", "/test/reset-email-app-otp-map", {});
       const rDiff = await request("POST", "/v1/proxy/email-codes/request", {
         body: { email: EC_IP_EMAIL_B, client_ip: "198.51.100.2" },
         headers: ecHeaders,
@@ -24077,6 +24079,33 @@ async function main(): Promise<void> {
         await request("POST", "/test/enable-email-sender");
         await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
       }
+    }
+
+    // ── EC-16: per-email+app rate limit applies to unlisted emails (privacy fix) ──
+    // After 5 requests, an unlisted email should get 429, not 403.
+    // This prevents inferring list membership from the response.
+    {
+      await request("POST", "/test/reset-email-app-otp-map", {});
+
+      const unlisted = "definitely-not-listed-" + Date.now() + "@noreply.invalid";
+      let last429 = false;
+      for (let i = 1; i <= 6; i++) {
+        const r = await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: unlisted, client_ip: "1.2.3.4" },
+          headers: ecHeaders,
+        });
+        if (i <= 5) {
+          r.status === 403
+            ? ok(`EC-16: request ${i} for unlisted → 403 (expected)`)
+            : fail(`EC-16: request ${i} for unlisted → expected 403`, `got ${r.status}`);
+        } else {
+          last429 = r.status === 429;
+          last429
+            ? ok("EC-16: 6th request for unlisted → 429 (rate-limit applies equally)")
+            : fail("EC-16: 6th request should be 429 regardless of list membership", `got ${r.status} ${JSON.stringify(r.body)}`);
+        }
+      }
+      await request("POST", "/test/reset-email-app-otp-map", {});
     }
 
     // Helper: restart test server for EC mutations

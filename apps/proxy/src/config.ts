@@ -9,6 +9,7 @@ export interface Config {
   APP_PORT: number;
   SESSION_TTL_SECONDS: number;
   ACCESS_CACHE_SECONDS: number;
+  APP_DISPLAY_NAME: string;
 }
 
 function requireEnv(name: string): string {
@@ -75,5 +76,6 @@ export function loadConfig(): Config {
     APP_PORT: optionalInt('APP_PORT', 8080),
     SESSION_TTL_SECONDS: optionalInt('SESSION_TTL_SECONDS', 3600),
     ACCESS_CACHE_SECONDS: optionalInt('ACCESS_CACHE_SECONDS', 60),
+    APP_DISPLAY_NAME: process.env.SSC_APP_NAME ?? '',
   };
 }

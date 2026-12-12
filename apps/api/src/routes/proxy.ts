@@ -100,6 +100,31 @@ export function _resetIpOtpMapForTest(): void {
   _ipOtpMap.clear();
 }
 
+// Per-email+app in-memory rate limit for OTP requests (privacy guard).
+// Tracks all attempt emails, listed or not, so 429 behavior is identical
+// for both listed and unlisted emails. Window: 1 hour, max 5.
+
+interface EmailAppRlEntry { count: number; windowStart: number }
+const _emailAppOtpMap = new Map<string, EmailAppRlEntry>();
+const _EMAIL_APP_OTP_MAX = 5;
+const _EMAIL_APP_OTP_WINDOW_MS = 60 * 60 * 1000;
+
+function checkEmailAppOtpLimit(appId: string, email: string): boolean {
+  const key = `${appId}:${email}`;
+  const now = Date.now();
+  const entry = _emailAppOtpMap.get(key);
+  if (!entry || now - entry.windowStart > _EMAIL_APP_OTP_WINDOW_MS) {
+    _emailAppOtpMap.set(key, { count: 1, windowStart: now });
+    return false;
+  }
+  entry.count++;
+  return entry.count > _EMAIL_APP_OTP_MAX;
+}
+
+export function _resetEmailAppOtpMapForTest(): void {
+  _emailAppOtpMap.clear();
+}
+
 // ── POST /codes ───────────────────────────────────────────────────────────────
 
 proxyRouter.post(
@@ -476,6 +501,12 @@ proxyRouter.post(
     }
     if (appRows[0].suspended_at !== null) {
       res.status(403).json({ error: "app_suspended" });
+      return;
+    }
+
+    // Per-email+app rate limit (privacy: applies to listed and unlisted emails alike)
+    if (checkEmailAppOtpLimit(appId, rawEmail)) {
+      res.status(429).json({ error: "too_many_requests" });
       return;
     }
 
