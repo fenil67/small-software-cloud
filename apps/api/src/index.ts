@@ -9,6 +9,7 @@ import { clerkMiddleware } from "@clerk/express";
 import { safeErr } from "./lib/safeErr";
 import { installProcessHandlers } from "./lib/processHandlers";
 import { requestIdMiddleware, errorHandlerMiddleware } from "./middleware/errorHandler";
+import { checkProxyImageOrg } from "./lib/proxyImageGuard";
 
 // ─── Process-level safety nets ────────────────────────────────────────────────
 // Last-resort guards: uncaughtException exits 1; unhandledRejection only logs.
@@ -51,6 +52,18 @@ installProcessHandlers();
         "(e.g. registry.fly.io/my-proxy@sha256:<64-hex-chars>).",
     );
     process.exit(1);
+  }
+
+  // PROXY_IMAGE repo must match the deploy org (personal → ssc-proxy-image, utir-staging → ssc-proxy-image-staging)
+  if (process.env.SSC_TEST !== "1") {
+    const orgResult = checkProxyImageOrg(proxyImage, process.env.FLY_ORG_SLUG ?? "");
+    if (!orgResult.ok) {
+      console.error(orgResult.message);
+      process.exit(1);
+    }
+    if (orgResult.warning) {
+      console.warn(orgResult.warning);
+    }
   }
 
   // API_PUBLIC_URL must be https (http://localhost allowed when SSC_TEST=1)

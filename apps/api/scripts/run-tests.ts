@@ -6378,6 +6378,44 @@ async function main(): Promise<void> {
         : fail("AE1: http://localhost should be accepted when SSC_TEST=1");
     }
 
+    // ── AE1b: PROXY_IMAGE org guard (pure function, in-process) ───────────────
+    {
+      const { checkProxyImageOrg } = require("../src/lib/proxyImageGuard");
+      const digest = "b".repeat(64);
+      const stagingImg = `registry.fly.io/ssc-proxy-image-staging@sha256:${digest}`;
+      const prodImg    = `registry.fly.io/ssc-proxy-image@sha256:${digest}`;
+
+      // 1. staging org + staging repo → ok
+      const r1 = checkProxyImageOrg(stagingImg, "utir-staging");
+      r1.ok === true && !r1.warning
+        ? ok("AE1b: staging org + staging repo → ok")
+        : fail("AE1b: staging org + staging repo should be ok", JSON.stringify(r1));
+
+      // 2. staging org + production repo → error message mentioning utir-staging
+      const r2 = checkProxyImageOrg(prodImg, "utir-staging");
+      r2.ok === false && typeof r2.message === "string" && r2.message.includes("utir-staging")
+        ? ok("AE1b: staging org + production repo → error with utir-staging in message")
+        : fail("AE1b: staging org + production repo should error", JSON.stringify(r2));
+
+      // 3. production org + production repo → ok
+      const r3 = checkProxyImageOrg(prodImg, "personal");
+      r3.ok === true && !r3.warning
+        ? ok("AE1b: production org + production repo → ok")
+        : fail("AE1b: production org + production repo should be ok", JSON.stringify(r3));
+
+      // 4. production org + staging repo → error message mentioning personal
+      const r4 = checkProxyImageOrg(stagingImg, "personal");
+      r4.ok === false && typeof r4.message === "string" && r4.message.includes("personal")
+        ? ok("AE1b: production org + staging repo → error with personal in message")
+        : fail("AE1b: production org + staging repo should error", JSON.stringify(r4));
+
+      // 5. unknown org → ok with warning mentioning the org slug
+      const r5 = checkProxyImageOrg(prodImg, "some-other-org");
+      r5.ok === true && typeof r5.warning === "string" && r5.warning.includes("some-other-org")
+        ? ok("AE1b: unknown org → ok with warning mentioning org slug")
+        : fail("AE1b: unknown org should ok+warn", JSON.stringify(r5));
+    }
+
     // ── AE2: fly.toml structure — full structural parsing across all app types ──
     {
       // Helper: call gen-fly-toml and parse the machine_config JSON from the
@@ -7423,6 +7461,42 @@ async function main(): Promise<void> {
       r1c.status === 403 && (r1c.body as any).error === "admin_required"
         ? ok("AF1c: Clerk user not in admin list → 403 admin_required")
         : fail("AF1c: unregistered Clerk should 403", `got ${r1c.status} ${JSON.stringify(r1c.body)}`);
+    }
+
+    // ── AF1d: PROXY_IMAGE org mismatch → exit 1 (spawns dist/index.js) ────────
+    {
+      const { env: af1dEnv, cleanup: af1dCleanup } = makeProdEnv(14103, {
+        // personal org but staging image → mismatch; set https URLs + OTP secret
+        // so all earlier startup checks pass and only the org check fires.
+        FLY_ORG_SLUG: "personal",
+        PROXY_IMAGE: `registry.fly.io/ssc-proxy-image-staging@sha256:${"c".repeat(64)}`,
+        API_PUBLIC_URL: "https://api.test.example",
+        WEB_URL: "https://app.test.example",
+        EMAIL_OTP_SECRET: "a".repeat(64),
+      });
+      // Remove SSC_TEST so the org guard actually runs (makeProdEnv sets it to "1").
+      delete af1dEnv.SSC_TEST;
+      try {
+        const af1d = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          let stderr = "";
+          const child = require("child_process").spawn(process.execPath, [distEntry], {
+            cwd: path.join(__dirname, ".."),
+            env: af1dEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+          child.on("close", (code: number | null) => resolve({ code, stderr }));
+          setTimeout(() => { child.kill("SIGTERM"); resolve({ code: null, stderr }); }, 15000);
+        });
+        af1d.code === 1
+          ? ok("AF1d: PROXY_IMAGE org mismatch → exit 1")
+          : fail("AF1d: org mismatch should exit 1", `exit=${af1d.code} stderr=${af1d.stderr.slice(0, 200)}`);
+        af1d.stderr.includes("[startup] FATAL: PROXY_IMAGE points at")
+          ? ok("AF1d: stderr contains PROXY_IMAGE org mismatch message")
+          : fail("AF1d: stderr missing PROXY_IMAGE org mismatch message", af1d.stderr.slice(0, 300));
+      } finally {
+        af1dCleanup();
+      }
     }
 
     // ── AF2: non-admin callers → 403 on every admin endpoint ─────────────────
