@@ -1068,7 +1068,7 @@ describe('email OTP sign-in', () => {
     assert.equal(res.status, 401);
   });
 
-  it('POST /__ssc/login when API returns 403 (not on list) → error page', async () => {
+  it('POST /__ssc/login when API returns 403 (not on list) → verify form shown (user enumeration prevention)', async () => {
     fakeApi.reset();
     fakeApi.emailCodeRequest = { status: 403, body: { error: 'not_on_access_list' } };
     const { state, cookie } = await getLoginStatePair();
@@ -1083,7 +1083,12 @@ describe('email OTP sign-in', () => {
       body,
     });
     assert.equal(res.status, 200);
-    assert.ok(res.body.includes('not on the access list'), `expected access-list message, got: ${res.body.slice(0, 200)}`);
+    assert.ok(res.body.includes('/__ssc/verify'), `verify form should be rendered, got: ${res.body.slice(0, 200)}`);
+    assert.ok(!res.body.includes('not on the access list'), 'must not leak access list status');
+    // __ssc_verify_csrf cookie must be set
+    const setCookies = [res.headers['set-cookie'] ?? []].flat();
+    const csrfCookie = setCookies.find((c) => c.startsWith('__ssc_verify_csrf='));
+    assert.ok(csrfCookie, '__ssc_verify_csrf cookie must be set even on 403');
   });
 
   it('POST /__ssc/verify with correct code → creates session and redirects', async () => {
@@ -1136,7 +1141,7 @@ describe('email OTP sign-in', () => {
     assert.ok(expiredCsrf, '__ssc_verify_csrf should be expired after verify');
   });
 
-  it('POST /__ssc/verify with wrong CSRF → 401', async () => {
+  it('POST /__ssc/verify with wrong CSRF → session-expired error page', async () => {
     const res = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/verify`,
@@ -1146,12 +1151,13 @@ describe('email OTP sign-in', () => {
       },
       body: 'email=alice%40example.com&code=123456&csrf=wrongtoken&return=%2F',
     });
-    assert.equal(res.status, 401);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes('session expired') || res.body.includes('expired'), 'expected expired session message');
   });
 
   it('POST /__ssc/verify with wrong code (API 400) → re-renders verify form', async () => {
     fakeApi.reset();
-    fakeApi.emailCodeVerify = { status: 400, body: { error: 'invalid_code' } };
+    fakeApi.emailCodeVerify = { status: 400, body: { error: 'invalid_code', attempts_remaining: 3 } };
 
     const verifyRes = await httpRequest({
       method: 'POST',
@@ -1168,6 +1174,7 @@ describe('email OTP sign-in', () => {
     const setCookies = [verifyRes.headers['set-cookie'] ?? []].flat();
     const newCsrf = setCookies.find((c) => c.startsWith('__ssc_verify_csrf=') && !c.includes('Max-Age=0'));
     assert.ok(newCsrf, 'a new verify CSRF cookie should be set for retry');
+    assert.ok(verifyRes.body.includes('3 attempt'), 'verify form should show attempts remaining');
   });
 
   it('email session forwards x-ssc-user-email but not x-ssc-user-id', async () => {
@@ -1265,6 +1272,72 @@ describe('email OTP sign-in', () => {
       '127.0.0.1',
       'client_ip should fall back to socket address when no Fly-Client-IP',
     );
+  });
+
+  it('POST /__ssc/verify with code_not_found (API 400) → verify form with replaced/expired message', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeVerify = { status: 400, body: { error: 'code_not_found' } };
+
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_verify_csrf=csrftoken123',
+      },
+      body: 'email=alice%40example.com&code=000000&csrf=csrftoken123&return=%2F',
+    });
+    assert.equal(verifyRes.status, 200, `expected 200, got ${verifyRes.status}`);
+    assert.ok(verifyRes.body.includes('replaced') || verifyRes.body.includes('expired'), 'should show replaced/expired message');
+    assert.ok(verifyRes.body.includes('/__ssc/login'), 'should include link back to login');
+  });
+
+  it('POST /__ssc/verify with expired code (API 400 expired) → verify form with expired message + back link', async () => {
+    fakeApi.reset();
+    fakeApi.emailCodeVerify = { status: 400, body: { error: 'expired' } };
+
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: '__ssc_verify_csrf=csrftoken123',
+      },
+      body: 'email=alice%40example.com&code=000000&csrf=csrftoken123&return=%2F',
+    });
+    assert.equal(verifyRes.status, 200, `expected 200, got ${verifyRes.status}`);
+    assert.ok(verifyRes.body.includes('expired'), 'should show expired message');
+    assert.ok(verifyRes.body.includes('/__ssc/login'), 'should include back link');
+  });
+
+  it('POST /__ssc/verify with wrong CSRF (missing cookie) → session-expired page (not raw 401)', async () => {
+    const verifyRes = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/verify`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'email=alice%40example.com&code=123456&csrf=sometoken&return=%2F',
+    });
+    assert.equal(verifyRes.status, 200, `should return 200 not 401, got ${verifyRes.status}`);
+    assert.ok(
+      verifyRes.body.includes('expired') || verifyRes.body.includes('session'),
+      'should show session-expired message',
+    );
+  });
+
+  it('verify page shows generic "If you have access" copy (not "We sent a 6-digit code")', async () => {
+    fakeApi.reset();
+    const { state, cookie } = await getLoginStatePair();
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${proxyUrl}/__ssc/login`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_state=${cookie}`,
+      },
+      body: `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`,
+    });
+    assert.ok(res.body.includes('If you have access'), 'verify page should use generic "If you have access" copy');
+    assert.ok(!res.body.includes('We sent a 6-digit code'), 'verify page must not reveal whether email is listed');
   });
 });
 

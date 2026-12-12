@@ -547,6 +547,8 @@ proxyRouter.post(
       }).catch((err: unknown) => {
         console.error(`[email-otp] send failed for app ${appId}: ${safeErr(err)}`);
       });
+    } else {
+      console.log(`[email-otp] email sending disabled; code not sent for app ${appId}`);
     }
 
     recordActivity({
@@ -623,7 +625,7 @@ proxyRouter.post(
       };
 
       const row = rows[0];
-      if (!row) { await rollbackAndDeny("invalid_code"); return; }
+      if (!row) { await rollbackAndDeny("code_not_found"); return; }
       if (new Date() > new Date(row.expires_at)) {
         await client.query("ROLLBACK");
         res.status(400).json({ error: "expired" });
@@ -660,7 +662,7 @@ proxyRouter.post(
         if (row.attempts + 1 >= 5) {
           res.status(429).json({ error: "max_attempts" });
         } else {
-          res.status(400).json({ error: "invalid_code" });
+          res.status(400).json({ error: "invalid_code", attempts_remaining: 5 - (row.attempts + 1) });
         }
         return;
       }

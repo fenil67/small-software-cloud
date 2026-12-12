@@ -282,7 +282,12 @@ function renderLoginPage(returnVal: string, stateVal: string): string {
 }
 
 /** Render the verify page (shown after a code is sent). */
-function renderVerifyPage(email: string, returnVal: string, csrfToken: string): string {
+function renderVerifyPage(
+  email: string,
+  returnVal: string,
+  csrfToken: string,
+  opts?: { errorMsg?: string; backHint?: boolean },
+): string {
   const eEmail = escHtml(email);
   const eMasked = escHtml(maskEmail(email));
   const eReturn = escHtml(returnVal);
@@ -303,12 +308,15 @@ function renderVerifyPage(email: string, returnVal: string, csrfToken: string): 
     .btn-primary{background:#0d0d0d;color:#fff}
     input[type=text]{width:100%;padding:9px 12px;border:1px solid #d4d4d4;border-radius:8px;font-size:24px;font-weight:600;letter-spacing:0.2em;text-align:center;box-sizing:border-box;margin-bottom:8px;outline:none;font-family:ui-monospace,monospace}
     input[type=text]:focus{border-color:#0d0d0d}
+    .msg-error{margin:12px 0 4px;padding:10px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#991b1b}
+    .msg-hint{font-size:13px;margin:8px 0 0;color:#555}
+    .msg-hint a{color:#0d0d0d}
   </style>
 </head>
 <body>
 <div class="card">
   <h1>Check your email</h1>
-  <p>We sent a 6-digit code to <strong>${eMasked}</strong>. It expires in 10 minutes.</p>
+  <p>If you have access, we sent a code to <strong>${eMasked}</strong>. It expires in 10 minutes.</p>
   <form method="POST" action="/__ssc/verify">
     <input type="hidden" name="return" value="${eReturn}">
     <input type="hidden" name="email" value="${eEmail}">
@@ -316,6 +324,8 @@ function renderVerifyPage(email: string, returnVal: string, csrfToken: string): 
     <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
     <button type="submit" class="btn btn-primary">Sign in</button>
   </form>
+  ${opts?.errorMsg ? `<div class="msg-error">${escHtml(opts.errorMsg)}</div>` : ''}
+  ${opts?.backHint ? `<p class="msg-hint"><a href="/__ssc/login?return=${eReturn}">Request a new code</a></p>` : ''}
 </div>
 </body>
 </html>`;
@@ -539,10 +549,18 @@ async function handleLoginPost(
     );
 
     if (result.status === 403) {
-      sendHtml(res, 200, renderErrorPage(
-        'Your email address is not on the access list for this app.',
-        returnVal,
-      ));
+      // User enumeration prevention: show the same verify page regardless of access list status.
+      // No code was sent, but the UI is identical to the success path.
+      const deniedCsrf = randomBytes(16)
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=/g, '');
+      const deniedCsrfCookie =
+        `__ssc_verify_csrf=${deniedCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, deniedCsrf), {
+        'Set-Cookie': deniedCsrfCookie,
+      });
       return;
     }
 
@@ -609,7 +627,7 @@ async function handleVerifyPost(
   const cookies = parseCookies(req.headers.cookie);
   const csrfCookie = cookies.get('__ssc_verify_csrf') ?? '';
   if (!csrfBody || !csrfCookie) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', {
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
     });
     return;
@@ -621,7 +639,7 @@ async function handleVerifyPost(
   const cbPad = Buffer.concat([cb, Buffer.alloc(cLen - cb.length)]);
   const csrfOk = ca.length === cb.length && timingSafeEqual(caPad, cbPad);
   if (!csrfOk) {
-    sendHtml(res, 401, '<h1>401 Unauthorized</h1>', {
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
     });
     return;
@@ -644,14 +662,14 @@ async function handleVerifyPost(
 
     if (result.status === 429) {
       sendHtml(res, 200, renderErrorPage(
-        'Too many incorrect attempts. Please request a new code.',
+        'Too many attempts. Request a new code.',
         returnVal,
       ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
       return;
     }
 
     if (result.status !== 200) {
-      // Regenerate verify CSRF so user can try again
+      // Regenerate verify CSRF so user can try again with fresh token
       const newCsrf = randomBytes(16)
         .toString('base64')
         .replace(/\+/g, '-')
@@ -660,7 +678,24 @@ async function handleVerifyPost(
       const newCsrfCookie =
         `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
 
-      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf), {
+      const apiBody = result.body as { error?: string; attempts_remaining?: number };
+      let errorMsg: string;
+      let backHint = false;
+      if (apiBody.error === 'code_not_found') {
+        errorMsg = 'This code was replaced or has expired. Use the newest code we sent.';
+        backHint = true;
+      } else if (apiBody.error === 'expired') {
+        errorMsg = 'This code has expired.';
+        backHint = true;
+      } else {
+        // invalid_code — show attempts remaining when available
+        const rem = typeof apiBody.attempts_remaining === 'number' ? apiBody.attempts_remaining : null;
+        errorMsg = rem !== null
+          ? `Wrong code — ${rem} attempt${rem === 1 ? '' : 's'} remaining.`
+          : 'Wrong code, try again.';
+      }
+
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, { errorMsg, backHint }), {
         'Set-Cookie': newCsrfCookie,
       });
       return;
