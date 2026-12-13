@@ -11,7 +11,15 @@ description = "Test fixtures, example values, and legacy history entries"
 # apps/api/.env.example.  Both keys MUST be rotated in their respective dashboards
 # (Clerk → API Keys; Fly.io → Tokens).  After rotation the old tokens are
 # invalidated; they are suppressed here so CI is not permanently blocked.
-commits = ["5fd67fec8f38fcfaba5326585c7e56f87be2ca08"]
+#
+# Commit 0b6004b9 introduced scrubber unit tests containing fm2_XYZabc123 —
+# a fake Fly token used as a test fixture to prove the scrubber pattern fires.
+# The value was replaced with fm2_FAKE000EXAMPLE in the next commit; suppressed
+# here so the full-history scan does not permanently flag the old commit.
+commits = [
+    "5fd67fec8f38fcfaba5326585c7e56f87be2ca08",
+    "0b6004b9924046d694e694841814b8027158c71e",
+]
 
 # Test-only nonces, stubs, and example values that are intentionally fake.
 #   dGhlIHNhbXBsZSBub25jZQ  → "the sample nonce"  (WebSocket nonce in proxy tests)
@@ -28,11 +36,10 @@ stopwords = [
     "Y29tcG9zZWQt",
 ]
 
-# Scrubber unit-test files contain intentionally fake tokens (e.g. fm2_XYZabc123)
-# that must match the scrubber regexes to prove they are caught.  Every value in
-# these files is a test fixture — none is a real credential.  Commit 0b6004b9
-# introduced the web test with fm2_XYZabc123 (generic-api-key rule).
-paths = [
-    '''apps/web/lib/__tests__/sentryScrubber\.test\.ts''',
-    '''apps/api/scripts/run-tests\.ts''',
+# Scrubber test fixtures use values containing FAKE000EXAMPLE or FAKE000 to signal
+# that they are not real credentials.  The regex below suppresses any finding whose
+# matched secret contains that substring, so future scrubber tests do not need a
+# new commit allowlist entry as long as they follow the same naming convention.
+regexes = [
+    '''FAKE000''',
 ]
