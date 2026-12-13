@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { initSentry } from "./lib/sentry"; initSentry(); // must run before other imports
 import { execFileSync } from "child_process";
 import { gitEnv, flyctlEnv } from "./lib/childEnv";
 import express from "express";

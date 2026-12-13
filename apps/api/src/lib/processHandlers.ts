@@ -1,4 +1,5 @@
 import { safeErr } from "./safeErr";
+import { captureException } from "./sentry";
 
 /**
  * Installs process-level last-resort handlers.
@@ -14,10 +15,12 @@ import { safeErr } from "./safeErr";
 export function installProcessHandlers(): void {
   process.on("uncaughtException", (err) => {
     console.error("[process] uncaughtException", safeErr(err));
+    captureException(err, { source: "uncaughtException" });
     process.exit(1);
   });
 
   process.on("unhandledRejection", (reason) => {
     console.error("[process] unhandledRejection", safeErr(reason));
+    captureException(reason, { source: "unhandledRejection" });
   });
 }

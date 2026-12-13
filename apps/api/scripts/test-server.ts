@@ -2190,6 +2190,12 @@ app.get("/test/get-webhook-url", (_req, res) => {
   res.json({ url: process.env.ALERT_DISCORD_WEBHOOK_URL ?? "" });
 });
 
+// POST /test/sentry-test-error — throws a synthetic error to exercise the Sentry capture path.
+// Since SENTRY_DSN is never set in test mode the error is only logged, not sent to Sentry.
+app.post("/test/sentry-test-error", (_req, _res) => {
+  throw new Error("Sentry integration test error — SSC_TEST=1");
+});
+
 // POST /test/set-discord-fail { fail: bool }
 app.post("/test/set-discord-fail", (req, res) => {
   _discordFailMode = !!(req.body as { fail?: boolean }).fail;

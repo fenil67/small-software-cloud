@@ -24316,6 +24316,99 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  section("SS: Sentry scrubber unit tests (in-process)");
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    const { scrubString, scrubEvent, scrubBreadcrumb } = await import("../src/lib/sentryScrubber");
+
+    // SS-1: email addresses are replaced
+    {
+      const out = scrubString("Login failed for alice@corp.io");
+      out === "Login failed for [email]"
+        ? ok("SS-1 email → [email]")
+        : fail("SS-1 email not redacted", out);
+    }
+
+    // SS-2: Bearer token redacted
+    {
+      const out = scrubString("Authorization: Bearer FAKE000EXAMPLE000TOKEN");
+      out === "Authorization: Bearer [REDACTED]"
+        ? ok("SS-2 Bearer token → [REDACTED]")
+        : fail("SS-2 Bearer not redacted", out);
+    }
+
+    // SS-3: ssc_ API key redacted
+    {
+      const out = scrubString("used key ssc_FAKE000EXAMPLE in request");
+      out === "used key ssc_[REDACTED] in request"
+        ? ok("SS-3 ssc_ key → [REDACTED]")
+        : fail("SS-3 ssc_ key not redacted", out);
+    }
+
+    // SS-4: Clerk sk_test_ key redacted
+    {
+      const out = scrubString("sk_test_FAKE000EXAMPLE");
+      out === "sk_test_[REDACTED]"
+        ? ok("SS-4 sk_test_ key → [REDACTED]")
+        : fail("SS-4 sk_test_ not redacted", out);
+    }
+
+    // SS-5: Authorization header redacted in scrubEvent
+    {
+      const event = { request: { headers: { Authorization: "Bearer tok", "content-type": "application/json" } } };
+      const result = scrubEvent(event);
+      result.request!.headers!["Authorization"] === "[REDACTED]" && result.request!.headers!["content-type"] === "application/json"
+        ? ok("SS-5 Authorization header → [REDACTED], safe header preserved")
+        : fail("SS-5 Authorization header not properly redacted", JSON.stringify(result.request?.headers));
+    }
+
+    // SS-6: request body (data) removed
+    {
+      const event = { request: { data: { password: "s3cr3t" } } };
+      const result = scrubEvent(event);
+      result.request!.data === undefined
+        ? ok("SS-6 request data removed")
+        : fail("SS-6 request data not removed", JSON.stringify(result.request?.data));
+    }
+
+    // SS-7: cookies and env removed
+    {
+      const event = { request: { cookies: { session: "abc" }, env: { DATABASE_URL: "postgres://..." } } };
+      const result = scrubEvent(event);
+      result.request!.cookies === undefined && result.request!.env === undefined
+        ? ok("SS-7 cookies and env removed")
+        : fail("SS-7 cookies/env not removed");
+    }
+
+    // SS-8: sensitive query param redacted (string form)
+    {
+      const event = { request: { query_string: "?code=abc123&foo=bar" } };
+      const result = scrubEvent(event);
+      result.request!.query_string === "?code=[REDACTED]&foo=bar"
+        ? ok("SS-8 code param → [REDACTED]")
+        : fail("SS-8 code param not redacted", String(result.request?.query_string));
+    }
+
+    // SS-9: breadcrumb message scrubbed
+    {
+      const bc = { message: "Fetching data for user@test.com" };
+      const result = scrubBreadcrumb(bc);
+      result.message === "Fetching data for [email]"
+        ? ok("SS-9 breadcrumb email → [email]")
+        : fail("SS-9 breadcrumb email not redacted", result.message);
+    }
+
+    // SS-10: original event is not mutated (scrubBreadcrumb returns a copy)
+    {
+      const bc = { message: "user@example.com logged in" };
+      scrubBreadcrumb(bc);
+      bc.message === "user@example.com logged in"
+        ? ok("SS-10 original breadcrumb not mutated")
+        : fail("SS-10 original breadcrumb was mutated");
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   // Summary
   // ════════════════════════════════════════════════════════════════════════════
   console.log("\n" + B("─".repeat(50)));
