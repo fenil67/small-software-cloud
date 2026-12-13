@@ -12331,7 +12331,7 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
-  section("AR: Activity log — T1–T8, M1–M8");
+  section("AR: Activity log — T1–T10, M1–M9");
   // ════════════════════════════════════════════════════════════════════════════
   {
     // Admin Clerk ID: matches PLATFORM_ADMIN_CLERK_IDS in test-server.ts
@@ -13509,6 +13509,194 @@ async function main(): Promise<void> {
       await pool.query("DELETE FROM apps WHERE id IN ($1,$2)", [t9AppId, t9DelAppId]);
       await pool.query("DELETE FROM orgs WHERE id=$1", [t9OrgId]);
       await pool.query("DELETE FROM users WHERE id=$1", [t9UserId]);
+    }
+
+    // ── AR-T10: chip event_type filter (comma-separated multi-type) ───────────
+    {
+      // Fresh slate for chip tests
+      const t10Clear = await pool.connect();
+      try {
+        await t10Clear.query("BEGIN");
+        await t10Clear.query("SET LOCAL ssc.allow_erase = 'on'");
+        await t10Clear.query("DELETE FROM activity_events");
+        await t10Clear.query("COMMIT");
+      } catch { await t10Clear.query("ROLLBACK").catch(() => {}); } finally { t10Clear.release(); }
+
+      // One event per chip — seed first representative type for each chip
+      const chipSeeds = [
+        { chip: "Visits",    types: ["app.visit", "email.otp_requested", "email.otp_signed_in"],                                           seed: "app.visit" },
+        { chip: "Deploys",   types: ["deploy.started", "deploy.succeeded", "deploy.failed"],                                               seed: "deploy.started" },
+        { chip: "People",    types: ["user.signed_in", "clerk.user_created", "clerk.user_updated", "clerk.user_deleted",
+                                     "clerk.org_created", "clerk.org_updated", "clerk.org_deleted",
+                                     "clerk.membership_created", "clerk.membership_updated", "clerk.membership_deleted",
+                                     "member.invited", "member.invitation_revoked", "member.role_changed",
+                                     "member.removed", "member.left", "user.account_deleted"],                                             seed: "user.signed_in" },
+        { chip: "API keys",  types: ["key.created", "key.revoked", "key.auth_failed"],                                                    seed: "key.created" },
+        { chip: "Watchdog",  types: ["app.suspended", "app.unsuspended", "watchdog.alert"],                                               seed: "app.suspended" },
+        { chip: "Admin",     types: ["app.created", "app.deleted", "admin.activity_exported", "admin.person_erased", "env.set", "env.unset"], seed: "app.created" },
+        { chip: "Workspace", types: ["workspace.deleted"],                                                                                 seed: "workspace.deleted" },
+      ] as const;
+
+      const t10Ids: Record<string, string> = {};
+      for (const { seed } of chipSeeds) {
+        const { rows } = await pool.query<{ id: string }>(
+          `INSERT INTO activity_events (event_type, actor_type, metadata) VALUES ($1, 'system', '{}') RETURNING id`,
+          [seed],
+        );
+        t10Ids[seed] = rows[0].id;
+      }
+
+      // T10a–g: each chip's comma-separated filter returns its event and no alien events
+      for (const { chip, types, seed } of chipSeeds) {
+        const qs = types.join(",");
+        const r = await request("GET", `/v1/admin/activity?event_type=${encodeURIComponent(qs)}`, { headers: adminHeaders });
+        if (r.status === 200) {
+          const evs = ((r.body as { events?: unknown[] }).events ?? []) as Array<{ id: string; event_type: string }>;
+          const hasOwn = evs.some((e) => e.id === t10Ids[seed]);
+          const alien  = evs.find((e) => !(types as readonly string[]).includes(e.event_type));
+          hasOwn
+            ? ok(`AR-T10: chip '${chip}' filter returns its event (${seed})`)
+            : fail(`AR-T10: chip '${chip}' filter missing expected event`, seed);
+          !alien
+            ? ok(`AR-T10: chip '${chip}' filter returns no alien events`)
+            : fail(`AR-T10: chip '${chip}' filter leaked alien event`, alien?.event_type ?? "unknown");
+        } else {
+          fail(`AR-T10: chip '${chip}' GET /activity failed ${r.status}`);
+        }
+      }
+
+      // T10h: chip + search combo
+      const { rows: t10OrgRows } = await pool.query<{ id: string }>(
+        `INSERT INTO orgs (clerk_org_id, name, slug)
+         VALUES ('clerk_ar_t10_org','AR-T10-UniqueOrg','ar-t10-org') RETURNING id`,
+      );
+      const t10OrgId = t10OrgRows[0].id;
+      const { rows: t10SearchEvRows } = await pool.query<{ id: string }>(
+        `INSERT INTO activity_events (event_type, actor_type, metadata, org_id)
+         VALUES ('deploy.started','system','{}',$1) RETURNING id`,
+        [t10OrgId],
+      );
+      const t10SearchEvId = t10SearchEvRows[0].id;
+
+      const deployQs = "deploy.started,deploy.succeeded,deploy.failed";
+      const comboR = await request(
+        "GET",
+        `/v1/admin/activity?event_type=${encodeURIComponent(deployQs)}&q=AR-T10-UniqueOrg`,
+        { headers: adminHeaders },
+      );
+      if (comboR.status === 200) {
+        const evs = ((comboR.body as { events?: unknown[] }).events ?? []) as Array<{ id: string }>;
+        evs.some((e) => e.id === t10SearchEvId)
+          ? ok("AR-T10h: chip filter + q= returns matched event")
+          : fail("AR-T10h: chip + search combo did not find the event");
+      } else {
+        fail(`AR-T10h: chip + search combo failed ${comboR.status}`);
+      }
+
+      // T10i: chip + future time range excludes all events
+      const futureFrom = new Date(Date.now() + 60_000).toISOString();
+      const rangeR = await request(
+        "GET",
+        `/v1/admin/activity?event_type=${encodeURIComponent(deployQs)}&from=${encodeURIComponent(futureFrom)}`,
+        { headers: adminHeaders },
+      );
+      if (rangeR.status === 200) {
+        const evs = ((rangeR.body as { events?: unknown[] }).events ?? []) as unknown[];
+        evs.length === 0
+          ? ok("AR-T10i: chip + future from= returns empty (time range excludes events)")
+          : fail(`AR-T10i: chip + from= should return 0 events, got ${evs.length}`);
+      } else {
+        fail(`AR-T10i: chip + time range GET /activity failed ${rangeR.status}`);
+      }
+
+      // Cleanup
+      await pool.query("DELETE FROM orgs WHERE id=$1", [t10OrgId]);
+    }
+
+    // ── AR-M9: mutation — parseEventTypes no-split → chip filter matches nothing ─
+    {
+      const arm9Path = path.resolve(__dirname, "../src/routes/activityAdmin.ts");
+      const arm9Bak  = arm9Path + ".bak";
+      let arm9Mutated = false;
+
+      const { execSync: arm9Exec, spawn: arm9Spawn } = require("child_process") as typeof import("child_process");
+      const arm9Kill = () => {
+        try {
+          arm9Exec(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+      const arm9Start = () => {
+        const child = arm9Spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        const src = fs.readFileSync(arm9Path, "utf8");
+        // Mutation: make parseEventTypes return the whole raw string as a single element
+        // — equivalent to the old `= $N` exact-match bug (comma-joined string never matches)
+        const ORIGINAL = `  return raw\n    .split(",")\n    .map((s) => s.trim())\n    .filter((s) => s.length > 0);`;
+        const MUTATED  = `  return [raw]; // MUTATED — no splitting`;
+        const mutatedSrc = src.replace(ORIGINAL, MUTATED);
+        if (mutatedSrc === src) {
+          fail("AR-M9 (.bak): mutation target not found in activityAdmin.ts");
+        } else {
+          fs.writeFileSync(arm9Bak, src);
+          fs.writeFileSync(arm9Path, mutatedSrc);
+          arm9Mutated = true;
+
+          arm9Kill();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          arm9Start();
+          await waitForServer(60);
+
+          // Seed deploy events that the chip filter must split to find
+          await pool.query(
+            `INSERT INTO activity_events (event_type, actor_type, metadata) VALUES ('deploy.started','system','{}')`,
+          );
+          await pool.query(
+            `INSERT INTO activity_events (event_type, actor_type, metadata) VALUES ('deploy.succeeded','system','{}')`,
+          );
+
+          const deployQs = "deploy.started,deploy.succeeded,deploy.failed";
+          const m9R = await request(
+            "GET",
+            `/v1/admin/activity?event_type=${encodeURIComponent(deployQs)}`,
+            { headers: adminHeaders },
+          );
+          if (m9R.status === 200) {
+            const evs = ((m9R.body as { events?: unknown[] }).events ?? []) as unknown[];
+            evs.length === 0
+              ? ok("AR-M9 (.bak): parseEventTypes no-split → chip filter returns 0 events (correctly broken)")
+              : fail("AR-M9 (.bak): mutation did not break chip filter", `${evs.length} events still returned`);
+          } else {
+            fail(`AR-M9 (.bak): GET /activity returned ${m9R.status} under mutation`);
+          }
+        }
+      } finally {
+        arm9Kill();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (arm9Mutated && fs.existsSync(arm9Bak)) {
+          fs.writeFileSync(arm9Path, fs.readFileSync(arm9Bak, "utf8"));
+          fs.unlinkSync(arm9Bak);
+        }
+        arm9Start();
+        await waitForServer(60);
+        // Restore global high limit — restart drops maxApps:50 set at suite start
+        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+      }
     }
   }
 

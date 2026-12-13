@@ -24,6 +24,14 @@ import {
 export const activityAdminRouter = Router();
 activityAdminRouter.use(requireAuth);
 
+/** Split a comma-separated event_type param into individual type strings. */
+function parseEventTypes(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 /** Separate router for GET /v1/admin/stats (same 404-for-non-admins guard). */
 export const adminStatsRouter = Router();
 adminStatsRouter.use(requireAuth);
@@ -255,8 +263,11 @@ activityAdminRouter.get(
     let pi = 1;
 
     if (event_type) {
-      conditions.push(`ae.event_type = $${pi++}`);
-      params.push(event_type);
+      const types = parseEventTypes(event_type);
+      if (types.length > 0) {
+        conditions.push(`ae.event_type = ANY($${pi++}::text[])`);
+        params.push(types);
+      }
     }
     if (org_id && isUuid(org_id)) {
       conditions.push(`ae.org_id = $${pi++}`);
@@ -513,8 +524,11 @@ activityAdminRouter.get(
     }
 
     if (event_type) {
-      conditions.push(`ae.event_type = $${pi++}`);
-      params.push(event_type);
+      const types = parseEventTypes(event_type);
+      if (types.length > 0) {
+        conditions.push(`ae.event_type = ANY($${pi++}::text[])`);
+        params.push(types);
+      }
     }
     if (org_id && isUuid(org_id)) {
       conditions.push(`ae.org_id = $${pi++}`);
