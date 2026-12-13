@@ -11,6 +11,7 @@ import { eventBus } from "../lib/eventBus";
 import { createFlyApp, destroyFlyApp, checkFlyAppExists, createEgressPolicy, listMachines, destroyMachine } from "./flyClient";
 import { networkForOrg } from "../lib/flyNetwork";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
+import { captureException } from "../lib/sentry";
 import { gitEnv, flyctlEnv } from "../lib/childEnv";
 import { parseGithubUrl, buildCloneArgs, checkDirSize, GithubUrlError } from "../lib/githubUrl";
 import { detectAppType } from "./appDetector";
@@ -1077,6 +1078,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     } else {
       await fail(new DeployError("internal", "An unexpected error occurred. Please try again."));
       console.error("[deploy] unexpected:", safeErr(err));
+      captureException(err, { deploymentId, appId, orgId, stage: "internal" });
     }
   } finally {
     // Cancel the hard cap timer if it hasn't fired yet.
