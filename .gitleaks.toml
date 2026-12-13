@@ -27,3 +27,12 @@ stopwords = [
     "placeholder",
     "Y29tcG9zZWQt",
 ]
+
+# Scrubber unit-test files contain intentionally fake tokens (e.g. fm2_XYZabc123)
+# that must match the scrubber regexes to prove they are caught.  Every value in
+# these files is a test fixture — none is a real credential.  Commit 0b6004b9
+# introduced the web test with fm2_XYZabc123 (generic-api-key rule).
+paths = [
+    '''apps/web/lib/__tests__/sentryScrubber\.test\.ts''',
+    '''apps/api/scripts/run-tests\.ts''',
+]

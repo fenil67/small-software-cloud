@@ -20,57 +20,57 @@ describe("scrubString – emails", () => {
 
 describe("scrubString – Bearer token", () => {
   it("redacts Bearer token", () => {
-    expect(scrubString("Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.abc")).toBe(
+    expect(scrubString("Authorization: Bearer FAKE000EXAMPLE000TOKEN")).toBe(
       "Authorization: Bearer [REDACTED]",
     );
   });
 
   it("is case-insensitive for Bearer", () => {
-    expect(scrubString("bearer sometoken123")).toBe("Bearer [REDACTED]");
+    expect(scrubString("bearer FAKE000EXAMPLE000TOKEN")).toBe("Bearer [REDACTED]");
   });
 });
 
 describe("scrubString – FlyV1 token", () => {
   it("redacts FlyV1 token", () => {
-    expect(scrubString("FlyV1 fm2_abc123=")).toBe("FlyV1 [REDACTED]");
+    expect(scrubString("FlyV1 fm2_FAKE000EXAMPLE=")).toBe("FlyV1 [REDACTED]");
   });
 });
 
 describe("scrubString – fm2_ / fo1_ prefix tokens", () => {
   it("redacts fm2_ token", () => {
-    expect(scrubString("token=fm2_XYZabc123")).toBe("token=fm2_[REDACTED]");
+    expect(scrubString("token=fm2_FAKE000EXAMPLE")).toBe("token=fm2_[REDACTED]");
   });
 
   it("redacts fo1_ token", () => {
-    expect(scrubString("fo1_abc/def+ghi=")).toBe("fo1_[REDACTED]");
+    expect(scrubString("fo1_FAKE000EXAMPLE=")).toBe("fo1_[REDACTED]");
   });
 });
 
 describe("scrubString – Clerk keys", () => {
   it("redacts sk_test_ key", () => {
-    expect(scrubString("sk_test_abc123XYZ")).toBe("sk_test_[REDACTED]");
+    expect(scrubString("sk_test_FAKE000EXAMPLE")).toBe("sk_test_[REDACTED]");
   });
 
   it("redacts sk_live_ key", () => {
-    expect(scrubString("sk_live_abc123XYZ")).toBe("sk_live_[REDACTED]");
+    expect(scrubString("sk_live_FAKE000EXAMPLE")).toBe("sk_live_[REDACTED]");
   });
 
   it("redacts pk_test_ key", () => {
-    expect(scrubString("pk_test_abc123XYZ")).toBe("pk_test_[REDACTED]");
+    expect(scrubString("pk_test_FAKE000EXAMPLE")).toBe("pk_test_[REDACTED]");
   });
 
   it("redacts pk_live_ key", () => {
-    expect(scrubString("pk_live_abc123XYZ")).toBe("pk_live_[REDACTED]");
+    expect(scrubString("pk_live_FAKE000EXAMPLE")).toBe("pk_live_[REDACTED]");
   });
 });
 
 describe("scrubString – ssc_ API keys", () => {
   it("redacts ssc_ prefixed key", () => {
-    expect(scrubString("ssc_abc123-XYZ")).toBe("ssc_[REDACTED]");
+    expect(scrubString("ssc_FAKE000-EXAMPLE")).toBe("ssc_[REDACTED]");
   });
 
   it("redacts ssc_ key embedded in a message", () => {
-    expect(scrubString("API key ssc_abc123 was used")).toBe("API key ssc_[REDACTED] was used");
+    expect(scrubString("API key ssc_FAKE000EXAMPLE was used")).toBe("API key ssc_[REDACTED] was used");
   });
 });
 
@@ -79,7 +79,7 @@ describe("scrubString – ssc_ API keys", () => {
 describe("scrubEvent – sensitive headers", () => {
   it("redacts Authorization header", () => {
     const event: ScrubbableEvent = {
-      request: { headers: { Authorization: "Bearer token123", "content-type": "application/json" } },
+      request: { headers: { Authorization: "Bearer FAKE000EXAMPLE000", "content-type": "application/json" } },
     };
     const result = scrubEvent(event);
     expect(result.request!.headers!["Authorization"]).toBe("[REDACTED]");
@@ -187,7 +187,7 @@ describe("scrubBreadcrumb", () => {
 
   it("scrubs string values in breadcrumb data", () => {
     const bc: ScrubbableBreadcrumb = {
-      data: { token: "Bearer abc123", page: "home" },
+      data: { token: "Bearer FAKE000EXAMPLE000", page: "home" },
     };
     const result = scrubBreadcrumb(bc);
     expect(result.data!["token"]).toBe("Bearer [REDACTED]");

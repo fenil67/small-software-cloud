@@ -24331,7 +24331,7 @@ async function main(): Promise<void> {
 
     // SS-2: Bearer token redacted
     {
-      const out = scrubString("Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.abc");
+      const out = scrubString("Authorization: Bearer FAKE000EXAMPLE000TOKEN");
       out === "Authorization: Bearer [REDACTED]"
         ? ok("SS-2 Bearer token → [REDACTED]")
         : fail("SS-2 Bearer not redacted", out);
@@ -24339,7 +24339,7 @@ async function main(): Promise<void> {
 
     // SS-3: ssc_ API key redacted
     {
-      const out = scrubString("used key ssc_abc123XYZ in request");
+      const out = scrubString("used key ssc_FAKE000EXAMPLE in request");
       out === "used key ssc_[REDACTED] in request"
         ? ok("SS-3 ssc_ key → [REDACTED]")
         : fail("SS-3 ssc_ key not redacted", out);
@@ -24347,7 +24347,7 @@ async function main(): Promise<void> {
 
     // SS-4: Clerk sk_test_ key redacted
     {
-      const out = scrubString("sk_test_abc123XYZ");
+      const out = scrubString("sk_test_FAKE000EXAMPLE");
       out === "sk_test_[REDACTED]"
         ? ok("SS-4 sk_test_ key → [REDACTED]")
         : fail("SS-4 sk_test_ not redacted", out);
