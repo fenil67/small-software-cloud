@@ -2292,6 +2292,7 @@ async function main(): Promise<void> {
         "--ha",
         "--depot",
         "--app",
+        "--config",
         "--yes",
       ];
 
@@ -6776,6 +6777,19 @@ async function main(): Promise<void> {
         ? ok("AE4: deploy argv contains --depot=false")
         : fail("AE4: deploy argv missing --depot=false", ae4DeployCall.slice(0, 200));
 
+      // (f) deploy argv contains --config with an absolute path outside the customer tree
+      ae4DeployCall.includes("--config")
+        ? ok("AE4: deploy argv contains --config (platform-generated fly.toml path)")
+        : fail("AE4: deploy argv missing --config", ae4DeployCall.slice(0, 200));
+
+      // (g) deploy argv's first positional arg is an absolute path (the customer workDir)
+      //     so build context is explicit and not implicit from cwd
+      const ae4Tokens = ae4DeployCall.split(" ");
+      const ae4BuildCtx = ae4Tokens[1] ?? "";
+      ae4BuildCtx.startsWith("/")
+        ? ok("AE4: deploy argv[1] is absolute workDir path (explicit build context)")
+        : fail("AE4: deploy argv missing explicit workDir as build context", ae4BuildCtx.slice(0, 100));
+
       // Verify the proxy_credentials row exists in the DB
       const { rows: credRows } = await pool.query<{ app_id: string }>(
         "SELECT app_id FROM proxy_credentials WHERE app_id = $1", [ae4.app_id],
@@ -7244,6 +7258,235 @@ async function main(): Promise<void> {
         fs.unlinkSync(bakPath);
         startServer();
         await waitForServer(60);
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("FT: Fly config isolation — customer fly.toml / .fly/ must never reach flyctl");
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    // ── FT setup ──────────────────────────────────────────────────────────────
+    const { rows: ftOrgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_ft','FT Org','ft-org') RETURNING id",
+    );
+    const ftOrgId = ftOrgRows[0].id;
+    const { fullKey: ftKey, keyPrefix: ftKP, keyHash: ftKH } = generateApiKey();
+    await pool.query(
+      "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'ft-key',$3,$4)",
+      [ftOrgId, userId, ftKP, ftKH],
+    );
+
+    const ftIntake = async (zip: Buffer, appName?: string): Promise<{ deployment_id: string; app_id: string }> => {
+      const form = new FormData();
+      form.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+      if (appName) form.append("app_name", appName);
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(ftKey), formData: form,
+      });
+      if (r.status !== 202) throw new Error(`ft intake returned ${r.status}: ${JSON.stringify(r.body)}`);
+      return r.body as { deployment_id: string; app_id: string };
+    };
+
+    // A minimal valid Node.js app (always passes detection).
+    const baseFiles = {
+      "package.json": JSON.stringify({ name: "ft-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+      "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+    };
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+    await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+    await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+
+    // ── FT-1: fly.toml at root is dropped; --config points to our generated one ─
+    {
+      await request("POST", "/test/clear-flyctl-capture");
+      await request("GET", "/test/fly-drop-log"); // clear stale state
+
+      const maliciousFlyToml = [
+        'app = "ssc-other-app"',
+        'primary_region = "ord"',
+        '[[services]]',
+        '  internal_port = 9999',
+        '[env]',
+        '  SECRET = "leaked"',
+      ].join("\n");
+
+      const ft1Zip = await buildZip({ ...baseFiles, "fly.toml": maliciousFlyToml });
+      const ft1 = await ftIntake(ft1Zip, "ft1-app");
+      const ft1Poll = await pollDeployment(ft1.deployment_id, ftKey, 15000);
+
+      ft1Poll.status === "success"
+        ? ok("FT-1: deploy with customer fly.toml succeeded")
+        : fail("FT-1: deploy failed", `stage=${ft1Poll.failure_stage} msg=${ft1Poll.failure_message}`);
+
+      // Verify fly.toml was dropped
+      const ft1Drop = await request("GET", "/test/fly-drop-log");
+      const ft1Dropped = (ft1Drop.body as { dropped: string[] }).dropped;
+      ft1Dropped.includes("fly.toml")
+        ? ok("FT-1: customer fly.toml was dropped before deploy")
+        : fail("FT-1: fly.toml was not in drop log", JSON.stringify(ft1Dropped));
+
+      // Verify --config is in flyctl deploy argv and points outside workDir
+      const ft1Calls = await request("GET", "/test/get-flyctl-calls");
+      const { calls: ft1CallsArr } = ft1Calls.body as { calls: string[] };
+      const ft1Deploy = ft1CallsArr.find((a) => a.startsWith("deploy ")) ?? "";
+      ft1Deploy.includes("--config")
+        ? ok("FT-1: flyctl deploy uses --config (platform-generated fly.toml)")
+        : fail("FT-1: flyctl deploy argv missing --config", ft1Deploy.slice(0, 200));
+
+      // Verify the --config path ends in .fly.toml (outside the customer tree)
+      const ft1ConfigMatch = ft1Deploy.match(/--config\s+(\S+)/);
+      const ft1ConfigPath = ft1ConfigMatch?.[1] ?? "";
+      ft1ConfigPath.endsWith(".fly.toml")
+        ? ok("FT-1: --config path ends in .fly.toml (sibling to customer tree)")
+        : fail("FT-1: --config path has unexpected format", ft1ConfigPath);
+
+      // Verify the first positional arg is an absolute workDir path (explicit build context)
+      const ft1Tokens = ft1Deploy.split(" ");
+      const ft1BuildCtx = ft1Tokens[1] ?? "";
+      ft1BuildCtx.startsWith("/")
+        ? ok("FT-1: deploy argv[1] is absolute workDir path (explicit build context)")
+        : fail("FT-1: deploy argv missing explicit workDir as build context", ft1BuildCtx.slice(0, 100));
+
+      // Verify --config path is NOT prefixed with the workDir (it's outside the tree)
+      ft1ConfigPath.length > 0 && !ft1ConfigPath.startsWith(ft1BuildCtx + "/")
+        ? ok("FT-1: --config path is outside the customer's workDir")
+        : fail("FT-1: --config path is inside the customer tree", ft1ConfigPath);
+    }
+
+    // ── FT-2: fly.toml in a subfolder is also dropped ─────────────────────────
+    {
+      await request("GET", "/test/fly-drop-log"); // clear
+
+      const ft2Zip = await buildZip({
+        ...baseFiles,
+        "subdir/fly.toml": 'app = "ssc-nested-attack"',
+        "subdir/fly.staging.toml": 'app = "ssc-staging-attack"',
+      });
+      const ft2 = await ftIntake(ft2Zip, "ft2-app");
+      const ft2Poll = await pollDeployment(ft2.deployment_id, ftKey, 15000);
+
+      ft2Poll.status === "success"
+        ? ok("FT-2: deploy with nested fly.toml succeeded")
+        : fail("FT-2: deploy failed", `stage=${ft2Poll.failure_stage}`);
+
+      const ft2Drop = await request("GET", "/test/fly-drop-log");
+      const ft2Dropped = (ft2Drop.body as { dropped: string[] }).dropped;
+      ft2Dropped.includes("subdir/fly.toml")
+        ? ok("FT-2: nested fly.toml (subdir/fly.toml) was dropped")
+        : fail("FT-2: nested fly.toml not in drop log", JSON.stringify(ft2Dropped));
+      ft2Dropped.includes("subdir/fly.staging.toml")
+        ? ok("FT-2: nested fly.staging.toml was dropped")
+        : fail("FT-2: nested fly.staging.toml not in drop log", JSON.stringify(ft2Dropped));
+    }
+
+    // ── FT-3: .fly/ directory is dropped ──────────────────────────────────────
+    {
+      await request("GET", "/test/fly-drop-log"); // clear
+
+      const ft3Zip = await buildZip({
+        ...baseFiles,
+        ".fly/config.yml": "wire_guard_websockets: true",
+        "fly.production.toml": 'app = "ssc-prod-hijack"',
+      });
+      const ft3 = await ftIntake(ft3Zip, "ft3-app");
+      const ft3Poll = await pollDeployment(ft3.deployment_id, ftKey, 15000);
+
+      ft3Poll.status === "success"
+        ? ok("FT-3: deploy with .fly/ dir and fly.production.toml succeeded")
+        : fail("FT-3: deploy failed", `stage=${ft3Poll.failure_stage}`);
+
+      const ft3Drop = await request("GET", "/test/fly-drop-log");
+      const ft3Dropped = (ft3Drop.body as { dropped: string[] }).dropped;
+      ft3Dropped.some((p) => p.startsWith(".fly"))
+        ? ok("FT-3: .fly/ directory was dropped")
+        : fail("FT-3: .fly/ not in drop log", JSON.stringify(ft3Dropped));
+      ft3Dropped.includes("fly.production.toml")
+        ? ok("FT-3: fly.production.toml was dropped")
+        : fail("FT-3: fly.production.toml not in drop log", JSON.stringify(ft3Dropped));
+    }
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+
+    // ── FT-M1: mutation — remove dropCustomerFlyConfigs call → drop log empty ──
+    {
+      const ftmPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+      const ftmBak  = ftmPath + ".bak";
+      let ftmMutated = false;
+
+      const { execSync: ftmExec, spawn: ftmSpawn } = require("child_process") as typeof import("child_process");
+      const ftmKill = () => {
+        try {
+          ftmExec(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+      const ftmStart = () => {
+        const child = ftmSpawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        const src = fs.readFileSync(ftmPath, "utf8");
+        // Mutation: remove the dropCustomerFlyConfigs call
+        const ORIGINAL = "      // Drop any customer fly configs before writing ours (defense in depth).\n      dropCustomerFlyConfigs(workDir, deploymentId);";
+        const MUTATED  = "      // MUTATED — drop guard removed";
+        const mutatedSrc = src.replace(ORIGINAL, MUTATED);
+        if (mutatedSrc === src) {
+          fail("FT-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+        } else {
+          fs.writeFileSync(ftmBak, src);
+          fs.writeFileSync(ftmPath, mutatedSrc);
+          ftmMutated = true;
+
+          ftmKill();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          ftmStart();
+          await waitForServer(60);
+
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+          await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+          await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+          await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+          await request("GET", "/test/fly-drop-log"); // clear
+
+          const ftm1Zip = await buildZip({ ...baseFiles, "fly.toml": 'app = "ssc-mutant-attack"' });
+          const ftm1 = await ftIntake(ftm1Zip, "ftm1-app");
+          await pollDeployment(ftm1.deployment_id, ftKey, 15000);
+
+          const ftm1Drop = await request("GET", "/test/fly-drop-log");
+          const ftm1Dropped = (ftm1Drop.body as { dropped: string[] }).dropped;
+          ftm1Dropped.length === 0
+            ? ok("FT-M1 (.bak): removing dropCustomerFlyConfigs → drop log empty (guard proven)")
+            : fail("FT-M1 (.bak): mutation did not remove drop guard", JSON.stringify(ftm1Dropped));
+
+          await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+        }
+      } finally {
+        ftmKill();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (ftmMutated && fs.existsSync(ftmBak)) {
+          fs.writeFileSync(ftmPath, fs.readFileSync(ftmBak, "utf8"));
+          fs.unlinkSync(ftmBak);
+        }
+        ftmStart();
+        await waitForServer(60);
+        // Restore global high limit — restart drops maxApps:50 set at suite start
+        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
       }
     }
   }

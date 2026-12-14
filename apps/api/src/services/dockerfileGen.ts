@@ -335,6 +335,10 @@ export async function sniffExposePort(dir: string): Promise<number | undefined> 
  *   • User-supplied Dockerfile: sniffs EXPOSE from the Dockerfile when appPort is
  *     not provided.  Passing 8787 is an error that must be caught before any Fly
  *     API calls are made (deployRunner enforces this via sniffExposePort).
+ *
+ * flyTomlPath — absolute path where fly.toml is written.  Defaults to dir/fly.toml
+ *   for backward compatibility, but callers should pass a path outside the customer
+ *   tree and use --config to tell flyctl where to find it.
  */
 export async function generateDeployFiles(
   dir: string,
@@ -345,7 +349,9 @@ export async function generateDeployFiles(
   appSecretNames: string[] = [],
   publicVars: { name: string; value: string }[] = [],
   appDisplayName = '',
+  flyTomlPath?: string,
 ): Promise<{ internalPort: number; nodeVersionLog?: string }> {
+  const resolvedFlyTomlPath = flyTomlPath ?? path.join(dir, "fly.toml");
   let dockerfile: string;
   let nodeVersionLog: string | undefined;
 
@@ -354,7 +360,7 @@ export async function generateDeployFiles(
       // User-supplied Dockerfile: don't overwrite it, just write fly.toml.
       // Sniff the EXPOSE port when the caller hasn't provided one explicitly.
       const effectiveAppPort = appPort ?? (await sniffExposePort(dir)) ?? APP_PORT;
-      await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", effectiveAppPort, appSecretNames, appDisplayName));
+      await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", effectiveAppPort, appSecretNames, appDisplayName));
       return { internalPort: effectiveAppPort };
     }
 
@@ -368,7 +374,7 @@ export async function generateDeployFiles(
       dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
       await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
-      await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));
+      await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));
       return { internalPort: appPort, nodeVersionLog };
     }
 
@@ -377,7 +383,7 @@ export async function generateDeployFiles(
       dockerfile = pythonDockerfile(appType.server, appType.entrypoint, appPort);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
       await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
-      await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));
+      await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));
       return { internalPort: appPort };
     }
 
@@ -395,7 +401,7 @@ export async function generateDeployFiles(
   }
 
   await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile!);
-  await fs.writeFile(path.join(dir, "fly.toml"), flyToml(appName, appId ?? "", APP_PORT, appSecretNames, appDisplayName));
+  await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", APP_PORT, appSecretNames, appDisplayName));
 
   return { internalPort: APP_PORT, nodeVersionLog };
 }

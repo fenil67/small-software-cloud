@@ -25,6 +25,49 @@ import { isProxyLoginRedirect } from "../lib/watchdog";
 
 const execFileP = promisify(execFile);
 
+// ─── Customer fly config isolation ───────────────────────────────────────────
+// Track files dropped from customer zips for test inspection (SSC_TEST=1 only).
+const _droppedFlyConfigs: string[] = [];
+/** Returns and clears the list of fly config paths dropped since the last call. */
+export function _getAndClearDroppedFlyConfigs(): string[] {
+  return _droppedFlyConfigs.splice(0);
+}
+
+/**
+ * Recursively removes fly.toml, fly.*.toml, and .fly/ from the extracted
+ * customer directory.  --config is the primary guard; this is defense-in-depth.
+ * Logs one line per dropped path.
+ */
+function dropCustomerFlyConfigs(workDir: string, deploymentId: string): void {
+  const dropped: string[] = [];
+
+  function scan(dir: string, rel: string): void {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const lname = entry.name.toLowerCase();
+      if (entry.isDirectory()) {
+        if (lname === ".fly") {
+          try { fs.rmSync(path.join(dir, entry.name), { recursive: true, force: true }); } catch { /* ignore */ }
+          dropped.push(entryRel + "/");
+        } else {
+          scan(path.join(dir, entry.name), entryRel);
+        }
+      } else if (lname === "fly.toml" || /^fly\..+\.toml$/.test(lname)) {
+        try { fs.unlinkSync(path.join(dir, entry.name)); } catch { /* ignore */ }
+        dropped.push(entryRel);
+      }
+    }
+  }
+  scan(workDir, "");
+
+  for (const name of dropped) {
+    log(deploymentId, `Dropped customer fly config: ${name}`);
+    if (process.env.SSC_TEST === "1") _droppedFlyConfigs.push(name);
+  }
+}
+
 // ─── Per-step timeout configuration ──────────────────────────────────────────
 // All limits are read from env at call time so tests can override them via
 // process.env without restarting the server.
@@ -537,13 +580,18 @@ export async function runFlyctlDeploy(
   deploymentId: string,
   buildArgs: { name: string; value: string }[] = [],
   appId = "",
+  flyTomlPath = path.join(dir, "fly.toml"),
 ): Promise<void> {
   const depotArg = flyDepotArg();
   log(deploymentId, `Deploying to Fly app: ${appName} (builder: ${depotArg === "--depot=true" ? "depot" : "classic"})`);
 
   const buildTimeoutMs = getDeployBuildTimeoutMs();
   const stallSilenceMs = getDeployStallSilenceMs();
-  const flyArgs = ["deploy", "--remote-only", "--ha=false", depotArg, "--app", appName, "--yes"];
+  // Pass `dir` as the positional [WORKING_DIRECTORY] argument so flyctl resolves
+  // Dockerfile and build context from the customer's extracted directory regardless
+  // of whatever cwd the process happens to have.  --config still points to our
+  // generated fly.toml outside the customer tree.
+  const flyArgs = ["deploy", dir, "--remote-only", "--ha=false", depotArg, "--app", appName, "--config", flyTomlPath, "--yes"];
   // Append --build-arg NAME=VALUE for each public build-time var
   for (const { name, value } of buildArgs) {
     flyArgs.push("--build-arg", `${name}=${value}`);
@@ -725,6 +773,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
   let flyAppName: string | null = null;
   let flyAppCreatedThisRun = false;
   let workDir: string | null = null;
+  let flyTomlPath: string | null = null;
   let orgId: string | null = args.orgId ?? null; // captured in Step 3 for orphan recording
 
   // Collect log events for build log persistence.
@@ -798,6 +847,9 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     if (workDir) {
       fs.rm(workDir, { recursive: true, force: true }, () => {});
     }
+    if (flyTomlPath) {
+      fs.unlink(flyTomlPath, () => {});
+    }
   };
 
   // Register with the shutdown module so SIGTERM can abort this deploy if the
@@ -831,6 +883,9 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     } else {
       throw new DeployError("internal", "No source provided.");
     }
+    // fly.toml is written outside the customer tree; --config makes flyctl read it
+    // from this absolute path regardless of anything in workDir.
+    flyTomlPath = workDir + ".fly.toml";
 
     // Step 2: detect app type (fast-fail before provisioning)
     log(deploymentId, "Detecting app type…");
@@ -966,6 +1021,8 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     let buildArgsForDeploy: { name: string; value: string }[] = [];
     { const t0 = Date.now(); stepLog(deploymentId, "generate_files");
       log(deploymentId, "Generating deploy files…");
+      // Drop any customer fly configs before writing ours (defense in depth).
+      dropCustomerFlyConfigs(workDir, deploymentId);
       try {
         // Fetch env var names so they are injected into the app container secrets list.
         // Values never leave Fly; we only need the names for the machine_config.
@@ -999,7 +1056,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           }
         }
 
-        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy, app.name);
+        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy, app.name, flyTomlPath);
         if (nodeVersionLog) log(deploymentId, nodeVersionLog);
       } catch (err) {
         stepLog(deploymentId, "generate_files", t0);
@@ -1015,7 +1072,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
 
     { const t0 = Date.now(); stepLog(deploymentId, "flyctl_deploy");
-      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId); }
+      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId, flyTomlPath); }
       catch (err) { stepLog(deploymentId, "flyctl_deploy", t0); throw err; }
       stepLog(deploymentId, "flyctl_deploy", t0); }
 
@@ -1092,6 +1149,9 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     );
     if (workDir) {
       fs.rm(workDir, { recursive: true, force: true }, () => {});
+    }
+    if (flyTomlPath) {
+      fs.unlink(flyTomlPath, () => {});
     }
   }
 }
