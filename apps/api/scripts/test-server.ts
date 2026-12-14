@@ -929,6 +929,14 @@ app.get("/test/get-flyctl-calls", (_req, res) => {
   res.json({ calls, stdin });
 });
 
+// GET /test/fly-drop-log — returns fly config paths dropped by the last real deploy
+// (SSC_TEST=1 mode only; clears the list on each call)
+app.get("/test/fly-drop-log", (_req, res) => {
+  const { _getAndClearDroppedFlyConfigs } =
+    require("../src/services/deployRunner") as typeof import("../src/services/deployRunner");
+  res.json({ dropped: _getAndClearDroppedFlyConfigs() });
+});
+
 // POST /test/gen-fly-toml { appName, appId, kind?, appPort?, packageJson? }
 // Calls generateDeployFiles in-process and returns generated fly.toml (and nginx conf
 // for static, Dockerfile and nodeVersionLog for node).
