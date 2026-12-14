@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { useSignIn, useSignUp, useClerk, useUser, useSession } from "@clerk/nextjs";
 import { AuthCard } from "../../../components/auth/AuthCard";
 import { navigateHard } from "../../../lib/navigate";
+import { safeRedirectPath } from "../../../lib/safe-redirect";
 
 type PageState = "init" | "ready" | "accepting" | "wrong_account" | "done" | "error" | "used_invitation";
 
@@ -176,28 +177,6 @@ export default function AcceptInvitePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /**
-   * Check whether the current user is a member of targetOrgId.
-   * Uses userRef to pick up the latest user even if a re-render occurred after setActive.
-   */
-  async function checkMembership(sessionId: string | null): Promise<boolean> {
-    if (!targetOrgId) return false;
-    try {
-      if (sessionId) await setActive({ session: sessionId });
-    } catch {
-      // setActive may fail if session is already active — still try to check below
-    }
-    const currentUser = userRef.current;
-    if (!currentUser) return false;
-    try {
-      await currentUser.reload();
-      const { data: memberships } = await currentUser.getOrganizationMemberships();
-      return memberships.some((m) => m.organization.id === targetOrgId);
-    } catch {
-      return false;
-    }
-  }
-
   async function detectSignedInState() {
     const currentUser = userRef.current;
     if (!currentUser) return;
@@ -232,32 +211,6 @@ export default function AcceptInvitePage() {
     } catch {
       showError(ticketErrorMsg(""), "");
     }
-  }
-
-  async function finishSignIn(sessionId: string | null) {
-    const { error } = await signIn!.finalize();
-    if (error) {
-      const isMember = await checkMembership(sessionId);
-      if (isMember) {
-        setState("done");
-        ssSet(SS_PREFIX + ticket, "done");
-        safeNavigate(appsDestination());
-      } else {
-        const code = extractCode(error);
-        console.error("[accept-invite]", code);
-        showError(ticketErrorMsg(code), code);
-      }
-      return;
-    }
-    setState("done");
-    ssSet(SS_PREFIX + ticket, "done");
-    // setActive is called ONLY here and in finishSignUp — the two ticket-based flows.
-    // The __clerk_status (used-link) path does NOT call setActive to avoid triggering
-    // Clerk's router.refresh() loop on the accept-invite page.
-    try {
-      await setActive({ session: sessionId ?? undefined, organization: targetOrgId || undefined });
-    } catch { /* non-fatal */ }
-    safeNavigate(appsDestination());
   }
 
   async function finishSignUp(sessionId: string | null) {
@@ -306,6 +259,23 @@ export default function AcceptInvitePage() {
     navigateHard(`/accept-invite?${qs}`);
   }
 
+  /** Pre-check: does this ticket belong to an existing Clerk account? Never logs the ticket. */
+  async function callInvitationCheck(t: string, orgId: string): Promise<{ existingAccount: boolean; orgName?: string }> {
+    try {
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/v1/invitations/check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket: t, orgId }),
+      });
+      if (!res.ok) return { existingAccount: false };
+      const data = await res.json() as { existingAccount?: boolean; orgName?: string };
+      return { existingAccount: data.existingAccount === true, orgName: data.orgName };
+    } catch {
+      // Network failure — fail open (treat as new user) so sign-ups still work
+      return { existingAccount: false };
+    }
+  }
+
   async function handleAccept() {
     if (!signIn || !signUp) return;
     setState("accepting");
@@ -321,10 +291,33 @@ export default function AcceptInvitePage() {
       return;
     }
 
+    // Pre-check: determine whether this ticket belongs to an existing Clerk account
+    // BEFORE redeeming it. If existing → redirect to sign-in without ever calling
+    // signIn.ticket(). This prevents Clerk from creating a session on the client
+    // that could be activated with setActive by anyone holding the link.
+    const { existingAccount } = await callInvitationCheck(ticket, targetOrgId);
+    if (existingAccount) {
+      const returnPath = safeRedirectPath(
+        `/accept-invite${targetOrgId ? `?org=${encodeURIComponent(targetOrgId)}` : ""}`,
+        window.location.origin,
+      );
+      safeNavigate(`/sign-in?redirect_url=${encodeURIComponent(returnPath)}`);
+      return;
+    }
+
     const { error: siError } = await signIn.ticket({ ticket });
 
     if (!siError && signIn.status === "complete") {
-      await finishSignIn(signIn.createdSessionId);
+      // signIn.ticket() returned complete: this ticket belongs to an existing account.
+      // The pre-check should have caught this — if we're here, it was inconclusive
+      // (network error, invitation not found). Redirect to sign-in without activating
+      // the session. The session will expire naturally; we do not revoke it because
+      // the revoke endpoint was removed (unauthenticated revocation is a DoS risk).
+      const returnPath = safeRedirectPath(
+        `/accept-invite${targetOrgId ? `?org=${encodeURIComponent(targetOrgId)}` : ""}`,
+        window.location.origin,
+      );
+      safeNavigate(`/sign-in?redirect_url=${encodeURIComponent(returnPath)}`);
       return;
     }
 
@@ -371,8 +364,17 @@ export default function AcceptInvitePage() {
 
     if (!ticket) {
       if (!clerkStatus) {
+        if (userId && targetOrgId) {
+          // Return-from-sign-in path: arrived here with org= after the visitor
+          // authenticated normally (redirected from handleAccept when the ticket
+          // belonged to an existing account). Check for a pending invitation
+          // without consuming a ticket — only the signed-in user's own invitations
+          // are visible, so the email match is enforced by Clerk's API.
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          void detectSignedInState();
+          return;
+        }
         // No ticket and no __clerk_status: direct navigation without an invite link.
-        // eslint-disable-next-line react-hooks/set-state-in-effect
         showError("Open the link from your invitation email again.");
         return;
       }

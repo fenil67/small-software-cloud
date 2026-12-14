@@ -24747,6 +24747,227 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  section("IC: Invitation-check endpoint (POST /v1/invitations/check)");
+  // ════════════════════════════════════════════════════════════════════════════
+  // Rate-limited by req.ip (Express trust proxy: 1 → Railway's LB is the 1
+  // trusted hop; req.ip = real client IP from the rightmost XFF entry added by
+  // Railway). Fly-Client-IP is not read — this endpoint is on the Railway API,
+  // not behind Fly.
+  {
+    // Helper: build a fake Clerk JWT whose payload.sub = invId.
+    // No signature verification is performed by the endpoint — only the payload.
+    function makeTicketJwt(invId: string): string {
+      const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify({ sub: invId, iat: Math.floor(Date.now() / 1000) })).toString("base64url");
+      const sig = "fakesig"; // not verified by tryDecodeTicketInvId
+      return `${header}.${payload}.${sig}`;
+    }
+
+    const IC_ORG_ID = "org_ictest001";
+    const IC_INV_ID = "inv_ictest001";
+    const IC_EMAIL_EXISTING = "existing@ic-test.example";
+    const IC_EMAIL_NEW = "newuser@ic-test.example";
+
+    // Register an invitation with a known ID in the Clerk stub
+    await request("POST", "/test/register-clerk-invitation", {
+      body: { orgId: IC_ORG_ID, invId: IC_INV_ID, emailAddress: IC_EMAIL_EXISTING },
+    });
+    // Register an email → existing user
+    await request("POST", "/test/set-clerk-email-user", {
+      body: { email: IC_EMAIL_EXISTING },
+    });
+
+    // IC-1: non-JWT ticket → { existingAccount: false } (not 400 — conservative fail-safe)
+    {
+      const r = await request("POST", "/v1/invitations/check", {
+        body: { ticket: "not_a_jwt_at_all", orgId: IC_ORG_ID },
+      });
+      r.status === 200 && (r.body as any).existingAccount === false
+        ? ok("IC-1: non-JWT ticket → existingAccount:false")
+        : fail("IC-1: expected existingAccount:false for non-JWT", `${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // IC-2: valid JWT for existing user → { existingAccount: true, orgName: "..." }
+    {
+      const ticket = makeTicketJwt(IC_INV_ID);
+      const r = await request("POST", "/v1/invitations/check", {
+        body: { ticket, orgId: IC_ORG_ID },
+      });
+      r.status === 200 && (r.body as any).existingAccount === true
+        ? ok("IC-2: existing user → existingAccount:true")
+        : fail("IC-2: expected existingAccount:true for known email", `${r.status} ${JSON.stringify(r.body)}`);
+      typeof (r.body as any).orgName === "string"
+        ? ok("IC-2: orgName present in response")
+        : fail("IC-2: orgName missing", JSON.stringify(r.body));
+    }
+
+    // IC-3: valid JWT, invitation found, but email has no registered user → existingAccount:false
+    {
+      const IC_INV_ID_NEW = "inv_ictest002";
+      await request("POST", "/test/register-clerk-invitation", {
+        body: { orgId: IC_ORG_ID, invId: IC_INV_ID_NEW, emailAddress: IC_EMAIL_NEW },
+      });
+      const ticket = makeTicketJwt(IC_INV_ID_NEW);
+      const r = await request("POST", "/v1/invitations/check", {
+        body: { ticket, orgId: IC_ORG_ID },
+      });
+      r.status === 200 && (r.body as any).existingAccount === false
+        ? ok("IC-3: new user → existingAccount:false")
+        : fail("IC-3: expected existingAccount:false for unregistered email", `${r.status} ${JSON.stringify(r.body)}`);
+    }
+
+    // IC-4: missing ticket → 400
+    {
+      const r = await request("POST", "/v1/invitations/check", {
+        body: { orgId: IC_ORG_ID },
+      });
+      r.status === 400
+        ? ok("IC-4: missing ticket → 400")
+        : fail("IC-4: expected 400 for missing ticket", String(r.status));
+    }
+
+    // IC-5: invalid orgId format → 400
+    {
+      const ticket = makeTicketJwt(IC_INV_ID);
+      const r = await request("POST", "/v1/invitations/check", {
+        body: { ticket, orgId: "not_a_valid_org_id" },
+      });
+      r.status === 400
+        ? ok("IC-5: invalid orgId → 400")
+        : fail("IC-5: expected 400 for invalid orgId", String(r.status));
+    }
+
+    // IC-6: 11th request from same IP → 429
+    {
+      await request("POST", "/test/reset-inv-check-limit", {});
+      const ticket = makeTicketJwt(IC_INV_ID);
+      for (let i = 0; i < 10; i++) {
+        await request("POST", "/v1/invitations/check", {
+          body: { ticket, orgId: IC_ORG_ID },
+        });
+      }
+      const r11 = await request("POST", "/v1/invitations/check", {
+        body: { ticket, orgId: IC_ORG_ID },
+      });
+      r11.status === 429
+        ? ok("IC-6: 11th request → 429")
+        : fail("IC-6: expected 429 on 11th request", String(r11.status));
+      await request("POST", "/test/reset-inv-check-limit", {});
+    }
+
+    // IC-7: Fly-Client-IP header does NOT bypass the rate limit.
+    // The endpoint uses req.ip (Express trust proxy: 1), not Fly-Client-IP.
+    // After exhausting the limit from the test IP (127.0.0.1), a request with
+    // a Fly-Client-IP header claiming a different IP is still 429 — that header
+    // is never read by the rate limiter.
+    {
+      await request("POST", "/test/reset-inv-check-limit", {});
+      const ticket = makeTicketJwt(IC_INV_ID);
+      // Exhaust from 127.0.0.1 (test socket IP → req.ip)
+      for (let i = 0; i < 10; i++) {
+        await request("POST", "/v1/invitations/check", {
+          body: { ticket, orgId: IC_ORG_ID },
+        });
+      }
+      // 11th request with a spoofed Fly-Client-IP header — must still be 429
+      const rFly = await request("POST", "/v1/invitations/check", {
+        body: { ticket, orgId: IC_ORG_ID },
+        headers: { "fly-client-ip": "9.9.9.9" },
+      });
+      rFly.status === 429
+        ? ok("IC-7: Fly-Client-IP header does not bypass rate limit")
+        : fail("IC-7: Fly-Client-IP should not bypass the limit", String(rFly.status));
+      await request("POST", "/test/reset-inv-check-limit", {});
+    }
+
+    // IC-M1: mutation — bypass JWT decode → IC-2 returns existingAccount:false regardless
+    // Mutation: replace tryDecodeTicketInvId call with a hardcoded null so the Clerk
+    // invitation is never fetched and existingAccount is always false.
+    // Target: invitations.ts (moved from proxy.ts).
+    {
+      const targetPath = path.resolve(__dirname, "../src/routes/invitations.ts");
+      const bakPath = targetPath + ".bak";
+      let mutated = false;
+
+      const { execSync: icExecSync, spawn: icSpawn } = require("child_process") as typeof import("child_process");
+      const icKillPort4099 = () => {
+        try {
+          icExecSync(
+            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+            { shell: "/bin/bash" },
+          );
+        } catch {}
+      };
+      const icStartServer = () => {
+        const child = icSpawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+            stdio: "ignore",
+            detached: true,
+          },
+        );
+        child.unref();
+      };
+
+      try {
+        const src = fs.readFileSync(targetPath, "utf8");
+        const mutated_src = src.replace(
+          "const invId = tryDecodeTicketInvId(ticket);",
+          "const invId: string | null = null; // IC-M1 mutation",
+        );
+        if (mutated_src === src) {
+          fail("IC-M1: could not apply mutation (pattern not found in invitations.ts)");
+        } else {
+          fs.writeFileSync(bakPath, src);
+          fs.writeFileSync(targetPath, mutated_src);
+          mutated = true;
+
+          icKillPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          icStartServer();
+          await waitForServer(60);
+
+          // Re-register the invitation since the server restarted (in-memory stub cleared)
+          await request("POST", "/test/register-clerk-invitation", {
+            body: { orgId: IC_ORG_ID, invId: IC_INV_ID, emailAddress: IC_EMAIL_EXISTING },
+          });
+          await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING } });
+
+          const ticket = makeTicketJwt(IC_INV_ID);
+          const r = await request("POST", "/v1/invitations/check", {
+            body: { ticket, orgId: IC_ORG_ID },
+          });
+          // With mutation, invId is always null → early return { existingAccount: false }
+          // even for a user whose email IS registered as existing
+          r.status === 200 && (r.body as any).existingAccount === false
+            ? ok("IC-M1 (.bak): bypassing JWT decode → existingAccount always false (IC-2 would fail)")
+            : fail("IC-M1 (.bak): mutation did not produce existingAccount:false", `${r.status} ${JSON.stringify(r.body)}`);
+        }
+      } finally {
+        icKillPort4099();
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (mutated && fs.existsSync(bakPath)) {
+          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
+          fs.unlinkSync(bakPath);
+        }
+        icStartServer();
+        await waitForServer(60);
+        // Restore workspace limits dropped by restart
+        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        // Re-register stubs for any subsequent tests that might need them
+        await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING } });
+      }
+    }
+
+    // Clean up invitation stubs
+    await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING, exists: false } });
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   section("SS: Sentry scrubber unit tests (in-process)");
   // ════════════════════════════════════════════════════════════════════════════
   {
