@@ -24,6 +24,17 @@ import React from "react";
 import AcceptInvitePage from "../page";
 import { useSearchParams } from "next/navigation";
 
+// ── Global fetch mock ──────────────────────────────────────────────────────────
+// Default: invitation-check returns existingAccount=false (new user path).
+// Individual tests override this for their specific scenarios.
+
+const mockFetch = vi.fn();
+vi.stubGlobal("fetch", mockFetch);
+
+function fetchReturns(body: Record<string, unknown>, ok = true) {
+  mockFetch.mockResolvedValue({ ok, json: async () => body });
+}
+
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
 const mockNavigateHard = vi.hoisted(() => vi.fn());
@@ -151,6 +162,8 @@ beforeEach(() => {
   });
   // Default useSession: session with a known id
   mockUseSession.mockReturnValue({ isLoaded: true, isSignedIn: true, session: { id: "session_xyz" } });
+  // Default fetch: invitation-check returns existingAccount=false (new user path)
+  fetchReturns({ existingAccount: false });
   // Clear sessionStorage between tests so the storage guard doesn't interfere
   if (typeof sessionStorage !== "undefined") sessionStorage.clear();
 });
@@ -171,26 +184,40 @@ describe("not signed in → shows Accept button", () => {
   });
 });
 
-// ── 2. Click Accept → success → setActive called with session + org ───────────
+// ── 2. Click Accept → existing account → pre-check redirects to sign-in, ticket NEVER redeemed ──
+// Security: the invitation-check endpoint determines the ticket belongs to an
+// existing Clerk account BEFORE signIn.ticket() is ever called.
+// Fix: redirect to /sign-in without redeeming the ticket.
+// Mutation IS-M1 (page.tsx): remove the pre-check redirect → signIn.ticket IS
+// called → this test fails (mockTicket.not.toHaveBeenCalled() fires).
 
-describe("click Accept → success → setActive with session + org (ROOT CAUSE TEST)", () => {
-  it("setActive called with { session, organization } after success", async () => {
+describe("click Accept → existing account → pre-check redirects to sign-in, signIn.ticket NEVER called (IS-M1 guard)", () => {
+  it("navigates to /sign-in with return path and does NOT call signIn.ticket()", async () => {
     mockNotSignedIn();
-    mockTicket.mockResolvedValue({ error: null });
-    mockFinalize.mockResolvedValue({ error: null });
+    // Pre-check returns existingAccount=true
+    fetchReturns({ existingAccount: true, orgName: "Acme Workspace" });
 
     render(<AcceptInvitePage />);
     const btn = await screen.findByRole("button", { name: /accept invitation/i });
     fireEvent.click(btn);
 
     await waitFor(() =>
-      expect(mockSetActive).toHaveBeenCalledWith({
-        session: "session_123",
-        organization: "org_xyz",
-      }),
+      expect(mockNavigateHard).toHaveBeenCalledWith(
+        expect.stringContaining("/sign-in?redirect_url="),
+      ),
     );
-    // Fix 2: navigates to /apps?org=org_xyz so DashboardShell can verify org is active.
-    expect(mockNavigateHard).toHaveBeenCalledWith("/apps?org=org_xyz");
+    // The return URL must include org= and NOT include the ticket
+    const dest = mockNavigateHard.mock.calls[0][0] as string;
+    const redirectUrl = decodeURIComponent(dest.split("redirect_url=")[1]);
+    expect(redirectUrl).toContain("org=org_xyz");
+    expect(redirectUrl).not.toContain("__clerk_ticket");
+    expect(redirectUrl).not.toContain("__clerk_invitation_token");
+
+    // signIn.ticket must NEVER be called — the ticket was not redeemed
+    expect(mockTicket).not.toHaveBeenCalled();
+    // No session must have been activated
+    expect(mockSetActive).not.toHaveBeenCalled();
+    expect(mockFinalize).not.toHaveBeenCalled();
   });
 });
 
@@ -212,21 +239,57 @@ describe("valid ticket, signed in, no matching invite → wrong_account (Fix3)",
   });
 });
 
-// ── 4. Click Accept → finalize fails + NOT member → shows error ───────────────
+// ── 4. Return from sign-in: pending invitation → accept and navigate ─────────
+// After handleAccept redirected the visitor to /sign-in and they authenticated,
+// they land on /accept-invite?org=org_xyz (no ticket, no __clerk_status).
+// The detection effect must call detectSignedInState() and accept the invitation.
 
-describe("click Accept → finalize fails + NOT member → shows error (M-not-member)", () => {
-  it("shows error alert when finalize fails and user is NOT a member", async () => {
-    mockNotSignedIn();
-    mockTicket.mockResolvedValue({ error: null });
-    mockFinalize.mockResolvedValue({ error: clerkError("finalize_failed") });
-    mockGetOrganizationMemberships.mockResolvedValue({ data: [] });
+describe("return from sign-in: signed in, org present, pending invitation → accepted (IS-1)", () => {
+  it("accepts matching invitation and navigates when returning from sign-in", async () => {
+    vi.mocked(useSearchParams).mockReturnValueOnce({
+      get: (k: string) => {
+        if (k === "org") return "org_xyz";
+        return null; // no ticket, no __clerk_status
+      },
+    } as ReturnType<typeof useSearchParams>);
+
+    const mockAcceptInv = vi.fn().mockResolvedValue({});
+    mockSignedIn();
+    mockGetOrganizationInvitations.mockResolvedValue({
+      data: [{ accept: mockAcceptInv, publicOrganizationData: { id: "org_xyz" } }],
+      total_count: 1,
+    });
 
     render(<AcceptInvitePage />);
-    const btn = await screen.findByRole("button", { name: /accept invitation/i });
-    fireEvent.click(btn);
 
-    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    await waitFor(() => expect(mockNavigateHard).toHaveBeenCalledWith("/apps"));
+    expect(mockAcceptInv).toHaveBeenCalled();
+    expect(mockSetActive).toHaveBeenCalledWith({ organization: "org_xyz" });
+    // No ticket was consumed
+    expect(mockTicket).not.toHaveBeenCalled();
+  });
+});
+
+// ── 4b. Return from sign-in: no pending invitation → wrong_account ────────────
+
+describe("return from sign-in: signed in, org present, no pending invitation → wrong_account (IS-2)", () => {
+  it("shows wrong_account when signed-in user has no matching pending invitation", async () => {
+    vi.mocked(useSearchParams).mockReturnValueOnce({
+      get: (k: string) => {
+        if (k === "org") return "org_xyz";
+        return null; // no ticket, no __clerk_status
+      },
+    } as ReturnType<typeof useSearchParams>);
+
+    mockSignedIn();
+    mockGetOrganizationInvitations.mockResolvedValue({ data: [], total_count: 0 });
+
+    render(<AcceptInvitePage />);
+
+    await waitFor(() => expect(screen.getByText(/signed in as/i)).toBeInTheDocument());
     expect(mockNavigateHard).not.toHaveBeenCalled();
+    expect(mockAccept).not.toHaveBeenCalled();
+    expect(mockTicket).not.toHaveBeenCalled();
   });
 });
 

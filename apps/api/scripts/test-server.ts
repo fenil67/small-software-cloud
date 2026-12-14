@@ -486,6 +486,7 @@ flyModule.destroyFlyApp = async (appName: string) => {
 const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
 const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
 const { proxyRouter, _resetIpOtpMapForTest, _resetEmailAppOtpMapForTest } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
+const { invitationsRouter, _resetInvCheckLimitForTest } = require("../src/routes/invitations") as typeof import("../src/routes/invitations");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
 const { apiKeysRouter } = require("../src/routes/apiKeys") as typeof import("../src/routes/apiKeys");
@@ -1595,6 +1596,36 @@ const _clerkUserStubs = new Map<string, ClerkUserStub>();
 const _clerkMembershipStubs = new Map<string, boolean>();
 let _clerkMembershipFailMode = false;
 
+// GET /clerk-stub/users?email_address=...&limit=N — fake Clerk list-users-by-email
+// Used by checkClerkEmailHasUser() in proxy.ts (/invitation-check endpoint).
+// A user is "found" only if registered via POST /test/set-clerk-email-user.
+
+const _clerkEmailUserRegistry = new Map<string, { id: string }>();
+
+app.get("/clerk-stub/users", (req, res) => {
+  const email = (req.query.email_address as string | undefined)?.toLowerCase();
+  if (!email) {
+    res.json({ data: [], total_count: 0 });
+    return;
+  }
+  const user = _clerkEmailUserRegistry.get(email);
+  res.json(user ? { data: [{ id: user.id }], total_count: 1 } : { data: [], total_count: 0 });
+});
+
+// POST /test/set-clerk-email-user { email, userId?, exists? }
+// exists=false → remove the email from the registry.
+app.post("/test/set-clerk-email-user", (req, res) => {
+  const { email, userId, exists } = req.body as { email?: string; userId?: string; exists?: boolean };
+  if (!email) { res.status(400).json({ error: "email required" }); return; }
+  const key = email.toLowerCase();
+  if (exists === false) {
+    _clerkEmailUserRegistry.delete(key);
+  } else {
+    _clerkEmailUserRegistry.set(key, { id: userId ?? `user_ic_${Date.now()}` });
+  }
+  res.json({ ok: true });
+});
+
 // GET /clerk-stub/users/:id — fake Clerk GET /v1/users/:id
 // Returns 404 (with Clerk's resource_not_found body) for any user not explicitly
 // registered via POST /test/set-clerk-user so that missing test setup fails loudly
@@ -1843,6 +1874,29 @@ app.get("/clerk-stub/organizations/:orgId/invitations", (req, res) => {
   res.json({ data, total_count: invitations.length });
 });
 
+// GET /clerk-stub/organizations/:orgId/invitations/:invId — single invitation lookup
+// Used by fetchClerkInvitation() in proxy.ts (/invitation-check endpoint).
+
+app.get("/clerk-stub/organizations/:orgId/invitations/:invId", (req, res) => {
+  if (_clerkInvitationFailMode) {
+    res.status(500).json({ error: "simulated clerk api error" }); return;
+  }
+  const { orgId, invId } = req.params;
+  const invitations = _clerkOrgInvitationsMap.get(orgId) ?? [];
+  const inv = invitations.find((i) => i.id === invId);
+  if (!inv) {
+    res.status(404).json({ errors: [{ code: "resource_not_found" }] }); return;
+  }
+  const orgData = _knownOrgNames.get(orgId);
+  res.json({
+    id: inv.id,
+    email_address: inv.emailAddress,
+    role: inv.role,
+    created_at: new Date(inv.createdAt).getTime(),
+    public_organization_data: { name: orgData?.name ?? "Test Org" },
+  });
+});
+
 // POST /clerk-stub/organizations/:orgId/invitations — create invitation
 app.post("/clerk-stub/organizations/:orgId/invitations", (req, res) => {
   if (_clerkInvitationFailMode) {
@@ -1923,6 +1977,32 @@ app.delete("/clerk-stub/organizations/:orgId/memberships/:userId", (req, res) =>
 app.post("/test/set-clerk-invitation-fail", (req, res) => {
   _clerkInvitationFailMode = !!(req.body as { fail?: boolean }).fail;
   res.json({ ok: true, clerkInvitationFailMode: _clerkInvitationFailMode });
+});
+
+// POST /test/register-clerk-invitation { orgId, invId, emailAddress }
+// Directly inserts an invitation with a known ID into the stub map so tests can
+// build JWT tickets with a predictable invId.
+app.post("/test/register-clerk-invitation", (req, res) => {
+  const { orgId, invId, emailAddress } = req.body as { orgId?: string; invId?: string; emailAddress?: string };
+  if (!orgId || !invId || !emailAddress) {
+    res.status(400).json({ error: "orgId, invId and emailAddress required" }); return;
+  }
+  const inv: ClerkInvitationStub = {
+    id: invId,
+    emailAddress,
+    role: "org:member",
+    createdAt: new Date().toISOString(),
+    redirectUrl: "",
+  };
+  const existing = _clerkOrgInvitationsMap.get(orgId) ?? [];
+  _clerkOrgInvitationsMap.set(orgId, [...existing, inv]);
+  res.json({ ok: true });
+});
+
+// POST /test/reset-inv-check-limit — clears the per-IP rate limit map for invitation-check
+app.post("/test/reset-inv-check-limit", (_req, res) => {
+  _resetInvCheckLimitForTest();
+  res.json({ ok: true });
 });
 
 // GET /test/get-last-invite — returns { redirectUrl } of the most recently created invitation
@@ -2302,6 +2382,7 @@ app.use("/v1/deployments/intake", intakeRouter);
 app.use("/v1/deployments", deployStreamRouter);
 app.use("/v1/deployments", deploymentsRouter);
 app.use("/v1/proxy", proxyRouter);
+app.use("/v1/invitations", invitationsRouter);
 app.use("/v1/me", meRouter);
 app.use("/v1/workspace", workspaceRouter);
 app.use("/v1/admin/stats", adminStatsRouter);
