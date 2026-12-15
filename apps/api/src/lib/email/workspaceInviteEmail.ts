@@ -92,7 +92,7 @@ export function buildWorkspaceInviteEmail(params: WorkspaceInviteEmailParams): B
                 as an <strong style="color:#0d0d0d;">${eRole}</strong>.
               </p>
               <p style="margin:8px 0 0;font-size:13px;color:#888;line-height:1.5;">
-                Sign in to your Utir account to accept or decline this invitation.
+                Sign in or create an account with this email address to accept.
               </p>
             </td>
           </tr>
@@ -130,7 +130,7 @@ export function buildWorkspaceInviteEmail(params: WorkspaceInviteEmailParams): B
     "",
     `${inviterLineText} invited you to join "${workspaceName}" as an ${roleLabel(role)}.`,
     "",
-    `Sign in to your Utir account to accept or decline:`,
+    `Sign in or create an account with this email address to accept:`,
     acceptUrl,
     "",
     "---",

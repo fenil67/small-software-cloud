@@ -23,6 +23,8 @@ import { pool } from "../db";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { deleteWorkspaceData, destroyWorkspaceFlyApps } from "../lib/workspaceDelete";
 import { deleteUserData } from "../lib/userDelete";
+import { removeOrgMemberClerk } from "../lib/clerkSync";
+import { safeErr } from "../lib/safeErr";
 
 export const webhookRouter = Router();
 
@@ -139,6 +141,23 @@ webhookRouter.post("/clerk", async (req: Request, res: Response): Promise<void> 
         );
         if (wuRows[0]) {
           const internalUserId = wuRows[0].id;
+
+          // Remove from Clerk org memberships before deleting locally.
+          // Prevents ghost members: without this, Clerk's /members API still returns the
+          // deleted user until organizationMembership.deleted webhooks arrive.
+          // org_members is cascade-deleted by deleteUserData below, so query it first.
+          const { rows: orgMemberRows } = await pool.query<{ clerk_org_id: string }>(
+            `SELECT o.clerk_org_id
+             FROM org_members om
+             JOIN orgs o ON o.id = om.org_id
+             WHERE om.user_id = $1 AND o.deleted_at IS NULL`,
+            [internalUserId],
+          );
+          for (const { clerk_org_id } of orgMemberRows) {
+            await removeOrgMemberClerk(clerk_org_id, clerkUserId).catch((err: unknown) =>
+              console.error("[webhooks] removeOrgMember on user.deleted:", safeErr(err)),
+            );
+          }
 
           // Tear down sole-member workspaces (orgs where this is the only member).
           const { rows: wuSoleOrgs } = await pool.query<{ id: string }>(

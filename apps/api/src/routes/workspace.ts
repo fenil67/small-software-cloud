@@ -17,12 +17,10 @@ import {
   deleteClerkOrg,
   getClerkOrgDisplayName,
   listOrgMembersAll,
-  createOrgInvitationClerk,
   revokeOrgInvitationClerk,
   updateOrgMemberRoleClerk,
   removeOrgMemberClerk,
   countOrgAdmins,
-  findClerkUserByEmail,
   getClerkUserVerifiedEmails,
   createOrganizationMembershipClerk,
 } from "../lib/clerkSync";
@@ -326,7 +324,7 @@ workspaceRouter.post(
         return;
       }
 
-      // Fetch workspace name and inviter display name once (used by both paths).
+      // Fetch workspace name and inviter display name.
       const { rows: orgNameRows } = await client.query<{ name: string }>(
         "SELECT name FROM orgs WHERE id = $1",
         [orgId],
@@ -342,128 +340,56 @@ workspaceRouter.post(
         inviterDisplayName = dnRows[0]?.display_name?.trim() || inviterName;
       }
 
-      // Look up whether the invitee already has a Clerk account.
-      // "error" (API failure) is treated as "existing account" to fail safely —
-      // we prefer sending our own email (no ticket) over accidentally sending a Clerk
-      // ticket to someone who already has an account.
-      const lookupResult = await findClerkUserByEmail(inviteEmail);
-      const useOwnInvite = lookupResult !== "not_found"; // { id } or "error" → own invite path
-
+      // All invitations are own-kind: store a workspace_invitations row and send
+      // a Utir email. The invitee signs in (or creates an account) with the invited
+      // email address, then accepts on /invitations.
       let wiId: string;
-
-      if (!useOwnInvite) {
-        // ── New email: Clerk invitation + ticket sign-up flow ─────────────────────
-        const webUrl = process.env.WEB_URL ?? "";
-        const redirectUrl = `${webUrl}/accept-invite?org=${encodeURIComponent(clerkOrgId)}`;
-        let clerkInvId: string;
-        try {
-          const invitation = await createOrgInvitationClerk(clerkOrgId, inviteEmail, inviteRole, redirectUrl);
-          clerkInvId = invitation.id;
-        } catch (err) {
-          await client.query("ROLLBACK");
-          const axErr = err as { response?: { status?: number; data?: { errors?: Array<{ code?: string }> } } };
-          const code = axErr.response?.data?.errors?.[0]?.code ?? "";
-          if (code === "already_a_member" || axErr.response?.status === 422) {
-            res.status(409).json({ error: "already_member" });
-          } else {
-            console.error("[workspace] createOrgInvitation failed:", safeErr(err));
-            res.status(503).json({ error: "clerk_unavailable" });
-          }
-          return;
+      try {
+        const { rows: wiRows } = await client.query<{ id: string }>(
+          `INSERT INTO workspace_invitations
+             (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id`,
+          [orgId, inviteEmail, inviteRole, userId, inviterDisplayName, actorEmail ?? "", workspaceName],
+        );
+        if (!wiRows[0]?.id) throw new Error("no row returned from workspace_invitations insert");
+        wiId = wiRows[0].id;
+      } catch (err) {
+        await client.query("ROLLBACK");
+        const pgErr = err as { code?: string };
+        if (pgErr.code === "23505") {
+          res.status(409).json({ error: "invite_already_pending" });
+        } else {
+          console.error("[workspace] workspace_invitations insert failed:", safeErr(err));
+          res.status(503).json({ error: "db_error" });
         }
-
-        // Store the Clerk-kind invitation in workspace_invitations so the invite is
-        // indistinguishable from an own-invite row in list/revoke/resend operations.
-        try {
-          const { rows: wiRows } = await client.query<{ id: string }>(
-            `INSERT INTO workspace_invitations
-               (org_id, email, role, invited_by, invited_by_name, invited_by_email,
-                workspace_name, kind, clerk_invitation_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'clerk', $8)
-             RETURNING id`,
-            [orgId, inviteEmail, inviteRole, userId, inviterDisplayName, actorEmail ?? "",
-             workspaceName, clerkInvId],
-          );
-          if (!wiRows[0]?.id) throw new Error("no row returned from workspace_invitations insert");
-          wiId = wiRows[0].id;
-        } catch (err) {
-          await client.query("ROLLBACK");
-          const pgErr = err as { code?: string };
-          if (pgErr.code === "23505") {
-            res.status(409).json({ error: "invite_already_pending" });
-          } else {
-            console.error("[workspace] workspace_invitations insert (clerk kind) failed:", safeErr(err));
-            res.status(503).json({ error: "db_error" });
-          }
-          return;
-        }
-
-        await recordActivityInTx(client, {
-          eventType: ActivityEventType.MEMBER_INVITED,
-          actorType: "user",
-          actorUserId: userId,
-          actorEmail,
-          orgId,
-          metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
-        });
-
-        await recordActivityInTx(client, {
-          eventType: ActivityEventType.WORKSPACE_INVITE_SENT,
-          actorType: "user",
-          actorUserId: userId,
-          actorEmail,
-          orgId,
-          metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
-        });
-      } else {
-        // ── Existing account (or lookup error): own invite row + our email ───────
-        try {
-          const { rows: wiRows } = await client.query<{ id: string }>(
-            `INSERT INTO workspace_invitations
-               (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING id`,
-            [orgId, inviteEmail, inviteRole, userId, inviterDisplayName, actorEmail ?? "", workspaceName],
-          );
-          if (!wiRows[0]?.id) throw new Error("no row returned from workspace_invitations insert");
-          wiId = wiRows[0].id;
-        } catch (err) {
-          await client.query("ROLLBACK");
-          const pgErr = err as { code?: string };
-          if (pgErr.code === "23505") {
-            res.status(409).json({ error: "invite_already_pending" });
-          } else {
-            console.error("[workspace] workspace_invitations insert failed:", safeErr(err));
-            res.status(503).json({ error: "db_error" });
-          }
-          return;
-        }
-
-        await queueWorkspaceInviteEmail(client, {
-          workspaceInviteId: wiId,
-          toEmail: inviteEmail,
-          actorUserId: userId,
-          orgId,
-        });
-
-        await recordActivityInTx(client, {
-          eventType: ActivityEventType.MEMBER_INVITED,
-          actorType: "user",
-          actorUserId: userId,
-          actorEmail,
-          orgId,
-          metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
-        });
-
-        await recordActivityInTx(client, {
-          eventType: ActivityEventType.WORKSPACE_INVITE_SENT,
-          actorType: "user",
-          actorUserId: userId,
-          actorEmail,
-          orgId,
-          metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
-        });
+        return;
       }
+
+      await queueWorkspaceInviteEmail(client, {
+        workspaceInviteId: wiId,
+        toEmail: inviteEmail,
+        actorUserId: userId,
+        orgId,
+      });
+
+      await recordActivityInTx(client, {
+        eventType: ActivityEventType.MEMBER_INVITED,
+        actorType: "user",
+        actorUserId: userId,
+        actorEmail,
+        orgId,
+        metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
+      });
+
+      await recordActivityInTx(client, {
+        eventType: ActivityEventType.WORKSPACE_INVITE_SENT,
+        actorType: "user",
+        actorUserId: userId,
+        actorEmail,
+        orgId,
+        metadata: { invite_id: wiId, invitee_email: inviteEmail, role: inviteRole },
+      });
 
       await client.query("COMMIT");
       res.status(201).json({ id: wiId, email: inviteEmail, role: inviteRole });
@@ -506,33 +432,25 @@ workspaceRouter.post(
     const wi = wiRows[0];
 
     if (wi.kind === "clerk") {
-      // ── Clerk-kind: revoke old Clerk ticket + issue a fresh one ──────────────
-      const webUrl = process.env.WEB_URL ?? "";
-      const redirectUrl = `${webUrl}/accept-invite?org=${encodeURIComponent(clerkOrgId)}`;
-      const requestingClerkUserId = req.sscAuth!.clerkUserId ?? null;
-      let newClerkInvId: string;
-      try {
-        if (wi.clerk_invitation_id) {
-          await revokeOrgInvitationClerk(clerkOrgId, wi.clerk_invitation_id, requestingClerkUserId);
-        }
-        const newInv = await createOrgInvitationClerk(clerkOrgId, wi.email, wi.role, redirectUrl);
-        newClerkInvId = newInv.id;
-      } catch (err) {
-        console.error("[workspace] resend clerk invitation failed:", safeErr(err));
-        res.status(503).json({ error: "clerk_unavailable" });
-        return;
+      // ── Clerk-kind (pre-migration rows): revoke old Clerk ticket, convert to
+      // own-kind, and queue a Utir invitation email. No new Clerk ticket is issued —
+      // all invite flows are now Utir-managed.
+      if (wi.clerk_invitation_id) {
+        const requestingClerkUserId = req.sscAuth!.clerkUserId ?? null;
+        await revokeOrgInvitationClerk(clerkOrgId, wi.clerk_invitation_id, requestingClerkUserId).catch(
+          (err: unknown) => console.error("[workspace] revoke clerk invitation on resend:", safeErr(err)),
+        );
       }
       await pool.query(
         `UPDATE workspace_invitations
-         SET clerk_invitation_id = $1, expires_at = now() + INTERVAL '7 days'
-         WHERE id = $2`,
-        [newClerkInvId, invitationId],
+         SET kind = 'own', clerk_invitation_id = NULL, expires_at = now() + INTERVAL '7 days'
+         WHERE id = $1`,
+        [invitationId],
       );
-      res.json({ id: invitationId });
-      return;
+      // Fall through to queue the email below
     }
 
-    // ── Own-kind: refresh expires_at and queue a new email ────────────────────
+    // ── Own-kind (and converted clerk-kind): refresh expires_at and queue a new email ───
     await pool.query(
       `UPDATE workspace_invitations SET expires_at = now() + INTERVAL '7 days' WHERE id = $1`,
       [invitationId],
@@ -964,10 +882,20 @@ workspaceRouter.post(
     } catch (err) {
       const axErr = err as { response?: { status?: number; data?: { errors?: Array<{ code?: string }> } } };
       const code = axErr.response?.data?.errors?.[0]?.code ?? "";
-      if (code === "already_a_member" || axErr.response?.status === 422) {
+      if (
+        code === "already_a_member" ||
+        code === "already_a_member_in_organization" ||
+        axErr.response?.status === 422
+      ) {
         // Idempotent: already a member — still mark accepted
+      } else if (
+        code === "organization_member_quota_exceeded" ||
+        axErr.response?.status === 402
+      ) {
+        res.status(409).json({ error: "workspace_member_limit" });
+        return;
       } else {
-        console.error("[workspace] createOrganizationMembership failed:", safeErr(err));
+        // createOrganizationMembershipClerk already logs the full Clerk error body
         res.status(503).json({ error: "clerk_unavailable" });
         return;
       }
