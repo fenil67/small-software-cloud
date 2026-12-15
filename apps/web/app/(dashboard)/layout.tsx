@@ -11,16 +11,18 @@ export default async function DashboardLayout({ children }: { children: React.Re
 
   let isAdmin = false;
   let openAlertCount = 0;
+  let pendingInvitationsCount = 0;
   try {
     const me = await apiFetch<MeResponse>("/v1/me");
     isAdmin = me.is_admin;
     openAlertCount = me.open_alert_count ?? 0;
+    pendingInvitationsCount = me.pending_invitations_count ?? 0;
   } catch {
     // Non-fatal: treat as non-admin
   }
 
   return (
-    <DashboardShell isAdmin={isAdmin} openAlertCount={openAlertCount}>
+    <DashboardShell isAdmin={isAdmin} openAlertCount={openAlertCount} pendingInvitationsCount={pendingInvitationsCount}>
       {children}
     </DashboardShell>
   );

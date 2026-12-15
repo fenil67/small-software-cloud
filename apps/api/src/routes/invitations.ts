@@ -6,9 +6,10 @@
 import { Router, Request, Response } from "express";
 import { asyncHandler } from "../lib/asyncHandler";
 import {
-  tryDecodeTicketInvId,
+  tryDecodeTicket,
   fetchClerkInvitation,
   checkClerkEmailHasUser,
+  getClerkOrgDisplayName,
 } from "../lib/clerkSync";
 
 export const invitationsRouter = Router();
@@ -44,19 +45,26 @@ export function _resetInvCheckLimitForTest(): void { _ipInvCheckMap.clear(); }
 
 // ── POST /check ───────────────────────────────────────────────────────────────
 // No auth required. Rate-limited by req.ip (see above).
-// Checks whether a Clerk invitation ticket belongs to an existing Clerk account
-// WITHOUT consuming the ticket.  The ticket is never stored or logged.
+// Tri-state check: does this ticket belong to a new, existing, or unknown account?
+// The ticket is NEVER stored, logged, or consumed.
 //
 // Steps:
-//  1. Decode the JWT payload (no sig-verify) to extract the invitation ID (sub).
-//  2. Fetch the invitation from the Clerk backend API to get the email address.
-//  3. Check whether a Clerk user already exists for that email.
+//  1. Decode JWT payload (no sig-verify) → email (sub="user@domain") OR
+//     invitation ID (sub/iid="inv_xxx").
+//  2a. If email: call checkClerkEmailHasUser directly; call getClerkOrgDisplayName
+//      for orgName (best-effort).
+//  2b. If inv_id: fetchClerkInvitation(orgId, invId) → email + orgName.
+//  3. checkClerkEmailHasUser → user_found / no_user / clerk_error.
 //
-// On any step failure (not a JWT, invitation not found in orgId, Clerk API error)
-// returns { existingAccount: false } — fail-open so new-user sign-ups still work.
+// Fail-closed: any step that cannot determine status → { status: "unknown" }.
+// Only returns { status: "new" } when BOTH the email is confirmed from the
+// invitation AND no Clerk user exists for it.
+//
+// Logs reason code only (never ticket/email/ids):
+//   decode_failed | invitation_not_found | clerk_error | user_found | no_user
 //
 // Body:  { ticket: string, orgId: string }
-// Returns: { existingAccount: boolean, orgName?: string }
+// Returns: { status: "new" | "existing" | "unknown"; orgName?: string }
 
 invitationsRouter.post(
   "/check",
@@ -81,21 +89,47 @@ invitationsRouter.post(
       return;
     }
 
-    // Decode ticket JWT (no sig verification) → invitation ID
-    const invId = tryDecodeTicketInvId(ticket);
-    if (!invId) {
-      res.json({ existingAccount: false });
+    // Decode ticket JWT (no sig verification) → email or invitation ID
+    const decoded = tryDecodeTicket(ticket);
+    if (!decoded) {
+      console.log("[invitations/check] reason=decode_failed");
+      res.json({ status: "unknown" });
       return;
     }
 
-    // Fetch invitation from Clerk backend (never log the email)
-    const inv = await fetchClerkInvitation(orgId, invId);
-    if (!inv) {
-      res.json({ existingAccount: false });
-      return;
+    let email: string;
+    let orgName: string | undefined;
+
+    if (decoded.kind === "email") {
+      // Current Clerk format: sub = email address.  No invitation lookup needed.
+      email = decoded.email;
+      // Best-effort org name for UX — failure is non-fatal.
+      const name = await getClerkOrgDisplayName(orgId);
+      orgName = name ?? undefined;
+    } else {
+      // Older Clerk format: sub/iid = "inv_xxx".  Look up invitation to get email.
+      const inv = await fetchClerkInvitation(orgId, decoded.invId);
+      if (!inv) {
+        console.log("[invitations/check] reason=invitation_not_found");
+        res.json({ status: "unknown" });
+        return;
+      }
+      email = inv.emailAddress;
+      orgName = inv.orgName || undefined;
     }
 
-    const existingAccount = await checkClerkEmailHasUser(inv.emailAddress);
-    res.json({ existingAccount, ...(inv.orgName ? { orgName: inv.orgName } : {}) });
+    const hasUser = await checkClerkEmailHasUser(email);
+    if (hasUser === null) {
+      console.log("[invitations/check] reason=clerk_error");
+      res.json({ status: "unknown" });
+      return;
+    }
+    if (hasUser) {
+      console.log("[invitations/check] reason=user_found");
+      res.json({ status: "existing", ...(orgName ? { orgName } : {}) });
+      return;
+    }
+    console.log("[invitations/check] reason=no_user");
+    res.json({ status: "new", ...(orgName ? { orgName } : {}) });
   }),
 );

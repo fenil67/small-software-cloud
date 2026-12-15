@@ -1251,7 +1251,7 @@ import { DashboardShell } from "../DashboardShell";
 describe("DashboardShell responsive layout", () => {
   it("renders menu button with aria-label 'Open navigation'", () => {
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1260,7 +1260,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("menu button click sets mobileOpen state (aria-expanded changes to true)", () => {
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1272,7 +1272,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("page-container class applied to content wrapper", () => {
     const { container } = render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div data-testid="child">content</div>
       </DashboardShell>,
     );
@@ -1282,7 +1282,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("sidebar-panel class present", () => {
     const { container } = render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1291,7 +1291,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("sidebar-panel gets sidebar-panel--open class when menu button clicked", () => {
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1303,7 +1303,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("backdrop click closes sidebar", () => {
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1317,7 +1317,7 @@ describe("DashboardShell responsive layout", () => {
 
   it("layout row div has no inline display, overflow, or position styles (CSS class handles layout)", () => {
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1679,7 +1679,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     } as ReturnType<typeof useSearchParams>);
 
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1698,7 +1698,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     } as ReturnType<typeof useSearchParams>);
 
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1726,7 +1726,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     } as ReturnType<typeof useSearchParams>);
 
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1754,7 +1754,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     mockSetActive.mockRejectedValueOnce(new Error("clerk_set_active_failed"));
 
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );
@@ -1785,7 +1785,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     sessionStorage.setItem("org-activate-v1:org_bbb", "1");
 
     render(
-      <DashboardShell isAdmin={false} openAlertCount={0}>
+      <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
         <div>content</div>
       </DashboardShell>,
     );

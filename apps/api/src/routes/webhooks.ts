@@ -258,6 +258,22 @@ webhookRouter.post("/clerk", async (req: Request, res: Response): Promise<void> 
         requestId: svixId,
         metadata: memberMeta,
       });
+
+      // Mark any clerk-kind workspace_invitation as accepted when membership fires.
+      // This is best-effort: a missing match is harmless (the row stays pending until expiry).
+      if (memberEmail && clerkMemberOrgId) {
+        pool.query(
+          `UPDATE workspace_invitations
+           SET status = 'accepted', responded_at = now()
+           WHERE kind = 'clerk'
+             AND status = 'pending'
+             AND email = $1
+             AND org_id = (SELECT id FROM orgs WHERE clerk_org_id = $2 LIMIT 1)`,
+          [memberEmail, clerkMemberOrgId],
+        ).catch((err: unknown) =>
+          console.error("[workspace] clerk-kind invite accept webhook failed:", err instanceof Error ? err.message : String(err)),
+        );
+      }
     } else if (event.type === "organizationMembership.updated") {
       const userId = (event.data.public_user_data as Record<string, string> | undefined)?.user_id;
       const orgId  = (event.data.organization as Record<string, string> | undefined)?.id;

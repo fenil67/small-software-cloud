@@ -302,6 +302,38 @@ export function tryDecodeTicketInvId(ticket: string): string | null {
 }
 
 /**
+ * Decodes a Clerk invitation ticket JWT (no signature verification) and returns
+ * either an invitation ID or an email address extracted from the payload.
+ *
+ * Handles multiple Clerk JWT formats observed in production:
+ *   sub = "inv_xxx"      → { kind: "inv_id", invId }   (older Clerk format)
+ *   iid = "inv_xxx"      → { kind: "inv_id", invId }   (iid claim fallback)
+ *   sub = "user@domain"  → { kind: "email",  email }   (current Clerk format)
+ *
+ * Returns null if the token is not a 3-segment JWT or none of the patterns
+ * match.  Never throws.
+ */
+export function tryDecodeTicket(
+  ticket: string,
+): { kind: "inv_id"; invId: string } | { kind: "email"; email: string } | null {
+  const parts = ticket.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1], "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    const sub = typeof payload.sub === "string" ? payload.sub : null;
+    const iid = typeof payload.iid === "string" ? payload.iid : null;
+    if (sub?.startsWith("inv_")) return { kind: "inv_id", invId: sub };
+    if (iid?.startsWith("inv_")) return { kind: "inv_id", invId: iid };
+    if (sub && sub.includes("@")) return { kind: "email", email: sub.toLowerCase() };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Fetches a specific Clerk org invitation by ID via the backend API.
  * Returns { emailAddress, orgName } on success, null on 404 or any error.
  * Never logs the ticket or the invited email address.
@@ -334,10 +366,10 @@ export async function fetchClerkInvitation(
 
 /**
  * Returns true if at least one Clerk user has the given email address.
- * Returns false on any API error (fail-safe: treat as new account).
+ * Returns null on any API error (fail-closed: caller must treat as unknown).
  * Never logs the email address.
  */
-export async function checkClerkEmailHasUser(email: string): Promise<boolean> {
+export async function checkClerkEmailHasUser(email: string): Promise<boolean | null> {
   const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
   try {
     const { data } = await axios.get(`${clerkApiBase()}/users`, {
@@ -347,7 +379,7 @@ export async function checkClerkEmailHasUser(email: string): Promise<boolean> {
     const d = data as { data?: unknown[] };
     return Array.isArray(d.data) && d.data.length > 0;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -393,6 +425,76 @@ export async function updateOrgMemberRoleClerk(
     { role },
     { headers: { Authorization: `Bearer ${clerkKey}` } },
   );
+}
+
+/**
+ * Creates a direct org membership for an existing Clerk user (skips invitation flow).
+ * Throws on API error. Callers should catch 422 "already_a_member" for idempotency.
+ */
+export async function createOrganizationMembershipClerk(
+  clerkOrgId: string,
+  clerkUserId: string,
+  role: string,
+): Promise<void> {
+  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
+  await axios.post(
+    `${clerkApiBase()}/organizations/${clerkOrgId}/memberships`,
+    { user_id: clerkUserId, role },
+    { headers: { Authorization: `Bearer ${clerkKey}` } },
+  );
+}
+
+/**
+ * Looks up a Clerk user by email address (case-insensitive).
+ * Returns { id: string } when found, "not_found" when no matching user, or "error"
+ * on any API failure.
+ * Fail-safe: callers that need to route between Clerk-invite and own-invite paths
+ * should treat "error" the same as "found" (no Clerk invitation sent).
+ */
+export async function findClerkUserByEmail(
+  email: string,
+): Promise<{ id: string } | "not_found" | "error"> {
+  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
+  try {
+    const { data } = await axios.get(`${clerkApiBase()}/users`, {
+      params: { email_address: email.toLowerCase(), limit: 1 },
+      headers: { Authorization: `Bearer ${clerkKey}` },
+    });
+    const d = data as { data?: Array<{ id?: string }> };
+    if (!Array.isArray(d.data) || d.data.length === 0) return "not_found";
+    const userId = d.data[0]?.id;
+    if (typeof userId !== "string" || !userId) return "not_found";
+    return { id: userId };
+  } catch {
+    return "error";
+  }
+}
+
+/**
+ * Returns all verified email addresses for a Clerk user.
+ * Returns [] on any API error (non-fatal; caller should handle gracefully).
+ */
+export async function getClerkUserVerifiedEmails(
+  clerkUserId: string,
+): Promise<string[]> {
+  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
+  try {
+    const { data } = await axios.get(`${clerkApiBase()}/users/${clerkUserId}`, {
+      headers: { Authorization: `Bearer ${clerkKey}` },
+    });
+    const d = data as {
+      email_addresses?: Array<{
+        email_address?: string;
+        verification?: { status?: string };
+      }>;
+    };
+    if (!Array.isArray(d.email_addresses)) return [];
+    return d.email_addresses
+      .filter((a) => a.verification?.status === "verified" && typeof a.email_address === "string")
+      .map((a) => (a.email_address as string).toLowerCase());
+  } catch {
+    return [];
+  }
 }
 
 /** Removes a member from a Clerk org. Throws on API error. */

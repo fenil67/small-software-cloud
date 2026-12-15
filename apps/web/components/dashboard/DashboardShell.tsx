@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { usePathname, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams, useRouter } from "next/navigation";
 import { useUser, useClerk } from "@clerk/nextjs";
 import { Logo } from "../brand/Logo";
 import { Sidebar } from "./Sidebar";
@@ -10,6 +10,7 @@ import { navigateHard } from "../../lib/navigate";
 interface DashboardShellProps {
   isAdmin: boolean;
   openAlertCount: number;
+  pendingInvitationsCount: number;
   children: React.ReactNode;
 }
 
@@ -51,11 +52,12 @@ async function isMemberOfPagedDS(u: OrgMembershipUser, orgId: string): Promise<b
   return false;
 }
 
-export function DashboardShell({ isAdmin, openAlertCount, children }: DashboardShellProps) {
+export function DashboardShell({ isAdmin, openAlertCount, pendingInvitationsCount, children }: DashboardShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const pathname = usePathname();
   const params = useSearchParams();
   const orgParam = params.get("org");
+  const router = useRouter();
   const { user, isLoaded } = useUser();
   const { setActive, session } = useClerk();
   const menuButtonRef = useRef<HTMLButtonElement>(null);
@@ -169,6 +171,42 @@ export function DashboardShell({ isAdmin, openAlertCount, children }: DashboardS
         <main id="main-content" className="dashboard-main" tabIndex={-1}>
           {/* Max-width container for all content */}
           <div className="page-container">
+            {pendingInvitationsCount > 0 && pathname !== "/invitations" && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: "16px",
+                  padding: "10px 16px",
+                  borderRadius: "8px",
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--line)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "10px",
+                  fontSize: "13px",
+                  color: "var(--fg)",
+                }}
+              >
+                <span style={{ flex: 1 }}>
+                  You have {pendingInvitationsCount} workspace invitation{pendingInvitationsCount !== 1 ? "s" : ""}.
+                </span>
+                <button
+                  onClick={() => router.push("/invitations")}
+                  style={{
+                    padding: "4px 12px",
+                    borderRadius: "6px",
+                    border: "1px solid var(--line-strong)",
+                    background: "transparent",
+                    color: "var(--fg)",
+                    fontSize: "12px",
+                    fontWeight: 500,
+                    cursor: "pointer",
+                  }}
+                >
+                  View
+                </button>
+              </div>
+            )}
             {children}
           </div>
         </main>

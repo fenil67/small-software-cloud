@@ -40,7 +40,25 @@ meRouter.get(
       open_alert_count = rows[0]?.n ?? 0;
     }
 
-    res.json({ is_admin, open_alert_count });
+    // Count pending workspace_invitations for this user's primary email.
+    // Uses primary email only (no extra Clerk API call) for speed.
+    // The /invitations page does the full verified-emails lookup.
+    let pending_invitations_count = 0;
+    try {
+      const { rows: invRows } = await pool.query<{ n: number }>(
+        `SELECT COUNT(*)::int AS n
+         FROM workspace_invitations
+         WHERE email = (SELECT email FROM users WHERE clerk_user_id = $1 LIMIT 1)
+           AND status = 'pending'
+           AND expires_at > now()`,
+        [clerkUserId],
+      );
+      pending_invitations_count = invRows[0]?.n ?? 0;
+    } catch {
+      // Non-fatal: banner just won't show
+    }
+
+    res.json({ is_admin, open_alert_count, pending_invitations_count });
   }),
 );
 

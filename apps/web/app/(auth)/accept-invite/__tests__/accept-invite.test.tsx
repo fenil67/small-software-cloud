@@ -162,8 +162,8 @@ beforeEach(() => {
   });
   // Default useSession: session with a known id
   mockUseSession.mockReturnValue({ isLoaded: true, isSignedIn: true, session: { id: "session_xyz" } });
-  // Default fetch: invitation-check returns existingAccount=false (new user path)
-  fetchReturns({ existingAccount: false });
+  // Default fetch: invitation-check returns status:new (new user path)
+  fetchReturns({ status: "new" });
   // Clear sessionStorage between tests so the storage guard doesn't interfere
   if (typeof sessionStorage !== "undefined") sessionStorage.clear();
 });
@@ -188,14 +188,14 @@ describe("not signed in → shows Accept button", () => {
 // Security: the invitation-check endpoint determines the ticket belongs to an
 // existing Clerk account BEFORE signIn.ticket() is ever called.
 // Fix: redirect to /sign-in without redeeming the ticket.
-// Mutation IS-M1 (page.tsx): remove the pre-check redirect → signIn.ticket IS
-// called → this test fails (mockTicket.not.toHaveBeenCalled() fires).
+// Mutation IS-M1 (page.tsx): remove the `checkStatus !== "new"` guard →
+// signIn.ticket IS called → this test fails (mockTicket.not.toHaveBeenCalled() fires).
 
 describe("click Accept → existing account → pre-check redirects to sign-in, signIn.ticket NEVER called (IS-M1 guard)", () => {
   it("navigates to /sign-in with return path and does NOT call signIn.ticket()", async () => {
     mockNotSignedIn();
-    // Pre-check returns existingAccount=true
-    fetchReturns({ existingAccount: true, orgName: "Acme Workspace" });
+    // Pre-check returns status:existing
+    fetchReturns({ status: "existing", orgName: "Acme Workspace" });
 
     render(<AcceptInvitePage />);
     const btn = await screen.findByRole("button", { name: /accept invitation/i });
@@ -218,6 +218,84 @@ describe("click Accept → existing account → pre-check redirects to sign-in, 
     // No session must have been activated
     expect(mockSetActive).not.toHaveBeenCalled();
     expect(mockFinalize).not.toHaveBeenCalled();
+  });
+});
+
+// ── 2b. Click Accept → unknown status → redirects to sign-in, ticket NEVER redeemed ───
+// "unknown" (network error, Clerk API down, decode failed) must also redirect to
+// sign-in rather than redeeming the ticket.  Fail-closed: when in doubt, don't redeem.
+
+describe("click Accept → unknown status → pre-check redirects to sign-in, signIn.ticket NEVER called (IS-unknown)", () => {
+  it("navigates to /sign-in and does NOT call signIn.ticket() when status is unknown", async () => {
+    mockNotSignedIn();
+    fetchReturns({ status: "unknown" });
+
+    render(<AcceptInvitePage />);
+    const btn = await screen.findByRole("button", { name: /accept invitation/i });
+    fireEvent.click(btn);
+
+    await waitFor(() =>
+      expect(mockNavigateHard).toHaveBeenCalledWith(
+        expect.stringContaining("/sign-in?redirect_url="),
+      ),
+    );
+    expect(mockTicket).not.toHaveBeenCalled();
+    expect(mockSetActive).not.toHaveBeenCalled();
+  });
+});
+
+// ── 2c. Click Accept → new status → signIn.ticket complete unexpectedly → signOut + sign-in ──
+// Defensive path: pre-check said "new" but signIn.ticket() returned "complete" (race).
+// Must sign out the auto-activated session before redirecting so the sign-in page
+// does NOT show "Continue as…" for a session the user didn't intentionally create.
+
+describe("click Accept → new → signIn.ticket complete unexpectedly → signOut called + navigate sign-in (IS-defense)", () => {
+  it("calls signOut with the session ID before navigating to sign-in", async () => {
+    mockNotSignedIn();
+    // fetchReturns({ status: "new" }) — default
+    // mockTicket returns { error: null } by default; signIn.status = "complete" by default
+
+    render(<AcceptInvitePage />);
+    const btn = await screen.findByRole("button", { name: /accept invitation/i });
+    fireEvent.click(btn);
+
+    // signOut must be called with the auto-created session ID
+    await waitFor(() =>
+      expect(mockSignOut).toHaveBeenCalledWith({ sessionId: "session_123" }),
+    );
+    // navigateHard must redirect to sign-in (not activate the session)
+    await waitFor(() =>
+      expect(mockNavigateHard).toHaveBeenCalledWith(
+        expect.stringContaining("/sign-in?redirect_url="),
+      ),
+    );
+    // signIn.ticket was called (we tried), but the session was not activated
+    expect(mockTicket).toHaveBeenCalled();
+    expect(mockSetActive).not.toHaveBeenCalled();
+  });
+});
+
+// ── 2d. Click Accept → new user, signIn returns organization_invitation_identification_not_exist
+//        → falls through to signUp.ticket() ────────────────────────────────────────────────────
+// Bug 2 fix: Clerk returns "organization_invitation_identification_not_exist" for a fresh email
+// (not "external_account_not_found").  The old code showed an error; the fix passes through to
+// signUp.ticket() so new users can complete sign-up.
+
+describe("new user: signIn returns organization_invitation_identification_not_exist → falls through to signUp.ticket (IS-new-user)", () => {
+  it("calls signUp.ticket() when signIn returns organization_invitation_identification_not_exist", async () => {
+    mockNotSignedIn();
+    // fetchReturns({ status: "new" }) — default
+    mockTicket.mockResolvedValue({ error: clerkError("organization_invitation_identification_not_exist") });
+    // signUp.ticket returns a recognisable error so we can tell it was reached
+    mockSignUpTicket.mockResolvedValue({ error: clerkError("some_signup_error") });
+
+    render(<AcceptInvitePage />);
+    const btn = await screen.findByRole("button", { name: /accept invitation/i });
+    fireEvent.click(btn);
+
+    // signUp.ticket() MUST have been called — the new-user fall-through works
+    await waitFor(() => expect(mockSignUpTicket).toHaveBeenCalled());
+    expect(mockTicket).toHaveBeenCalled();
   });
 });
 

@@ -71,6 +71,12 @@ export const ActivityEventType = {
   EMAIL_OTP_REQUESTED:      "email.otp_requested",
   EMAIL_OTP_SIGNED_IN:      "email.otp_signed_in",
   EMAIL_OTP_FAILED:         "email.otp_failed",
+
+  WORKSPACE_INVITE_SENT:    "workspace_invite.sent",
+  WORKSPACE_INVITE_ACCEPTED: "workspace_invite.accepted",
+  WORKSPACE_INVITE_DECLINED: "workspace_invite.declined",
+  WORKSPACE_INVITE_REVOKED:  "workspace_invite.revoked",
+  WORKSPACE_INVITE_EXPIRED:  "workspace_invite.expired",
 } as const;
 
 export type ActivityEventTypeValue = (typeof ActivityEventType)[keyof typeof ActivityEventType];
