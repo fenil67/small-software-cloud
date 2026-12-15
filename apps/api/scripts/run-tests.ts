@@ -17406,15 +17406,14 @@ async function main(): Promise<void> {
         : fail("WM-5: missing member.invited activity event");
     }
 
-    // ── WM-5b: invitation redirect URL is server-fixed, never from request body
+    // ── WM-5b: invitation is own-kind (no Clerk ticket, no redirectUrl) ─────────
     {
-      const inv = await request("GET", "/test/get-last-invite", {});
-      const { redirectUrl } = inv.body as { redirectUrl?: string };
-      const expectedBase = process.env.TEST_PORT ? `http://localhost:${process.env.TEST_PORT}` : "";
-      const expectedUrl = `${expectedBase}/accept-invite?org=${encodeURIComponent(wmClerkOrgId)}`;
-      redirectUrl === expectedUrl
-        ? ok("WM-5b: redirect URL is server-fixed WEB_URL/accept-invite with org param")
-        : fail("WM-5b: redirect URL not server-fixed", `got=${redirectUrl} want=${expectedUrl}`);
+      const { rows: wi5bRows } = await pool.query<{ kind: string }>(
+        "SELECT kind FROM workspace_invitations WHERE id=$1", [wmInviteId],
+      );
+      wi5bRows[0]?.kind === "own"
+        ? ok("WM-5b: invitation stored as own-kind (no Clerk ticket)")
+        : fail("WM-5b: expected kind=own", wi5bRows[0]?.kind);
     }
 
     // ── WM-6: GET /members now shows the pending invitation ───────────────────
@@ -17451,13 +17450,14 @@ async function main(): Promise<void> {
         : fail("WM-7: missing workspace_invite.revoked activity event");
     }
 
-    // ── WM-7b: revoke sends requesting_user_id = admin's Clerk user ID ──────────
+    // ── WM-7b: own-kind invitation is marked revoked in DB (no Clerk API call) ──
     {
-      const lastRevoke = await request("GET", "/test/get-last-revoke", {});
-      const { requestingUserId } = lastRevoke.body as { requestingUserId?: string | null };
-      requestingUserId === wmAdminClerkId
-        ? ok("WM-7b: revoke sends requesting_user_id = admin's Clerk user ID")
-        : fail("WM-7b: revoke did not send correct requesting_user_id", `got=${String(requestingUserId)} want=${wmAdminClerkId}`);
+      const { rows: wi7bRows } = await pool.query<{ status: string }>(
+        "SELECT status FROM workspace_invitations WHERE id=$1", [wmInviteId],
+      );
+      wi7bRows[0]?.status === "revoked"
+        ? ok("WM-7b: invitation row marked revoked after DELETE")
+        : fail("WM-7b: expected status=revoked", wi7bRows[0]?.status);
     }
 
     // ── WM-8: DELETE /invitations/:id not found → 404 ─────────────────────────
@@ -24747,263 +24747,26 @@ async function main(): Promise<void> {
   }
 
   // ════════════════════════════════════════════════════════════════════════════
-  section("IC: Invitation-check endpoint (POST /v1/invitations/check)");
+  section("IC: Invitation-check endpoint (removed)");
   // ════════════════════════════════════════════════════════════════════════════
-  // Rate-limited by req.ip (Express trust proxy: 1 → Railway's LB is the 1
-  // trusted hop; req.ip = real client IP from the rightmost XFF entry added by
-  // Railway). Fly-Client-IP is not read — this endpoint is on the Railway API,
-  // not behind Fly.
+  // POST /v1/invitations/check was removed in fix/invite-verified-email.
+  // All invite flows are now Utir-managed (kind='own'); no Clerk ticket
+  // pre-check is needed. The endpoint returns 404.
   {
-    // Helper: build a fake Clerk JWT whose payload.sub = invId (old "inv_xxx" format).
-    // No signature verification is performed by the endpoint — only the payload.
-    function makeTicketJwt(invId: string): string {
-      const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
-      const payload = Buffer.from(JSON.stringify({ sub: invId, iat: Math.floor(Date.now() / 1000) })).toString("base64url");
-      const sig = "fakesig";
-      return `${header}.${payload}.${sig}`;
-    }
-
-    // Helper: build a fake Clerk JWT whose payload.sub = email (current Clerk format).
-    function makeEmailTicketJwt(email: string): string {
-      const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
-      const payload = Buffer.from(JSON.stringify({ sub: email, iat: Math.floor(Date.now() / 1000) })).toString("base64url");
-      const sig = "fakesig";
-      return `${header}.${payload}.${sig}`;
-    }
-
     const IC_ORG_ID = "org_ictest001";
-    const IC_INV_ID = "inv_ictest001";
     const IC_EMAIL_EXISTING = "existing@ic-test.example";
-    const IC_EMAIL_NEW = "newuser@ic-test.example";
 
     // Register an invitation with a known ID in the Clerk stub
-    await request("POST", "/test/register-clerk-invitation", {
-      body: { orgId: IC_ORG_ID, invId: IC_INV_ID, emailAddress: IC_EMAIL_EXISTING },
-    });
-    // Register an email → existing user
-    await request("POST", "/test/set-clerk-email-user", {
-      body: { email: IC_EMAIL_EXISTING },
-    });
-
-    // IC-1: non-JWT ticket → { status: "unknown" } (fail-closed, not 400)
+    // IC-removed: POST /v1/invitations/check → 404 (endpoint removed)
+    // All invite flows are Utir-managed (kind='own'); no Clerk ticket pre-check needed.
     {
       const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket: "not_a_jwt_at_all", orgId: IC_ORG_ID },
+        body: { ticket: "some_ticket", orgId: IC_ORG_ID },
       });
-      r.status === 200 && (r.body as any).status === "unknown"
-        ? ok("IC-1: non-JWT ticket → status:unknown (fail-closed)")
-        : fail("IC-1: expected status:unknown for non-JWT", `${r.status} ${JSON.stringify(r.body)}`);
+      r.status === 404
+        ? ok("IC-removed: POST /v1/invitations/check → 404")
+        : fail("IC-removed: expected 404", String(r.status));
     }
-
-    // IC-2: inv_id JWT, invitation found, existing user → { status: "existing", orgName: "..." }
-    {
-      const ticket = makeTicketJwt(IC_INV_ID);
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-      });
-      r.status === 200 && (r.body as any).status === "existing"
-        ? ok("IC-2: inv_id JWT, existing user → status:existing")
-        : fail("IC-2: expected status:existing for known email via inv_id JWT", `${r.status} ${JSON.stringify(r.body)}`);
-      typeof (r.body as any).orgName === "string"
-        ? ok("IC-2: orgName present in response")
-        : fail("IC-2: orgName missing", JSON.stringify(r.body));
-    }
-
-    // IC-3: inv_id JWT, invitation found, no registered user → { status: "new" }
-    {
-      const IC_INV_ID_NEW = "inv_ictest002";
-      await request("POST", "/test/register-clerk-invitation", {
-        body: { orgId: IC_ORG_ID, invId: IC_INV_ID_NEW, emailAddress: IC_EMAIL_NEW },
-      });
-      const ticket = makeTicketJwt(IC_INV_ID_NEW);
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-      });
-      r.status === 200 && (r.body as any).status === "new"
-        ? ok("IC-3: inv_id JWT, new user → status:new")
-        : fail("IC-3: expected status:new for unregistered email via inv_id JWT", `${r.status} ${JSON.stringify(r.body)}`);
-    }
-
-    // IC-4: missing ticket → 400
-    {
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { orgId: IC_ORG_ID },
-      });
-      r.status === 400
-        ? ok("IC-4: missing ticket → 400")
-        : fail("IC-4: expected 400 for missing ticket", String(r.status));
-    }
-
-    // IC-5: invalid orgId format → 400
-    {
-      const ticket = makeTicketJwt(IC_INV_ID);
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: "not_a_valid_org_id" },
-      });
-      r.status === 400
-        ? ok("IC-5: invalid orgId → 400")
-        : fail("IC-5: expected 400 for invalid orgId", String(r.status));
-    }
-
-    // IC-6: 11th request from same IP → 429
-    {
-      await request("POST", "/test/reset-inv-check-limit", {});
-      const ticket = makeTicketJwt(IC_INV_ID);
-      for (let i = 0; i < 10; i++) {
-        await request("POST", "/v1/invitations/check", {
-          body: { ticket, orgId: IC_ORG_ID },
-        });
-      }
-      const r11 = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-      });
-      r11.status === 429
-        ? ok("IC-6: 11th request → 429")
-        : fail("IC-6: expected 429 on 11th request", String(r11.status));
-      await request("POST", "/test/reset-inv-check-limit", {});
-    }
-
-    // IC-7: Fly-Client-IP header does NOT bypass the rate limit.
-    // The endpoint uses req.ip (Express trust proxy: 1), not Fly-Client-IP.
-    // After exhausting the limit from the test IP (127.0.0.1), a request with
-    // a Fly-Client-IP header claiming a different IP is still 429 — that header
-    // is never read by the rate limiter.
-    {
-      await request("POST", "/test/reset-inv-check-limit", {});
-      const ticket = makeTicketJwt(IC_INV_ID);
-      // Exhaust from 127.0.0.1 (test socket IP → req.ip)
-      for (let i = 0; i < 10; i++) {
-        await request("POST", "/v1/invitations/check", {
-          body: { ticket, orgId: IC_ORG_ID },
-        });
-      }
-      // 11th request with a spoofed Fly-Client-IP header — must still be 429
-      const rFly = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-        headers: { "fly-client-ip": "9.9.9.9" },
-      });
-      rFly.status === 429
-        ? ok("IC-7: Fly-Client-IP header does not bypass rate limit")
-        : fail("IC-7: Fly-Client-IP should not bypass the limit", String(rFly.status));
-      await request("POST", "/test/reset-inv-check-limit", {});
-    }
-
-    // IC-8: email-in-sub JWT (current Clerk format), existing user → status:existing
-    // Root cause of staging failure: real Clerk org-invitation tokens have sub = email,
-    // not sub = inv_xxx.  tryDecodeTicket handles both formats.
-    {
-      await request("POST", "/test/reset-inv-check-limit", {});
-      const ticket = makeEmailTicketJwt(IC_EMAIL_EXISTING);
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-      });
-      r.status === 200 && (r.body as any).status === "existing"
-        ? ok("IC-8: email-in-sub JWT, existing user → status:existing")
-        : fail("IC-8: expected status:existing for email-in-sub JWT", `${r.status} ${JSON.stringify(r.body)}`);
-    }
-
-    // IC-9: email-in-sub JWT (current Clerk format), new user → status:new
-    {
-      await request("POST", "/test/reset-inv-check-limit", {});
-      const ticket = makeEmailTicketJwt(IC_EMAIL_NEW);
-      const r = await request("POST", "/v1/invitations/check", {
-        body: { ticket, orgId: IC_ORG_ID },
-      });
-      r.status === 200 && (r.body as any).status === "new"
-        ? ok("IC-9: email-in-sub JWT, new user → status:new")
-        : fail("IC-9: expected status:new for email-in-sub JWT", `${r.status} ${JSON.stringify(r.body)}`);
-    }
-
-    // IC-M1: mutation — bypass JWT decode → IC-2 returns status:unknown (fail-closed)
-    // Mutation: replace tryDecodeTicket call with null so the check always returns
-    // "unknown" and IC-2 fails (expected "existing").  Proves the decode is load-bearing.
-    // Target: invitations.ts.
-    {
-      const targetPath = path.resolve(__dirname, "../src/routes/invitations.ts");
-      const bakPath = targetPath + ".bak";
-      let mutated = false;
-
-      const { execSync: icExecSync, spawn: icSpawn } = require("child_process") as typeof import("child_process");
-      const icKillPort4099 = () => {
-        try {
-          icExecSync(
-            `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
-            ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
-            { shell: "/bin/bash" },
-          );
-        } catch {}
-      };
-      const icStartServer = () => {
-        const child = icSpawn(
-          "npx",
-          ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
-          {
-            cwd: path.resolve(__dirname, ".."),
-            env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
-            stdio: "ignore",
-            detached: true,
-          },
-        );
-        child.unref();
-      };
-
-      try {
-        const src = fs.readFileSync(targetPath, "utf8");
-        // Mutation: call tryDecodeTicket with an empty string (always returns null
-        // at runtime — empty string has fewer than 3 JWT segments).
-        // TypeScript sees the full return type (not narrowed to null), so the
-        // remaining code compiles; the runtime null triggers the early-return path.
-        const mutated_src = src.replace(
-          "const decoded = tryDecodeTicket(ticket);",
-          "const decoded = tryDecodeTicket(\"\"); // IC-M1 mutation",
-        );
-        if (mutated_src === src) {
-          fail("IC-M1: could not apply mutation (pattern not found in invitations.ts)");
-        } else {
-          fs.writeFileSync(bakPath, src);
-          fs.writeFileSync(targetPath, mutated_src);
-          mutated = true;
-
-          icKillPort4099();
-          await new Promise<void>((r) => setTimeout(r, 1500));
-          icStartServer();
-          await waitForServer(60);
-
-          // Re-register the invitation since the server restarted (in-memory stub cleared)
-          await request("POST", "/test/register-clerk-invitation", {
-            body: { orgId: IC_ORG_ID, invId: IC_INV_ID, emailAddress: IC_EMAIL_EXISTING },
-          });
-          await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING } });
-
-          const ticket = makeTicketJwt(IC_INV_ID);
-          const r = await request("POST", "/v1/invitations/check", {
-            body: { ticket, orgId: IC_ORG_ID },
-          });
-          // With mutation, decoded is always null → early return { status: "unknown" }
-          // even for a user whose email IS registered as existing.
-          // IC-2 expects status:"existing" — this proves the decode is load-bearing.
-          r.status === 200 && (r.body as any).status === "unknown"
-            ? ok("IC-M1 (.bak): bypassing JWT decode → status:unknown (IC-2 would fail: got unknown not existing)")
-            : fail("IC-M1 (.bak): mutation did not produce status:unknown", `${r.status} ${JSON.stringify(r.body)}`);
-        }
-      } finally {
-        icKillPort4099();
-        await new Promise<void>((r) => setTimeout(r, 1500));
-        if (mutated && fs.existsSync(bakPath)) {
-          fs.writeFileSync(targetPath, fs.readFileSync(bakPath, "utf8"));
-          fs.unlinkSync(bakPath);
-        }
-        icStartServer();
-        await waitForServer(60);
-        // Restore workspace limits dropped by restart
-        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
-        // Re-register stubs for any subsequent tests that might need them
-        await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING } });
-      }
-    }
-
-    // Clean up invitation stubs
-    await request("POST", "/test/set-clerk-email-user", { body: { email: IC_EMAIL_EXISTING, exists: false } });
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -25244,7 +25007,9 @@ async function main(): Promise<void> {
         : fail("WI-1g: subject missing workspace name", subj);
     }
 
-    // ── WI-2: New email → Clerk invitation path, still returns UUID ─────────────
+    // ── WI-2: Any email → own invite path, returns UUID ─────────────────────────
+    // All invitations are now kind='own' regardless of whether the invitee has
+    // an existing Clerk account. No Clerk ticket is ever issued.
     let wiNewInviteId: string;
     {
       await request("POST", "/test/reset-last-invite", {});
@@ -25259,22 +25024,23 @@ async function main(): Promise<void> {
       const newId = (r.body as { id?: string }).id ?? "";
       wiNewInviteId = newId;
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(newId)
-        ? ok("WI-2b: returned UUID for clerk-kind invite (not inv_ ID)")
+        ? ok("WI-2b: returned UUID for own-kind invite")
         : fail("WI-2b: expected UUID, got", newId);
 
+      // No Clerk ticket should be created — all invites are own-kind
       const lastR = await request("GET", "/test/get-last-invite", {});
-      (lastR.body as { redirectUrl?: string | null }).redirectUrl !== null
-        ? ok("WI-2c: Clerk invitation WAS created")
-        : fail("WI-2c: Clerk invitation was NOT created");
+      (lastR.body as { redirectUrl?: string | null }).redirectUrl === null
+        ? ok("WI-2c: no Clerk ticket issued (own-kind path)")
+        : fail("WI-2c: unexpected Clerk ticket was created");
 
-      // workspace_invitations row exists with kind='clerk'
+      // workspace_invitations row exists with kind='own'
       const { rows: wiRows } = await pool.query<{ id: string; kind: string }>(
         "SELECT id, kind FROM workspace_invitations WHERE org_id=$1 AND email=$2",
         [wiOrgId, wiNewEmail],
       );
-      wiRows.length === 1 && wiRows[0].kind === "clerk"
-        ? ok("WI-2d: workspace_invitations row exists with kind='clerk'")
-        : fail("WI-2d: expected kind='clerk' row", JSON.stringify(wiRows[0]));
+      wiRows.length === 1 && wiRows[0].kind === "own"
+        ? ok("WI-2d: workspace_invitations row exists with kind='own'")
+        : fail("WI-2d: expected kind='own' row", JSON.stringify(wiRows[0]));
     }
 
     // ── WI-3: Clerk lookup error → own invite path ────────────────────────────
@@ -25664,15 +25430,79 @@ async function main(): Promise<void> {
       // No cleanup — test DB is reset before each suite run.
     }
 
-    // ── WI-N1: Both own and clerk invites return UUID from create ────────────────
+    // ── WI-16: GET /my-invitations returns invite for invitee's verified email ───
+    // Also proves wiOtherHeaders (different email) sees no invitations.
+    const wiInvitee5Email   = "wi-invitee5@test.local";
+    const wiInvitee5ClerkId = "user_wiinvitee5";
+    await pool.query(
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+      [wiInvitee5ClerkId, wiInvitee5Email],
+    );
+    await request("POST", "/test/set-clerk-user", { body: { clerkUserId: wiInvitee5ClerkId, email: wiInvitee5Email, verified: true } });
+    const wiInvitee5Headers = {
+      "x-test-clerk-user-id":  wiInvitee5ClerkId,
+      "x-test-clerk-org-id":   wiClerkOrgId,
+      "x-test-clerk-org-role": "org:member",
+    };
+    let wiInvite5Id: string;
+    {
+      const cr = await request("POST", "/v1/workspace/invitations", {
+        headers: wiAdminHeaders,
+        body: { email: wiInvitee5Email, role: "org:member" },
+      });
+      wiInvite5Id = (cr.body as { id?: string }).id ?? "";
+    }
+    {
+      const r = await request("GET", "/v1/workspace/my-invitations", { headers: wiInvitee5Headers });
+      r.status === 200
+        ? ok("WI-16a: GET /my-invitations → 200")
+        : fail("WI-16a: expected 200", String(r.status));
+      const invs = (r.body as { invitations?: Array<{ id: string }> }).invitations ?? [];
+      invs.some((i) => i.id === wiInvite5Id)
+        ? ok("WI-16b: my-invitations includes invite for invitee's email")
+        : fail("WI-16b: invite missing from my-invitations", JSON.stringify(invs.map((i) => i.id)));
+    }
+    {
+      // wiOtherHeaders has wiOtherEmail — should not see wiInvite5Id
+      const r = await request("GET", "/v1/workspace/my-invitations", { headers: wiOtherHeaders });
+      r.status === 200
+        ? ok("WI-16c: GET /my-invitations other user → 200")
+        : fail("WI-16c: expected 200", String(r.status));
+      const invs = (r.body as { invitations?: Array<{ id: string }> }).invitations ?? [];
+      invs.every((i) => i.id !== wiInvite5Id)
+        ? ok("WI-16d: other user does not see invitee5's invite")
+        : fail("WI-16d: other user incorrectly sees invitee5's invite");
+    }
+
+    // ── WI-17: Decline with non-matching email → 403 ─────────────────────────
+    {
+      const r = await request("POST", `/v1/workspace/invitations/${wiInvite5Id}/decline`, {
+        headers: wiOtherHeaders, // wiOtherEmail ≠ wi-invitee5@test.local
+      });
+      r.status === 403
+        ? ok("WI-17: decline with wrong email → 403")
+        : fail("WI-17: expected 403", `${r.status} ${JSON.stringify(r.body)}`);
+      (r.body as { error?: string }).error === "email_not_verified"
+        ? ok("WI-17: error code email_not_verified")
+        : fail("WI-17: wrong error code", String((r.body as { error?: string }).error));
+      // Invitation should still be pending
+      const { rows } = await pool.query<{ status: string }>(
+        "SELECT status FROM workspace_invitations WHERE id=$1", [wiInvite5Id],
+      );
+      rows[0]?.status === "pending"
+        ? ok("WI-17: invite still pending after failed decline")
+        : fail("WI-17: invite status changed unexpectedly", rows[0]?.status);
+    }
+
+    // ── WI-N1: All invite paths return UUID ──────────────────────────────────────
     {
       const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       uuidRe.test(wiOwnInviteId) && uuidRe.test(wiNewInviteId)
-        ? ok("WI-N1: both own and clerk invites have UUID ids")
-        : fail("WI-N1: id shape mismatch", `own=${wiOwnInviteId} clerk=${wiNewInviteId}`);
+        ? ok("WI-N1: both invites have UUID ids")
+        : fail("WI-N1: id shape mismatch", `own=${wiOwnInviteId} new=${wiNewInviteId}`);
     }
 
-    // ── WI-N2: GET /members returns no inv_ IDs, includes clerk-kind invite ────
+    // ── WI-N2: GET /members returns no inv_ IDs, includes new-email invite ────
     {
       const r = await request("GET", "/v1/workspace/members", { headers: wiAdminHeaders });
       const invitations = (r.body as { invitations?: Array<{ id: string; emailAddress: string }> }).invitations ?? [];
@@ -25680,53 +25510,52 @@ async function main(): Promise<void> {
       !hasClerkId
         ? ok("WI-N2a: GET /members has no inv_ IDs")
         : fail("WI-N2a: GET /members contains inv_ id", JSON.stringify(invitations.map((i) => i.id)));
-      const hasClerkKindInvite = invitations.some((i) => i.id === wiNewInviteId && i.emailAddress === wiNewEmail);
-      hasClerkKindInvite
-        ? ok("WI-N2b: clerk-kind invite appears in /members")
-        : fail("WI-N2b: clerk-kind invite missing from /members", JSON.stringify(invitations.map((i) => i.id)));
+      const hasNewEmailInvite = invitations.some((i) => i.id === wiNewInviteId && i.emailAddress === wiNewEmail);
+      hasNewEmailInvite
+        ? ok("WI-N2b: new-email invite appears in /members")
+        : fail("WI-N2b: new-email invite missing from /members", JSON.stringify(invitations.map((i) => i.id)));
     }
 
-    // ── WI-N3: Activity log has invitee_email for both paths, no 'kind' field ─
+    // ── WI-N3: Activity log has invitee_email, no 'kind' field ───────────────
     {
-      // Check events for the clerk-kind invite (wiNewInviteId)
-      const { rows: clerkActRows } = await pool.query<{ event_type: string; metadata: Record<string, unknown> }>(
+      const { rows: newActRows } = await pool.query<{ event_type: string; metadata: Record<string, unknown> }>(
         `SELECT event_type, metadata FROM activity_events
          WHERE org_id = $1 AND event_type IN ('member.invited','workspace_invite.sent')
            AND metadata->>'invite_id' = $2`,
         [wiOrgId, wiNewInviteId],
       );
-      const clerkMemberInvited = clerkActRows.find((r) => r.event_type === "member.invited");
-      const clerkInviteSent    = clerkActRows.find((r) => r.event_type === "workspace_invite.sent");
+      const newMemberInvited = newActRows.find((r) => r.event_type === "member.invited");
+      const newInviteSent    = newActRows.find((r) => r.event_type === "workspace_invite.sent");
 
-      clerkMemberInvited?.metadata.invitee_email === wiNewEmail
-        ? ok("WI-N3a: member.invited has invitee_email for clerk-kind")
-        : fail("WI-N3a: member.invited missing invitee_email (clerk)", JSON.stringify(clerkMemberInvited?.metadata));
+      newMemberInvited?.metadata.invitee_email === wiNewEmail
+        ? ok("WI-N3a: member.invited has invitee_email for new-email invite")
+        : fail("WI-N3a: member.invited missing invitee_email", JSON.stringify(newMemberInvited?.metadata));
 
-      clerkInviteSent?.metadata.invitee_email === wiNewEmail
-        ? ok("WI-N3b: workspace_invite.sent has invitee_email for clerk-kind")
-        : fail("WI-N3b: workspace_invite.sent missing invitee_email (clerk)", JSON.stringify(clerkInviteSent?.metadata));
+      newInviteSent?.metadata.invitee_email === wiNewEmail
+        ? ok("WI-N3b: workspace_invite.sent has invitee_email for new-email invite")
+        : fail("WI-N3b: workspace_invite.sent missing invitee_email", JSON.stringify(newInviteSent?.metadata));
 
-      // Verify no 'kind' field leaks into metadata for either path
+      // Verify no 'kind' field leaks into metadata
       const { rows: ownActRows } = await pool.query<{ metadata: Record<string, unknown> }>(
         `SELECT metadata FROM activity_events
          WHERE org_id = $1 AND event_type = 'member.invited'
            AND metadata->>'invite_id' = $2`,
         [wiOrgId, wiOwnInviteId],
       );
-      const ownMeta   = ownActRows[0]?.metadata ?? {};
-      const clerkMeta = clerkMemberInvited?.metadata ?? {};
-      !("kind" in ownMeta) && !("kind" in clerkMeta)
-        ? ok("WI-N3c: no 'kind' field in activity metadata for either path")
-        : fail("WI-N3c: 'kind' found in activity metadata", JSON.stringify({ ownMeta, clerkMeta }));
+      const ownMeta = ownActRows[0]?.metadata ?? {};
+      const newMeta = newMemberInvited?.metadata ?? {};
+      !("kind" in ownMeta) && !("kind" in newMeta)
+        ? ok("WI-N3c: no 'kind' field in activity metadata")
+        : fail("WI-N3c: 'kind' found in activity metadata", JSON.stringify({ ownMeta, newMeta }));
     }
 
-    // ── WI-N4: Revoke clerk-kind invite by UUID ───────────────────────────────
+    // ── WI-N4: Revoke invite by UUID ─────────────────────────────────────────
     {
       const r = await request("DELETE", `/v1/workspace/invitations/${wiNewInviteId}`, {
         headers: wiAdminHeaders,
       });
       r.status === 200
-        ? ok("WI-N4a: revoke clerk-kind by UUID → 200")
+        ? ok("WI-N4a: revoke invite by UUID → 200")
         : fail("WI-N4a: expected 200", JSON.stringify(r.body));
       (r.body as { revoked?: boolean }).revoked === true
         ? ok("WI-N4b: revoked:true in body")
@@ -25735,53 +25564,65 @@ async function main(): Promise<void> {
         "SELECT status FROM workspace_invitations WHERE id=$1", [wiNewInviteId],
       );
       dbRows[0]?.status === "revoked"
-        ? ok("WI-N4c: status=revoked in DB for clerk-kind")
+        ? ok("WI-N4c: status=revoked in DB")
         : fail("WI-N4c: wrong status", dbRows[0]?.status);
     }
 
-    // ── WI-N5: Resend clerk-kind by UUID → UUID unchanged, new Clerk ticket ───
+    // ── WI-N5: Resend of a pre-migration kind='clerk' row → converts to own-kind ──
+    // Simulate a row created before fix/invite-verified-email (kind='clerk', has
+    // clerk_invitation_id). Resend should: revoke Clerk ticket, convert to own-kind,
+    // queue email, return same UUID.
     const wiNewEmail2 = "wi-new-user2@test.local";
     {
-      await request("POST", "/test/set-clerk-email-user", { body: { email: wiNewEmail2, exists: false } });
-      await request("POST", "/test/reset-last-invite", {});
-      const cr = await request("POST", "/v1/workspace/invitations", {
-        headers: wiAdminHeaders,
-        body: { email: wiNewEmail2, role: "org:member" },
-      });
-      cr.status === 201
-        ? ok("WI-N5 setup: created clerk-kind invite for resend test")
-        : fail("WI-N5 setup: expected 201", JSON.stringify(cr.body));
-      const wiNewInvite2Id = (cr.body as { id?: string }).id ?? "";
-
-      const { rows: before } = await pool.query<{ clerk_invitation_id: string | null }>(
-        "SELECT clerk_invitation_id FROM workspace_invitations WHERE id=$1", [wiNewInvite2Id],
+      // Insert a kind='clerk' row directly (the API no longer creates these)
+      const fakeClerkInvId = "inv_wn5test001";
+      const { rows: wn5Rows } = await pool.query<{ id: string }>(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by, invited_by_name, invited_by_email,
+            workspace_name, kind, clerk_invitation_id)
+         VALUES ($1, $2, 'org:member', $3, '', '', 'WI Workspace', 'clerk', $4)
+         RETURNING id`,
+        [wiOrgId, wiNewEmail2, wiAdminUserId, fakeClerkInvId],
       );
-      const origClerkInvId = before[0]?.clerk_invitation_id ?? "";
+      const wiNewInvite2Id = wn5Rows[0]?.id ?? "";
+      wiNewInvite2Id
+        ? ok("WI-N5 setup: inserted kind='clerk' row")
+        : fail("WI-N5 setup: failed to insert row");
 
       await request("POST", "/test/reset-last-invite", {});
       const rr = await request("POST", `/v1/workspace/invitations/${wiNewInvite2Id}/resend`, {
         headers: wiAdminHeaders,
       });
       rr.status === 200
-        ? ok("WI-N5a: resend clerk-kind → 200")
+        ? ok("WI-N5a: resend kind='clerk' row → 200")
         : fail("WI-N5a: expected 200", JSON.stringify(rr.body));
 
       (rr.body as { id?: string }).id === wiNewInvite2Id
         ? ok("WI-N5b: same UUID returned after resend")
         : fail("WI-N5b: UUID changed after resend", String((rr.body as { id?: string }).id));
 
+      // No Clerk ticket should be issued — resend converts to own-kind
       const lastR = await request("GET", "/test/get-last-invite", {});
-      (lastR.body as { redirectUrl?: string | null }).redirectUrl !== null
-        ? ok("WI-N5c: new Clerk ticket issued on resend")
-        : fail("WI-N5c: no Clerk ticket on resend");
+      (lastR.body as { redirectUrl?: string | null }).redirectUrl === null
+        ? ok("WI-N5c: no Clerk ticket issued on resend (own-kind path)")
+        : fail("WI-N5c: unexpected Clerk ticket on resend");
 
-      const { rows: after } = await pool.query<{ clerk_invitation_id: string | null }>(
-        "SELECT clerk_invitation_id FROM workspace_invitations WHERE id=$1", [wiNewInvite2Id],
+      // kind='own', clerk_invitation_id=NULL after resend
+      const { rows: after } = await pool.query<{ kind: string; clerk_invitation_id: string | null }>(
+        "SELECT kind, clerk_invitation_id FROM workspace_invitations WHERE id=$1", [wiNewInvite2Id],
       );
-      const newClerkInvId = after[0]?.clerk_invitation_id ?? "";
-      newClerkInvId && newClerkInvId !== origClerkInvId
-        ? ok("WI-N5d: clerk_invitation_id updated in DB after resend")
-        : fail("WI-N5d: clerk_invitation_id not updated", `before=${origClerkInvId} after=${newClerkInvId}`);
+      after[0]?.kind === "own" && after[0]?.clerk_invitation_id === null
+        ? ok("WI-N5d: kind='own' and clerk_invitation_id=NULL after resend")
+        : fail("WI-N5d: unexpected values", JSON.stringify(after[0]));
+
+      // Email queued in outbox
+      const { rows: outboxRows } = await pool.query<{ n: number }>(
+        "SELECT COUNT(*)::int AS n FROM email_outbox WHERE workspace_invite_id=$1 AND status='queued'",
+        [wiNewInvite2Id],
+      );
+      outboxRows[0]?.n >= 1
+        ? ok("WI-N5e: email queued in outbox after resend")
+        : fail("WI-N5e: no queued email");
     }
 
     // ── WI-M1: Mutation — remove verified-email ownership check in accept ─────
@@ -25901,23 +25742,23 @@ async function main(): Promise<void> {
     }
   }
 
-  section("BK: backfill-clerk-invitations script");
+  section("CV: convert-clerk-invitations script");
   // ════════════════════════════════════════════════════════════════════════════
   {
-    const { spawnSync: bkSpawnSync } = require("child_process") as typeof import("child_process");
+    const { spawnSync: cvSpawnSync } = require("child_process") as typeof import("child_process");
     const testPort = process.env.TEST_PORT ?? "4099";
 
-    function runBackfill(args: string[]): { exitCode: number; stdout: string; stderr: string } {
-      const result = bkSpawnSync(
+    function runConvert(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+      const result = cvSpawnSync(
         "npx",
         ["ts-node", "--project", "tsconfig.json",
-          "src/scripts/backfill-clerk-invitations.ts", ...args],
+          "src/scripts/convert-clerk-invitations.ts", ...args],
         {
           cwd: path.resolve(__dirname, ".."),
           env: {
             ...process.env,
             DATABASE_URL: process.env.DATABASE_URL!,
-            CLERK_SECRET_KEY: "test-clerk-key-bk",
+            CLERK_SECRET_KEY: "test-clerk-key-cv",
             SSC_BACKFILL_CLERK_API_BASE: `http://localhost:${testPort}/clerk-stub`,
           },
           encoding: "utf8",
@@ -25932,192 +25773,373 @@ async function main(): Promise<void> {
     }
 
     // ── Seed ──────────────────────────────────────────────────────────────────
-    const bkClerkOrgId    = "clerk_org_bktest1";
-    const bkAdminClerkId  = "user_bkadmin1";
-    const bkAdminEmail    = "bk-admin@test.local";
-    const bkInviterClerkId = "user_bkinviter1";
+    const cvClerkOrgId = "clerk_org_cvtest1";
+    const cvEmail      = "cv-pending@test.local";
+    const cvClerkInvId = "inv_cv_pending";
 
-    const { rows: bkOrgRows } = await pool.query<{ id: string }>(
-      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'BK Workspace','bk-workspace') RETURNING id",
-      [bkClerkOrgId],
+    const { rows: cvOrgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'CV Workspace','cv-workspace') RETURNING id",
+      [cvClerkOrgId],
     );
-    const bkOrgId = bkOrgRows[0].id;
+    const cvOrgId = cvOrgRows[0].id;
 
-    for (const [cid, em] of [
-      [bkAdminClerkId, bkAdminEmail],
-      [bkInviterClerkId, "bk-inviter@test.local"],
-    ] as [string, string][]) {
-      await pool.query(
-        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-        [cid, em],
-      );
-    }
-    const { rows: bkInviterRows } = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE clerk_user_id=$1", [bkInviterClerkId],
-    );
-    const bkInviterUserId = bkInviterRows[0].id;
-
-    // Pre-existing own-invite pending row (for conflict test)
-    const bkConflictEmail = "bk-conflict@test.local";
-    const { rows: bkAdminUserRows } = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE clerk_user_id=$1", [bkAdminClerkId],
-    );
-    const bkAdminUserId = bkAdminUserRows[0].id;
-    await pool.query(
+    // Insert a kind='clerk' pending row
+    const { rows: cvInvRows } = await pool.query<{ id: string }>(
       `INSERT INTO workspace_invitations
-         (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name)
-       VALUES ($1,$2,'org:member',$3,'','','BK Workspace')`,
-      [bkOrgId, bkConflictEmail, bkAdminUserId],
+         (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name, kind, clerk_invitation_id)
+       VALUES ($1,$2,'org:member',NULL,'','','CV Workspace','clerk',$3)
+       RETURNING id`,
+      [cvOrgId, cvEmail, cvClerkInvId],
     );
+    const cvInvId = cvInvRows[0].id;
 
-    // Pre-existing clerk-kind row for idempotency test
-    const bkAlreadyEmail   = "bk-already@test.local";
-    const bkAlreadyClerkId = "inv_bk_already";
-    await pool.query(
-      `INSERT INTO workspace_invitations
-         (org_id, email, role, invited_by, invited_by_name, invited_by_email,
-          workspace_name, kind, clerk_invitation_id)
-       VALUES ($1,$2,'org:member',NULL,'','','BK Workspace','clerk',$3)`,
-      [bkOrgId, bkAlreadyEmail, bkAlreadyClerkId],
-    );
-
-    // Seed Clerk stub with 4 invitations:
-    //   inv_bk_valid    → valid, not yet tracked → should be inserted
-    //   inv_bk_badrole  → invalid role → skipped: invalid_role
-    //   inv_bk_conflict → conflict with existing pending own-invite → skipped
-    //   inv_bk_already  → already tracked → skipped: already_tracked
-    const bkValidEmail  = "bk-valid@test.local";
-    const bkBadEmail    = "bk-badrole@test.local";
-    const now = Date.now();
+    // Seed Clerk stub so revoke doesn't 404
     await request("POST", "/test/set-clerk-org-invitations", {
       body: {
-        clerkOrgId: bkClerkOrgId,
-        invitations: [
-          {
-            id: "inv_bk_valid",
-            emailAddress: bkValidEmail,
-            role: "org:member",
-            createdAt: new Date(now - 3600_000).toISOString(),
-            expiresAt: now + 7 * 86400_000,
-            inviterUserId: bkInviterClerkId,
+        clerkOrgId: cvClerkOrgId,
+        invitations: [{
+          id: cvClerkInvId, emailAddress: cvEmail, role: "org:member",
+          createdAt: new Date().toISOString(),
+        }],
+      },
+    });
+
+    // ── CV-1: Dry run → no DB changes ─────────────────────────────────────────
+    {
+      const { exitCode, stdout } = runConvert([]);
+      exitCode === 0
+        ? ok("CV-1a: dry run exits 0")
+        : fail("CV-1a: dry run non-zero exit", `exit=${exitCode}\n${stdout}`);
+      stdout.includes("would convert")
+        ? ok("CV-1b: dry run says 'would convert'")
+        : fail("CV-1b: dry run missing 'would convert'", stdout.slice(0, 400));
+      const { rows: cvRows } = await pool.query<{ kind: string }>(
+        "SELECT kind FROM workspace_invitations WHERE id=$1", [cvInvId],
+      );
+      cvRows[0]?.kind === "clerk"
+        ? ok("CV-1c: dry run made no DB change")
+        : fail("CV-1c: dry run unexpectedly converted row", cvRows[0]?.kind);
+    }
+
+    // ── CV-2: Apply → converted to own-kind, email queued, Clerk ticket revoked
+    {
+      const { exitCode, stdout } = runConvert(["--apply"]);
+      exitCode === 0
+        ? ok("CV-2a: apply exits 0")
+        : fail("CV-2a: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
+      const { rows: cvRows } = await pool.query<{ kind: string; clerk_invitation_id: string | null }>(
+        "SELECT kind, clerk_invitation_id FROM workspace_invitations WHERE id=$1", [cvInvId],
+      );
+      cvRows[0]?.kind === "own"
+        ? ok("CV-2b: row converted to kind='own'")
+        : fail("CV-2b: wrong kind after apply", cvRows[0]?.kind);
+      cvRows[0]?.clerk_invitation_id === null
+        ? ok("CV-2c: clerk_invitation_id cleared")
+        : fail("CV-2c: clerk_invitation_id still set", String(cvRows[0]?.clerk_invitation_id));
+      const { rows: emailRows } = await pool.query<{ workspace_invite_id: string }>(
+        "SELECT workspace_invite_id FROM email_outbox WHERE workspace_invite_id=$1", [cvInvId],
+      );
+      emailRows.length === 1
+        ? ok("CV-2d: email queued in email_outbox")
+        : fail("CV-2d: email not queued", String(emailRows.length));
+      stdout.includes("converted")
+        ? ok("CV-2e: output confirms conversion")
+        : fail("CV-2e: output missing 'converted'", stdout.slice(0, 400));
+    }
+
+    // ── CV-3: Second apply → idempotent (no clerk rows remain) ───────────────
+    {
+      const { exitCode, stdout } = runConvert(["--apply"]);
+      exitCode === 0
+        ? ok("CV-3a: second apply exits 0")
+        : fail("CV-3a: second apply non-zero exit", `exit=${exitCode}\n${stdout}`);
+      stdout.includes("found=0")
+        ? ok("CV-3b: second apply finds no pending clerk rows")
+        : fail("CV-3b: unexpected rows on second apply", stdout.slice(0, 400));
+    }
+  }
+
+  section("CS: cleanup-stale-members script");
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    const { spawnSync: csSpawnSync } = require("child_process") as typeof import("child_process");
+    const testPort = process.env.TEST_PORT ?? "4099";
+
+    function runCleanup(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+      const result = csSpawnSync(
+        "npx",
+        ["ts-node", "--project", "tsconfig.json",
+          "src/scripts/cleanup-stale-members.ts", ...args],
+        {
+          cwd: path.resolve(__dirname, ".."),
+          env: {
+            ...process.env,
+            DATABASE_URL: process.env.DATABASE_URL!,
+            CLERK_SECRET_KEY: "test-clerk-key-cs",
+            SSC_BACKFILL_CLERK_API_BASE: `http://localhost:${testPort}/clerk-stub`,
           },
-          {
-            id: "inv_bk_badrole",
-            emailAddress: bkBadEmail,
-            role: "org:superadmin",
-            createdAt: new Date(now - 3600_000).toISOString(),
-          },
-          {
-            id: "inv_bk_conflict",
-            emailAddress: bkConflictEmail,
-            role: "org:member",
-            createdAt: new Date(now - 3600_000).toISOString(),
-          },
-          {
-            id: bkAlreadyClerkId,
-            emailAddress: bkAlreadyEmail,
-            role: "org:member",
-            createdAt: new Date(now - 7200_000).toISOString(),
-          },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      return {
+        exitCode: result.status ?? 1,
+        stdout: (result.stdout as string) ?? "",
+        stderr: (result.stderr as string) ?? "",
+      };
+    }
+
+    // ── Seed ──────────────────────────────────────────────────────────────────
+    const csClerkOrgId   = "clerk_org_cstest1";
+    const csRealClerkId  = "user_csreal";
+    const csGhostClerkId = "user_csghost"; // NOT inserted into users table
+
+    await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'CS Workspace','cs-workspace') RETURNING id",
+      [csClerkOrgId],
+    );
+
+    // Real user: exists in users table
+    await pool.query(
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+      [csRealClerkId, "cs-real@test.local"],
+    );
+    // Ghost user: intentionally NOT inserted — Clerk still lists them
+
+    await request("POST", "/test/set-clerk-org-members", {
+      body: {
+        clerkOrgId: csClerkOrgId,
+        members: [
+          { userId: csRealClerkId,  role: "org:admin",  email: "cs-real@test.local",  firstName: "CS", lastName: "Real",  joinedAt: new Date().toISOString() },
+          { userId: csGhostClerkId, role: "org:member", email: "cs-ghost@test.local", firstName: "CS", lastName: "Ghost", joinedAt: new Date().toISOString() },
         ],
       },
     });
 
-    // ── BK-1: Dry run → 0 DB rows inserted ───────────────────────────────────
+    // ── CS-1: Dry run → reports ghost, no Clerk DELETE ────────────────────────
     {
-      const { exitCode, stdout } = runBackfill([]);
+      const { exitCode, stdout } = runCleanup([]);
       exitCode === 0
-        ? ok("BK-1a: dry run exits 0")
-        : fail("BK-1a: dry run non-zero exit", `exit=${exitCode}\n${stdout}`);
-      stdout.includes("would insert")
-        ? ok("BK-1b: dry run output says 'would insert'")
-        : fail("BK-1b: dry run output missing 'would insert'", stdout.slice(0, 400));
-      const { rows: bkRows } = await pool.query<{ id: string }>(
-        "SELECT id FROM workspace_invitations WHERE org_id=$1 AND kind='clerk' AND clerk_invitation_id='inv_bk_valid'",
-        [bkOrgId],
-      );
-      bkRows.length === 0
-        ? ok("BK-1c: dry run wrote nothing to DB")
-        : fail("BK-1c: dry run unexpectedly inserted row");
+        ? ok("CS-1a: dry run exits 0")
+        : fail("CS-1a: dry run non-zero exit", `exit=${exitCode}\n${stdout}`);
+      (stdout.includes("ghost member") || stdout.includes("ghost_members=1"))
+        ? ok("CS-1b: dry run reports ghost member")
+        : fail("CS-1b: dry run missing ghost member report", stdout.slice(0, 400));
+      const memberResp = await request("GET", `/clerk-stub/organizations/${csClerkOrgId}/memberships`);
+      const memberData = (memberResp.body as { data: Array<{ public_user_data: { user_id: string } }> }).data;
+      memberData.length === 2
+        ? ok("CS-1c: dry run made no Clerk DELETE (both members still present)")
+        : fail("CS-1c: member count changed during dry run", String(memberData.length));
     }
 
-    // ── BK-2: Apply → valid invitation inserted ───────────────────────────────
+    // ── CS-2: Apply → ghost removed from Clerk, real member untouched ─────────
     {
-      const { exitCode, stdout } = runBackfill(["--apply"]);
+      const { exitCode, stdout } = runCleanup(["--apply"]);
       exitCode === 0
-        ? ok("BK-2a: apply exits 0")
-        : fail("BK-2a: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
-      const { rows: bkRows } = await pool.query<{
-        id: string; email: string; kind: string; org_id: string;
-        clerk_invitation_id: string; invited_by: string | null;
-      }>(
-        `SELECT id, email, kind, org_id, clerk_invitation_id, invited_by
-         FROM workspace_invitations WHERE org_id=$1 AND clerk_invitation_id='inv_bk_valid'`,
-        [bkOrgId],
+        ? ok("CS-2a: apply exits 0")
+        : fail("CS-2a: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
+      (stdout.includes("removed from Clerk") || stdout.includes("removed=1"))
+        ? ok("CS-2b: output confirms ghost member removed")
+        : fail("CS-2b: output missing removal confirmation", stdout.slice(0, 400));
+      const memberResp = await request("GET", `/clerk-stub/organizations/${csClerkOrgId}/memberships`);
+      const memberData = (memberResp.body as { data: Array<{ public_user_data: { user_id: string } }> }).data;
+      memberData.length === 1 && memberData[0].public_user_data.user_id === csRealClerkId
+        ? ok("CS-2c: real member remains, ghost member removed from Clerk")
+        : fail("CS-2c: unexpected membership state", JSON.stringify(memberData.map((m) => m.public_user_data.user_id)));
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("SM: Stale member cleanup (user.deleted webhook)");
+  // ════════════════════════════════════════════════════════════════════════════
+  // When user.deleted fires, the webhook handler now queries org_members to find
+  // which Clerk orgs the user belongs to, then calls removeOrgMemberClerk for each.
+  // This prevents ghost members (Clerk's /members API still showing deleted users).
+  //
+  // We use the webhook's internal path (POST /v1/webhooks/clerk) with a signed
+  // fake event, then verify that removeOrgMemberClerk was called for the org.
+  // Test uses the Clerk stub's DELETE /organizations/:orgId/memberships/:userId handler.
+  {
+    const smOrgName       = "SM Workspace";
+    const smAdminEmail    = "sm-admin@test.local";
+    const smAdminClerkId  = "user_smadmin";
+    const smUserClerkId   = "user_smuser_todelete";
+    const smUserEmail     = "sm-user-todelete@test.local";
+
+    // Set up org and users
+    const smSlug = `sm-workspace-${Date.now()}`;
+    const { rows: smOrgRows } = await pool.query<{ id: string; clerk_org_id: string }>(
+      `INSERT INTO orgs (name, clerk_org_id, slug) VALUES ($1, $2, $3) RETURNING id, clerk_org_id`,
+      [smOrgName, `org_sm_${Date.now()}`, smSlug],
+    );
+    const smOrgId     = smOrgRows[0].id;
+    const smClerkOrgId = smOrgRows[0].clerk_org_id;
+
+    await pool.query(
+      `INSERT INTO users (clerk_user_id, email) VALUES ($1,$2),($3,$4) ON CONFLICT DO NOTHING`,
+      [smAdminClerkId, smAdminEmail, smUserClerkId, smUserEmail],
+    );
+    const { rows: smUserRows } = await pool.query<{ id: string }>(
+      "SELECT id FROM users WHERE clerk_user_id=$1", [smUserClerkId],
+    );
+    const smUserId = smUserRows[0].id;
+
+    // Insert org_members rows so the webhook can find which orgs to clean up
+    await pool.query(
+      `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'member') ON CONFLICT DO NOTHING`,
+      [smOrgId, smUserId],
+    );
+
+    // Set up Clerk stub so removeOrgMember endpoint is registered
+    await request("POST", "/test/set-clerk-org-members", {
+      body: {
+        clerkOrgId: smClerkOrgId,
+        members: [
+          { userId: smAdminClerkId, role: "org:admin", email: smAdminEmail, firstName: "SM", lastName: "Admin", joinedAt: new Date().toISOString() },
+          { userId: smUserClerkId, role: "org:member", email: smUserEmail, firstName: "SM", lastName: "User", joinedAt: new Date().toISOString() },
+        ],
+      },
+    });
+
+    // SM-1: Fire user.deleted webhook and verify user is removed from Clerk org
+    {
+      const smEventBody = { type: "user.deleted", data: { id: smUserClerkId } };
+      const smSignR = await request("POST", "/test/sign-webhook-event", { body: { body: smEventBody } });
+      const { svixId: smSvixId, svixTimestamp: smSvixTs, svixSignature: smSig } = smSignR.body as {
+        svixId: string; svixTimestamp: string; svixSignature: string;
+      };
+
+      const smR = await request("POST", "/v1/webhooks/clerk", {
+        body: smEventBody,
+        headers: {
+          "content-type": "application/json",
+          "svix-id": smSvixId,
+          "svix-timestamp": smSvixTs,
+          "svix-signature": smSig,
+        },
+      });
+      smR.status === 200
+        ? ok("SM-1a: user.deleted webhook → 200")
+        : fail("SM-1a: expected 200", `${smR.status} ${JSON.stringify(smR.body)}`);
+
+      // User row should be gone from our DB (deleteUserData was called)
+      const { rows: smUserCheck } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id=$1", [smUserClerkId],
       );
-      bkRows.length === 1
-        ? ok("BK-2b: valid invite row inserted")
-        : fail("BK-2b: row not found after apply", JSON.stringify(bkRows));
-      bkRows[0]?.kind === "clerk"
-        ? ok("BK-2c: row has kind='clerk'")
-        : fail("BK-2c: wrong kind", bkRows[0]?.kind);
-      bkRows[0]?.invited_by === bkInviterUserId
-        ? ok("BK-2d: invited_by mapped to internal user")
-        : fail("BK-2d: invited_by wrong", String(bkRows[0]?.invited_by));
-      stdout.includes("inserted")
-        ? ok("BK-2e: output says 'inserted'")
-        : fail("BK-2e: output missing 'inserted'", stdout.slice(0, 400));
+      smUserCheck.length === 0
+        ? ok("SM-1b: users row deleted after user.deleted webhook")
+        : fail("SM-1b: users row still exists");
+
+      // org_members row should be gone (cascade from users delete)
+      const { rows: smMemberCheck } = await pool.query<{ n: number }>(
+        "SELECT COUNT(*)::int AS n FROM org_members WHERE user_id=$1", [smUserId],
+      );
+      smMemberCheck[0].n === 0
+        ? ok("SM-1c: org_members row removed after user.deleted")
+        : fail("SM-1c: org_members row still exists");
+
+      // Clerk stub: check the DELETE /memberships/:userId was called
+      const smMembersR = await request("GET", "/v1/workspace/members", {
+        headers: {
+          "x-test-clerk-user-id": smAdminClerkId,
+          "x-test-clerk-org-id": smClerkOrgId,
+          "x-test-clerk-org-role": "org:admin",
+        },
+      });
+      const smMembersBody = smMembersR.body as { members?: Array<{ userId: string }> };
+      const smStillMember = (smMembersBody.members ?? []).some((m) => m.userId === smUserClerkId);
+      !smStillMember
+        ? ok("SM-1d: deleted user no longer in Clerk org members")
+        : fail("SM-1d: deleted user still appears as member");
     }
 
-    // ── BK-3: Second apply → idempotent (no new rows) ─────────────────────────
+    // Cleanup
+    await pool.query("DELETE FROM orgs WHERE id=$1", [smOrgId]);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("WI-accept: Accept already_a_member_in_organization → idempotent");
+  // ════════════════════════════════════════════════════════════════════════════
+  // createOrganizationMembershipClerk now treats already_a_member_in_organization
+  // the same as already_a_member (422). Both mean "already joined" — still mark
+  // the invitation as accepted.
+  // We test this by stubbing the Clerk membership endpoint to return 422 with
+  // code=already_a_member_in_organization, then verifying accept returns 200.
+  {
+    // Set up an isolated org and invitee for this test
+    const waOrgName = "WI-accept Workspace";
+    const waAdminClerkId = "user_wa_admin";
+    const waAdminEmail   = "wa-admin@test.local";
+    const waInviteeClerkId = "user_wa_invitee";
+    const waInviteeEmail   = "wa-invitee@test.local";
+
+    const waSlug = `wi-accept-workspace-${Date.now()}`;
+    const { rows: waOrgRows } = await pool.query<{ id: string; clerk_org_id: string }>(
+      `INSERT INTO orgs (name, clerk_org_id, slug) VALUES ($1, $2, $3) RETURNING id, clerk_org_id`,
+      [waOrgName, `org_wa_${Date.now()}`, waSlug],
+    );
+    const waOrgId      = waOrgRows[0].id;
+    const waClerkOrgId = waOrgRows[0].clerk_org_id;
+
+    await pool.query(
+      `INSERT INTO users (clerk_user_id, email) VALUES ($1,$2),($3,$4) ON CONFLICT DO NOTHING`,
+      [waAdminClerkId, waAdminEmail, waInviteeClerkId, waInviteeEmail],
+    );
+
+    await request("POST", "/test/set-clerk-user", {
+      body: { clerkUserId: waInviteeClerkId, email: waInviteeEmail, verified: true },
+    });
+    await request("POST", "/test/set-clerk-org-members", {
+      body: {
+        clerkOrgId: waClerkOrgId,
+        members: [
+          { userId: waAdminClerkId, role: "org:admin", email: waAdminEmail, firstName: "WA", lastName: "Admin", joinedAt: new Date().toISOString() },
+        ],
+      },
+    });
+
+    // Insert a pending invitation for waInviteeEmail
+    const { rows: waInvRows } = await pool.query<{ id: string }>(
+      `INSERT INTO workspace_invitations
+         (org_id, email, role, invited_by_name, invited_by_email, workspace_name)
+       VALUES ($1, $2, 'org:member', 'WA Admin', $3, $4)
+       RETURNING id`,
+      [waOrgId, waInviteeEmail, waAdminEmail, waOrgName],
+    );
+    const waInvId = waInvRows[0].id;
+
+    // WI-accept-1: Clerk returns already_a_member_in_organization → accept returns 200
     {
-      const { exitCode, stdout } = runBackfill(["--apply"]);
-      exitCode === 0
-        ? ok("BK-3a: second apply exits 0")
-        : fail("BK-3a: second apply non-zero exit", `exit=${exitCode}\n${stdout}`);
-      stdout.includes("already_tracked")
-        ? ok("BK-3b: second apply reports already_tracked")
-        : fail("BK-3b: second apply output wrong", stdout.slice(0, 400));
-      const { rows: bkRows } = await pool.query<{ n: number }>(
-        `SELECT COUNT(*)::int AS n FROM workspace_invitations
-         WHERE org_id=$1 AND kind='clerk' AND clerk_invitation_id='inv_bk_valid'`,
-        [bkOrgId],
+      await request("POST", "/test/set-clerk-create-membership-fail", {
+        body: { mode: "already_a_member_in_organization" },
+      });
+      const r = await request("POST", `/v1/workspace/invitations/${waInvId}/accept`, {
+        headers: {
+          "x-test-clerk-user-id": waInviteeClerkId,
+          "x-test-clerk-org-id": waClerkOrgId,
+          "x-test-clerk-org-role": "org:member",
+        },
+      });
+      await request("POST", "/test/set-clerk-create-membership-fail", { body: { mode: "none" } });
+
+      r.status === 200
+        ? ok("WI-accept-1a: already_a_member_in_organization → accept returns 200")
+        : fail("WI-accept-1a: expected 200", `${r.status} ${JSON.stringify(r.body)}`);
+      (r.body as { accepted?: boolean }).accepted === true
+        ? ok("WI-accept-1b: accepted:true in body")
+        : fail("WI-accept-1b: missing accepted:true");
+
+      // Invitation row should be marked accepted
+      const { rows: waRows } = await pool.query<{ status: string }>(
+        "SELECT status FROM workspace_invitations WHERE id=$1", [waInvId],
       );
-      bkRows[0].n === 1
-        ? ok("BK-3c: idempotent: still exactly 1 row for valid invite")
-        : fail("BK-3c: row count wrong after second apply", String(bkRows[0].n));
+      waRows[0]?.status === "accepted"
+        ? ok("WI-accept-1c: invitation marked accepted")
+        : fail("WI-accept-1c: wrong status", waRows[0]?.status);
     }
 
-    // ── BK-4: Invalid role → skipped ─────────────────────────────────────────
-    {
-      const { stdout } = runBackfill(["--apply"]);
-      stdout.includes("invalid_role")
-        ? ok("BK-4: invalid role skipped with 'invalid_role' reason")
-        : fail("BK-4: output missing invalid_role skip", stdout.slice(0, 400));
-      const { rows: bkRows } = await pool.query<{ id: string }>(
-        "SELECT id FROM workspace_invitations WHERE org_id=$1 AND email=$2",
-        [bkOrgId, bkBadEmail],
-      );
-      bkRows.length === 0
-        ? ok("BK-4b: invalid-role email has no row in DB")
-        : fail("BK-4b: unexpected row for bad-role email");
-    }
-
-    // ── BK-5: Conflict with pending own-invite → skipped ─────────────────────
-    {
-      const { stdout } = runBackfill(["--apply"]);
-      stdout.includes("conflict_with_pending_own_invite")
-        ? ok("BK-5a: conflict skipped with correct reason")
-        : fail("BK-5a: output missing conflict skip", stdout.slice(0, 400));
-      // Verify the original own-invite row is still pending (not overwritten)
-      const { rows: bkRows } = await pool.query<{ kind: string; status: string }>(
-        "SELECT kind, status FROM workspace_invitations WHERE org_id=$1 AND email=$2",
-        [bkOrgId, bkConflictEmail],
-      );
-      bkRows.length === 1 && bkRows[0].kind === "own" && bkRows[0].status === "pending"
-        ? ok("BK-5b: original own-invite row untouched after conflict")
-        : fail("BK-5b: own-invite row changed", JSON.stringify(bkRows[0]));
-    }
+    // Cleanup
+    await pool.query("DELETE FROM orgs WHERE id=$1", [waOrgId]);
   }
 
   // ════════════════════════════════════════════════════════════════════════════

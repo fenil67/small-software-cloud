@@ -486,7 +486,6 @@ flyModule.destroyFlyApp = async (appName: string) => {
 const { appsRouter, _resetStreamConnectionsForTest } = require("../src/routes/apps") as typeof import("../src/routes/apps");
 const { logIngestRouter, _resetIngestStateForTest } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
 const { proxyRouter, _resetIpOtpMapForTest, _resetEmailAppOtpMapForTest } = require("../src/routes/proxy") as typeof import("../src/routes/proxy");
-const { invitationsRouter, _resetInvCheckLimitForTest } = require("../src/routes/invitations") as typeof import("../src/routes/invitations");
 const { appAccessRouter } = require("../src/routes/appAccess") as typeof import("../src/routes/appAccess");
 const { appEnvRouter } = require("../src/routes/appEnv") as typeof import("../src/routes/appEnv");
 const { apiKeysRouter } = require("../src/routes/apiKeys") as typeof import("../src/routes/apiKeys");
@@ -1967,8 +1966,8 @@ app.patch("/clerk-stub/organizations/:orgId/memberships/:userId", (req, res) => 
 });
 
 // POST /clerk-stub/organizations/:orgId/memberships — create direct membership (own-invite accept path)
-// Configured to return 422 "already_a_member" via POST /test/set-clerk-create-membership-fail.
-let _clerkCreateMembershipFailMode: "none" | "already_a_member" | "error" = "none";
+// Configured to return 422 "already_a_member" or "already_a_member_in_organization" via POST /test/set-clerk-create-membership-fail.
+let _clerkCreateMembershipFailMode: "none" | "already_a_member" | "already_a_member_in_organization" | "error" = "none";
 
 app.post("/clerk-stub/organizations/:orgId/memberships", (req, res) => {
   if (_clerkMembershipFailMode) {
@@ -1976,6 +1975,9 @@ app.post("/clerk-stub/organizations/:orgId/memberships", (req, res) => {
   }
   if (_clerkCreateMembershipFailMode === "already_a_member") {
     res.status(422).json({ errors: [{ code: "already_a_member" }] }); return;
+  }
+  if (_clerkCreateMembershipFailMode === "already_a_member_in_organization") {
+    res.status(422).json({ errors: [{ code: "already_a_member_in_organization" }] }); return;
   }
   if (_clerkCreateMembershipFailMode === "error") {
     res.status(500).json({ error: "simulated clerk create membership error" }); return;
@@ -1995,7 +1997,7 @@ app.post("/clerk-stub/organizations/:orgId/memberships", (req, res) => {
 
 app.post("/test/set-clerk-create-membership-fail", (req, res) => {
   const { mode } = req.body as { mode?: string };
-  if (mode === "already_a_member" || mode === "error" || mode === "none") {
+  if (mode === "already_a_member" || mode === "already_a_member_in_organization" || mode === "error" || mode === "none") {
     _clerkCreateMembershipFailMode = mode;
   }
   res.json({ ok: true, mode: _clerkCreateMembershipFailMode });
@@ -2040,11 +2042,6 @@ app.post("/test/register-clerk-invitation", (req, res) => {
   res.json({ ok: true });
 });
 
-// POST /test/reset-inv-check-limit — clears the per-IP rate limit map for invitation-check
-app.post("/test/reset-inv-check-limit", (_req, res) => {
-  _resetInvCheckLimitForTest();
-  res.json({ ok: true });
-});
 
 // GET /test/get-last-invite — returns { redirectUrl } of the most recently created invitation
 app.get("/test/get-last-invite", (_req, res) => {
@@ -2473,7 +2470,6 @@ app.use("/v1/deployments/intake", intakeRouter);
 app.use("/v1/deployments", deployStreamRouter);
 app.use("/v1/deployments", deploymentsRouter);
 app.use("/v1/proxy", proxyRouter);
-app.use("/v1/invitations", invitationsRouter);
 app.use("/v1/me", meRouter);
 app.use("/v1/workspace", workspaceRouter);
 app.use("/v1/admin/stats", adminStatsRouter);

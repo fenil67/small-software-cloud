@@ -279,126 +279,6 @@ export async function listOrgInvitationsAll(clerkOrgId: string): Promise<ClerkOr
   return all;
 }
 
-// ── Invitation ticket check helpers ──────────────────────────────────────────
-
-/**
- * Decodes a Clerk invitation ticket JWT (no signature verification) to extract
- * the invitation ID from the `sub` claim.
- * Returns null if the token is not a 3-segment JWT or if sub doesn't start
- * with "inv_".  Never throws.
- */
-export function tryDecodeTicketInvId(ticket: string): string | null {
-  const parts = ticket.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const payload = JSON.parse(
-      Buffer.from(parts[1], "base64url").toString("utf8"),
-    ) as Record<string, unknown>;
-    const sub = typeof payload.sub === "string" ? payload.sub : null;
-    return sub?.startsWith("inv_") ? sub : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Decodes a Clerk invitation ticket JWT (no signature verification) and returns
- * either an invitation ID or an email address extracted from the payload.
- *
- * Handles multiple Clerk JWT formats observed in production:
- *   sub = "inv_xxx"      → { kind: "inv_id", invId }   (older Clerk format)
- *   iid = "inv_xxx"      → { kind: "inv_id", invId }   (iid claim fallback)
- *   sub = "user@domain"  → { kind: "email",  email }   (current Clerk format)
- *
- * Returns null if the token is not a 3-segment JWT or none of the patterns
- * match.  Never throws.
- */
-export function tryDecodeTicket(
-  ticket: string,
-): { kind: "inv_id"; invId: string } | { kind: "email"; email: string } | null {
-  const parts = ticket.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const payload = JSON.parse(
-      Buffer.from(parts[1], "base64url").toString("utf8"),
-    ) as Record<string, unknown>;
-    const sub = typeof payload.sub === "string" ? payload.sub : null;
-    const iid = typeof payload.iid === "string" ? payload.iid : null;
-    if (sub?.startsWith("inv_")) return { kind: "inv_id", invId: sub };
-    if (iid?.startsWith("inv_")) return { kind: "inv_id", invId: iid };
-    if (sub && sub.includes("@")) return { kind: "email", email: sub.toLowerCase() };
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Fetches a specific Clerk org invitation by ID via the backend API.
- * Returns { emailAddress, orgName } on success, null on 404 or any error.
- * Never logs the ticket or the invited email address.
- */
-export async function fetchClerkInvitation(
-  orgId: string,
-  invId: string,
-): Promise<{ emailAddress: string; orgName: string } | null> {
-  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
-  try {
-    const { data } = await axios.get(
-      `${clerkApiBase()}/organizations/${orgId}/invitations/${invId}`,
-      { headers: { Authorization: `Bearer ${clerkKey}` } },
-    );
-    const d = data as {
-      email_address?: string;
-      public_organization_data?: { name?: string };
-    };
-    const emailAddress = typeof d.email_address === "string" ? d.email_address : null;
-    if (!emailAddress) return null;
-    const orgName =
-      typeof d.public_organization_data?.name === "string"
-        ? d.public_organization_data.name
-        : "";
-    return { emailAddress, orgName };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Returns true if at least one Clerk user has the given email address.
- * Returns null on any API error (fail-closed: caller must treat as unknown).
- * Never logs the email address.
- */
-export async function checkClerkEmailHasUser(email: string): Promise<boolean | null> {
-  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
-  try {
-    const { data } = await axios.get(`${clerkApiBase()}/users`, {
-      params: { email_address: email, limit: 1 },
-      headers: { Authorization: `Bearer ${clerkKey}` },
-    });
-    const d = data as { data?: unknown[] };
-    return Array.isArray(d.data) && d.data.length > 0;
-  } catch {
-    return null;
-  }
-}
-
-/** Creates a Clerk org invitation. Throws on API error. */
-export async function createOrgInvitationClerk(
-  clerkOrgId: string,
-  email: string,
-  role: string,
-  redirectUrl: string,
-): Promise<{ id: string }> {
-  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
-  const { data } = await axios.post(
-    `${clerkApiBase()}/organizations/${clerkOrgId}/invitations`,
-    { email_address: email, role, redirect_url: redirectUrl },
-    { headers: { Authorization: `Bearer ${clerkKey}` } },
-  );
-  return { id: (data as { id: string }).id };
-}
-
 /** Revokes a pending Clerk org invitation. Throws on API error. */
 export async function revokeOrgInvitationClerk(
   clerkOrgId: string,
@@ -429,7 +309,10 @@ export async function updateOrgMemberRoleClerk(
 
 /**
  * Creates a direct org membership for an existing Clerk user (skips invitation flow).
- * Throws on API error. Callers should catch 422 "already_a_member" for idempotency.
+ * Throws on API error.
+ * Callers should handle:
+ *   code "already_a_member_in_organization" (422) → idempotent, treat as success
+ *   HTTP 402 / code "organization_member_quota_exceeded" → 409 member limit
  */
 export async function createOrganizationMembershipClerk(
   clerkOrgId: string,
@@ -437,11 +320,23 @@ export async function createOrganizationMembershipClerk(
   role: string,
 ): Promise<void> {
   const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
-  await axios.post(
-    `${clerkApiBase()}/organizations/${clerkOrgId}/memberships`,
-    { user_id: clerkUserId, role },
-    { headers: { Authorization: `Bearer ${clerkKey}` } },
-  );
+  try {
+    await axios.post(
+      `${clerkApiBase()}/organizations/${clerkOrgId}/memberships`,
+      { user_id: clerkUserId, role },
+      { headers: { Authorization: `Bearer ${clerkKey}` } },
+    );
+  } catch (err) {
+    const axErr = err as import("axios").AxiosError;
+    if (axErr.response) {
+      // Log the full Clerk error body for debugging staging failures
+      console.error(
+        `[clerkSync] createOrganizationMembership failed status=${axErr.response.status}`,
+        JSON.stringify(axErr.response.data),
+      );
+    }
+    throw err;
+  }
 }
 
 /**

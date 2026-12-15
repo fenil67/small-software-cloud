@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useSignUp, useUser, useClerk } from "@clerk/nextjs";
 import { AuthCard } from "../../../components/auth/AuthCard";
 import { OAuthButtons } from "../../../components/auth/OAuthButtons";
@@ -26,6 +26,7 @@ function warnClerkCode(err: unknown) {
 
 export default function SignUpPage() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { user: currentUser, isLoaded: userLoaded } = useUser();
   const { signOut } = useClerk();
   const { signUp, fetchStatus } = useSignUp();
@@ -194,7 +195,7 @@ export default function SignUpPage() {
           />
           <p className="mt-4 text-center text-xs text-fg-3">
             Already have an account?{" "}
-            <a href="/sign-in" className="font-medium text-fg underline underline-offset-3">
+            <a href={`/sign-in${searchParams.toString() ? `?${searchParams.toString()}` : ""}`} className="font-medium text-fg underline underline-offset-3">
               Sign in
             </a>
           </p>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useSignIn, useUser, useClerk } from "@clerk/nextjs";
 import { AuthCard } from "../../../components/auth/AuthCard";
 import { OAuthButtons } from "../../../components/auth/OAuthButtons";
@@ -33,6 +33,7 @@ function warnClerkCode(err: unknown) {
 
 export default function SignInPage() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { user: currentUser, isLoaded: userLoaded } = useUser();
   const { signOut } = useClerk();
   const { signIn, fetchStatus } = useSignIn();
@@ -202,7 +203,7 @@ export default function SignInPage() {
           />
           <p className="mt-4 text-center text-xs text-fg-3">
             New to Utir?{" "}
-            <a href="/sign-up" className="font-medium text-fg underline underline-offset-3">
+            <a href={`/sign-up${searchParams.toString() ? `?${searchParams.toString()}` : ""}`} className="font-medium text-fg underline underline-offset-3">
               Create an account
             </a>
           </p>
