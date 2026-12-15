@@ -102,9 +102,14 @@ export const EVENT_META: Record<string, EventMeta> = {
   'env.set':                   { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} set ${String(e.metadata.name ?? 'a variable')} on ${appName(e)}` },
   'env.unset':                 { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} removed ${String(e.metadata.name ?? 'a variable')} from ${appName(e)}` },
   'user.account_deleted':      { chip: 'People',   label: 'People',      sentence: e => `${actor(e)} deleted their account` },
-  'email.otp_requested':       { chip: 'Visits',   label: 'Email code',  sentence: e => `Sign-in code requested for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
-  'email.otp_signed_in':       { chip: 'Visits',   label: 'Email sign-in', sentence: e => `${String(e.metadata.email ?? 'someone')} signed in to ${appName(e)} via email code` },
-  'email.otp_failed':          { chip: 'Refused',  label: 'Email failed', labelColor: '--orange', labelWeight: 500, sentence: e => `Wrong email code for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
+  'email.otp_requested':           { chip: 'Visits',   label: 'Email code',    sentence: e => `Sign-in code requested for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
+  'email.otp_signed_in':           { chip: 'Visits',   label: 'Email sign-in', sentence: e => `${String(e.metadata.email ?? 'someone')} signed in to ${appName(e)} via email code` },
+  'email.otp_failed':              { chip: 'Refused',  label: 'Email failed',  labelColor: '--orange', labelWeight: 500, sentence: e => `Wrong email code for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
+  'workspace_invite.sent':         { chip: 'People',   label: 'Invite sent',   sentence: e => `${actor(e)} sent a workspace invitation to ${String(e.metadata.invitee_email ?? 'someone')}` },
+  'workspace_invite.accepted':     { chip: 'People',   label: 'Invite accepted', sentence: e => `${actor(e)} accepted a workspace invitation` },
+  'workspace_invite.declined':     { chip: 'People',   label: 'Invite declined', sentence: e => `${actor(e)} declined a workspace invitation` },
+  'workspace_invite.revoked':      { chip: 'People',   label: 'Invite revoked',  sentence: e => `${actor(e)} revoked a workspace invitation` },
+  'workspace_invite.expired':      { chip: 'People',   label: 'Invite expired',  sentence: _e => `A workspace invitation expired` },
 };
 
 export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
@@ -112,7 +117,7 @@ export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
   'Refused':  ['access.refused', 'email.otp_failed'],
   'Deploys':  ['deploy.started', 'deploy.succeeded', 'deploy.failed'],
   'Sharing':  ['access.granted', 'access.revoked', 'access.pending_claimed', 'email.invite_queued', 'email.invite_sent', 'email.invite_failed'],
-  'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted'],
+  'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted', 'workspace_invite.sent', 'workspace_invite.accepted', 'workspace_invite.declined', 'workspace_invite.revoked', 'workspace_invite.expired'],
   'API keys': ['key.created', 'key.revoked', 'key.auth_failed'],
   'Watchdog': ['app.suspended', 'app.unsuspended', 'watchdog.alert'],
   'Admin':    ['app.created', 'app.deleted', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset'],

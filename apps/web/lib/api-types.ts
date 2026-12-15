@@ -83,6 +83,7 @@ export interface AppAccess {
 export interface MeResponse {
   is_admin: boolean;
   open_alert_count: number | null;
+  pending_invitations_count?: number;
 }
 
 export interface SharedApp {
@@ -242,6 +243,22 @@ export interface WorkspaceInvitation {
 export interface WorkspaceMembersResponse {
   members: WorkspaceMember[];
   invitations: WorkspaceInvitation[];
+}
+
+export interface WorkspaceOwnInvitation {
+  id: string;
+  orgId: string;
+  workspaceName: string;
+  email: string;
+  role: string;
+  inviterName: string;
+  inviterEmail: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface MyInvitationsResponse {
+  invitations: WorkspaceOwnInvitation[];
 }
 
 export interface BuildLog {

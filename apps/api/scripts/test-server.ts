@@ -1850,6 +1850,10 @@ interface ClerkInvitationStub {
   role: string;
   createdAt: string;
   redirectUrl: string;
+  /** Unix ms — returned to callers that read expires_at (e.g. backfill script) */
+  expiresAt?: number;
+  /** Clerk user ID of the person who sent the invitation */
+  inviterUserId?: string;
 }
 const _clerkOrgInvitationsMap = new Map<string, ClerkInvitationStub[]>(); // orgId → invitations
 let _clerkInvitationFailMode = false;
@@ -1870,6 +1874,8 @@ app.get("/clerk-stub/organizations/:orgId/invitations", (req, res) => {
     email_address: i.emailAddress,
     role: i.role,
     created_at: new Date(i.createdAt).getTime(),
+    ...(i.expiresAt !== undefined ? { expires_at: i.expiresAt } : {}),
+    ...(i.inviterUserId !== undefined ? { inviter_user_id: i.inviterUserId } : {}),
   }));
   res.json({ data, total_count: invitations.length });
 });
@@ -1960,6 +1966,41 @@ app.patch("/clerk-stub/organizations/:orgId/memberships/:userId", (req, res) => 
   res.json({ id: userId, role: members[idx].role });
 });
 
+// POST /clerk-stub/organizations/:orgId/memberships — create direct membership (own-invite accept path)
+// Configured to return 422 "already_a_member" via POST /test/set-clerk-create-membership-fail.
+let _clerkCreateMembershipFailMode: "none" | "already_a_member" | "error" = "none";
+
+app.post("/clerk-stub/organizations/:orgId/memberships", (req, res) => {
+  if (_clerkMembershipFailMode) {
+    res.status(500).json({ error: "simulated clerk api error" }); return;
+  }
+  if (_clerkCreateMembershipFailMode === "already_a_member") {
+    res.status(422).json({ errors: [{ code: "already_a_member" }] }); return;
+  }
+  if (_clerkCreateMembershipFailMode === "error") {
+    res.status(500).json({ error: "simulated clerk create membership error" }); return;
+  }
+  const { orgId } = req.params;
+  const body = req.body as { user_id?: string; role?: string };
+  if (!body.user_id || !body.role) {
+    res.status(400).json({ errors: [{ code: "missing_params" }] }); return;
+  }
+  const members = _clerkOrgMembersMap.get(orgId) ?? [];
+  if (!members.find((m) => m.userId === body.user_id)) {
+    members.push({ userId: body.user_id, role: body.role, email: "", firstName: "", lastName: "", joinedAt: new Date().toISOString() });
+    _clerkOrgMembersMap.set(orgId, members);
+  }
+  res.json({ id: body.user_id, role: body.role });
+});
+
+app.post("/test/set-clerk-create-membership-fail", (req, res) => {
+  const { mode } = req.body as { mode?: string };
+  if (mode === "already_a_member" || mode === "error" || mode === "none") {
+    _clerkCreateMembershipFailMode = mode;
+  }
+  res.json({ ok: true, mode: _clerkCreateMembershipFailMode });
+});
+
 // DELETE /clerk-stub/organizations/:orgId/memberships/:userId — remove member
 app.delete("/clerk-stub/organizations/:orgId/memberships/:userId", (req, res) => {
   if (_clerkMembershipFailMode) {
@@ -2010,24 +2051,74 @@ app.get("/test/get-last-invite", (_req, res) => {
   res.json({ redirectUrl: _lastCreatedInvitation?.redirectUrl ?? null });
 });
 
-// POST /test/set-clerk-user { clerkUserId, email, verified }
+// POST /test/reset-last-invite — clears _lastCreatedInvitation (for WI tests)
+app.post("/test/reset-last-invite", (_req, res) => {
+  _lastCreatedInvitation = null;
+  res.json({ ok: true });
+});
+
+// POST /test/set-clerk-org-invitations — seed invitation stubs directly (bypasses create endpoint)
+// Used by backfill script tests to simulate pre-existing Clerk invitations.
+// Body: { clerkOrgId, invitations: Array<{ id, emailAddress, role, createdAt?, expiresAt?, inviterUserId? }> }
+app.post("/test/set-clerk-org-invitations", (req, res) => {
+  const { clerkOrgId, invitations } = req.body as {
+    clerkOrgId?: string;
+    invitations?: Array<{
+      id: string;
+      emailAddress: string;
+      role: string;
+      createdAt?: string;
+      expiresAt?: number;
+      inviterUserId?: string;
+    }>;
+  };
+  if (!clerkOrgId || !Array.isArray(invitations)) {
+    res.status(400).json({ error: "clerkOrgId and invitations array required" }); return;
+  }
+  const stubs: ClerkInvitationStub[] = invitations.map((i) => ({
+    id: i.id,
+    emailAddress: i.emailAddress,
+    role: i.role,
+    createdAt: i.createdAt ?? new Date().toISOString(),
+    redirectUrl: "", // not used for backfill stub
+    ...(i.expiresAt !== undefined ? { expiresAt: i.expiresAt } : {}),
+    ...(i.inviterUserId !== undefined ? { inviterUserId: i.inviterUserId } : {}),
+  }));
+  _clerkOrgInvitationsMap.set(clerkOrgId, stubs);
+  res.json({ ok: true, clerkOrgId, count: stubs.length });
+});
+
+// POST /test/set-clerk-user { clerkUserId, email, verified, extraEmails? }
 // Configures what the fake Clerk endpoint returns for the given clerkUserId.
 // verified=true  → primary address is verified; ensureUser stores the email.
 // verified=false → primary address is unverified; ensureUser stores "".
 // Omit email (or pass "") → no primary address; ensureUser stores "".
+// extraEmails: additional verified email addresses for getClerkUserVerifiedEmails().
 app.post("/test/set-clerk-user", (req, res) => {
-  const { clerkUserId, email, verified } = req.body as { clerkUserId?: string; email?: string; verified?: boolean };
+  const { clerkUserId, email, verified, extraEmails } = req.body as {
+    clerkUserId?: string; email?: string; verified?: boolean; extraEmails?: string[];
+  };
   if (!clerkUserId) { res.status(400).json({ error: "clerkUserId required" }); return; }
   const e = (email ?? "").trim();
   if (e) {
+    const addrs = [{
+      id: "addr_primary",
+      email_address: e,
+      verification: { status: verified ? "verified" : "unverified" },
+    }];
+    if (Array.isArray(extraEmails)) {
+      extraEmails.forEach((extra, i) => {
+        addrs.push({
+          id: `addr_extra_${i}`,
+          email_address: extra.trim(),
+          verification: { status: "verified" },
+        });
+      });
+    }
     _clerkUserStubs.set(clerkUserId, {
       id: clerkUserId,
       primary_email_address_id: "addr_primary",
-      email_addresses: [{
-        id: "addr_primary",
-        email_address: e,
-        verification: { status: verified ? "verified" : "unverified" },
-      }],
+      email_addresses: addrs,
       first_name: "",
       last_name: "",
     });

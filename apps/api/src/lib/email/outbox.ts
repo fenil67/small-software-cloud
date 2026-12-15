@@ -14,6 +14,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../../db";
 import { safeErr } from "../safeErr";
 import { buildInviteEmail } from "./template";
+import { buildWorkspaceInviteEmail } from "./workspaceInviteEmail";
 import { getEmailSender } from "./sender";
 import { ActivityEventType, recordActivity } from "../activityLog";
 import { normalizeAppUrl } from "../appUrl";
@@ -38,6 +39,7 @@ interface OutboxRow {
   to_email: string;
   app_id: string | null;
   actor_user_id: string | null;
+  workspace_invite_id: string | null;
   attempts: number;
   created_at: Date;
 }
@@ -50,6 +52,13 @@ interface QueueInviteParams {
   granterEmail: string;
   appName: string;
   appUrl: string | null;
+}
+
+interface QueueWorkspaceInviteParams {
+  workspaceInviteId: string;
+  toEmail: string;
+  actorUserId: string | null;
+  orgId: string | null;
 }
 
 // ── Queue ─────────────────────────────────────────────────────────────────────
@@ -74,6 +83,30 @@ export async function queueInviteEmail(
     return rows[0]?.id ?? null;
   } catch (err) {
     console.error("[email-outbox] queueInviteEmail failed:", safeErr(err));
+    return null;
+  }
+}
+
+/**
+ * Insert a workspace_invite email_outbox row inside the caller's transaction.
+ * Returns the new row's id, or null on insert failure (non-fatal).
+ */
+export async function queueWorkspaceInviteEmail(
+  client: PoolClient,
+  params: QueueWorkspaceInviteParams,
+): Promise<string | null> {
+  try {
+    const { rows } = await client.query<{ id: string }>(
+      `INSERT INTO email_outbox
+         (kind, to_email, actor_user_id, workspace_invite_id,
+          status, next_attempt_at)
+       VALUES ('workspace_invite', $1, $2, $3, 'queued', now())
+       RETURNING id`,
+      [params.toEmail, params.actorUserId, params.workspaceInviteId],
+    );
+    return rows[0]?.id ?? null;
+  } catch (err) {
+    console.error("[email-outbox] queueWorkspaceInviteEmail failed:", safeErr(err));
     return null;
   }
 }
@@ -108,7 +141,7 @@ export async function runEmailOutboxSender(): Promise<number> {
        LIMIT ${BATCH_SIZE}
        FOR UPDATE SKIP LOCKED
      )
-     RETURNING id, kind, to_email, app_id, actor_user_id, attempts, created_at`,
+     RETURNING id, kind, to_email, app_id, actor_user_id, workspace_invite_id, attempts, created_at`,
   );
 
   if (rows.length === 0) return 0;
@@ -129,6 +162,13 @@ async function processRow(
 ): Promise<void> {
   if (!sender) return;
 
+  // ── workspace_invite kind ─────────────────────────────────────────────────
+  if (row.kind === "workspace_invite") {
+    await processWorkspaceInviteRow(row, sender);
+    return;
+  }
+
+  // ── invite kind (app-access invite) ──────────────────────────────────────
   // Fetch template data
   let granterName = "Someone";
   let granterEmail = "";
@@ -247,6 +287,130 @@ async function processRow(
       ).catch((e) => console.error("[email-outbox] retry-schedule failed:", safeErr(e)));
 
       console.error(`[email-outbox] send failed (attempt ${attempts}), retry in ${delayMs}ms:`, errCode);
+    }
+  }
+}
+
+// ── workspace_invite sender ───────────────────────────────────────────────────
+
+interface WorkspaceInviteRow {
+  id: string;
+  invited_by_name: string;
+  invited_by_email: string;
+  workspace_name: string;
+  role: string;
+}
+
+async function processWorkspaceInviteRow(
+  row: OutboxRow,
+  sender: ReturnType<typeof getEmailSender>,
+): Promise<void> {
+  if (!sender) return;
+
+  // If workspace_invite_id was deleted (cascade), mark permanently failed
+  if (!row.workspace_invite_id) {
+    await pool.query(
+      `UPDATE email_outbox
+       SET status = 'failed', lease_until = NULL, attempts = attempts + 1,
+           last_error_code = 'invite_deleted'
+       WHERE id = $1`,
+      [row.id],
+    ).catch((e) => console.error("[email-outbox] mark-failed (invite_deleted) failed:", safeErr(e)));
+    return;
+  }
+
+  let wiRow: WorkspaceInviteRow | null = null;
+  try {
+    const { rows } = await pool.query<WorkspaceInviteRow>(
+      `SELECT invited_by_name, invited_by_email, workspace_name, role
+       FROM workspace_invitations WHERE id = $1`,
+      [row.workspace_invite_id],
+    );
+    wiRow = rows[0] ?? null;
+  } catch (err) {
+    console.error(`[email-outbox] workspace invite data fetch failed for ${row.id}:`, safeErr(err));
+  }
+
+  if (!wiRow) {
+    // Row gone or not found — mark permanently failed (no retry)
+    await pool.query(
+      `UPDATE email_outbox
+       SET status = 'failed', lease_until = NULL, attempts = attempts + 1,
+           last_error_code = 'invite_not_found'
+       WHERE id = $1`,
+      [row.id],
+    ).catch((e) => console.error("[email-outbox] mark-failed (invite_not_found) failed:", safeErr(e)));
+    return;
+  }
+
+  const webUrl = process.env.WEB_URL ?? "";
+  const acceptUrl = `${webUrl}/invitations`;
+
+  const { subject, html, text } = buildWorkspaceInviteEmail({
+    inviterName:   wiRow.invited_by_name  || wiRow.invited_by_email || "Someone",
+    inviterEmail:  wiRow.invited_by_email,
+    workspaceName: wiRow.workspace_name   || "a workspace",
+    role:          wiRow.role,
+    acceptUrl,
+  });
+
+  try {
+    await sender.send({ // nosemgrep: ajinabraham.njsscan.xss.xss_node.express_xss
+      to: row.to_email,
+      subject,
+      html,
+      text,
+      idempotencyKey: row.id,
+      ...(wiRow.invited_by_email ? { replyTo: wiRow.invited_by_email } : {}),
+    });
+
+    await pool.query(
+      `UPDATE email_outbox
+       SET status = 'sent', sent_at = now(), lease_until = NULL, attempts = attempts + 1
+       WHERE id = $1`,
+      [row.id],
+    );
+
+    recordActivity({
+      eventType: ActivityEventType.EMAIL_INVITE_SENT,
+      actorType: "system",
+      actorUserId: row.actor_user_id,
+      targetId: row.to_email,
+      metadata: { outbox_id: row.id, workspace_invite_id: row.workspace_invite_id },
+    });
+  } catch (err) {
+    const attempts = row.attempts + 1;
+    const errCode = safeErr(err).slice(0, 200);
+
+    if (attempts >= BACKOFF_DELAYS_MS.length + 1) {
+      await pool.query(
+        `UPDATE email_outbox
+         SET status = 'failed', lease_until = NULL, attempts = $1, last_error_code = $2
+         WHERE id = $3`,
+        [attempts, errCode, row.id],
+      ).catch((e) => console.error("[email-outbox] mark-failed failed:", safeErr(e)));
+
+      recordActivity({
+        eventType: ActivityEventType.EMAIL_INVITE_FAILED,
+        actorType: "system",
+        actorUserId: row.actor_user_id,
+        targetId: row.to_email,
+        metadata: { outbox_id: row.id, workspace_invite_id: row.workspace_invite_id, error: errCode, attempts },
+      });
+    } else {
+      const delayMs = BACKOFF_DELAYS_MS[attempts - 1] ?? BACKOFF_DELAYS_MS[BACKOFF_DELAYS_MS.length - 1];
+      await pool.query(
+        `UPDATE email_outbox
+         SET status = 'queued',
+             lease_until = NULL,
+             attempts = $1,
+             last_error_code = $2,
+             next_attempt_at = now() + ($3 * INTERVAL '1 millisecond')
+         WHERE id = $4`,
+        [attempts, errCode, delayMs, row.id],
+      ).catch((e) => console.error("[email-outbox] retry-schedule failed:", safeErr(e)));
+
+      console.error(`[email-outbox] workspace invite send failed (attempt ${attempts}), retry in ${delayMs}ms:`, errCode);
     }
   }
 }

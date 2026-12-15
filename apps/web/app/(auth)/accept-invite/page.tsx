@@ -259,20 +259,28 @@ export default function AcceptInvitePage() {
     navigateHard(`/accept-invite?${qs}`);
   }
 
-  /** Pre-check: does this ticket belong to an existing Clerk account? Never logs the ticket. */
-  async function callInvitationCheck(t: string, orgId: string): Promise<{ existingAccount: boolean; orgName?: string }> {
+  /**
+   * Pre-check: is this ticket for a new, existing, or unknown account?
+   * Returns "new" only when the invitation is found and the email has no Clerk user.
+   * Returns "unknown" on any network or Clerk error (fail-closed).
+   * Never logs the ticket.
+   */
+  async function callInvitationCheck(t: string, orgId: string): Promise<{ status: "new" | "existing" | "unknown"; orgName?: string }> {
     try {
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/v1/invitations/check`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ticket: t, orgId }),
       });
-      if (!res.ok) return { existingAccount: false };
-      const data = await res.json() as { existingAccount?: boolean; orgName?: string };
-      return { existingAccount: data.existingAccount === true, orgName: data.orgName };
+      if (!res.ok) return { status: "unknown" };
+      const data = await res.json() as { status?: string; orgName?: string };
+      const status: "new" | "existing" | "unknown" =
+        data.status === "new" ? "new" : data.status === "existing" ? "existing" : "unknown";
+      return { status, orgName: typeof data.orgName === "string" ? data.orgName : undefined };
     } catch {
-      // Network failure — fail open (treat as new user) so sign-ups still work
-      return { existingAccount: false };
+      // Network failure — fail closed: redirect to sign-in rather than risk
+      // redeeming a ticket that may belong to an existing account.
+      return { status: "unknown" };
     }
   }
 
@@ -291,12 +299,11 @@ export default function AcceptInvitePage() {
       return;
     }
 
-    // Pre-check: determine whether this ticket belongs to an existing Clerk account
-    // BEFORE redeeming it. If existing → redirect to sign-in without ever calling
-    // signIn.ticket(). This prevents Clerk from creating a session on the client
-    // that could be activated with setActive by anyone holding the link.
-    const { existingAccount } = await callInvitationCheck(ticket, targetOrgId);
-    if (existingAccount) {
+    // Pre-check: is this ticket for a new, existing, or unknown account?
+    // Redeem the ticket ONLY when status === "new".
+    // "existing" and "unknown" both redirect to sign-in without touching the ticket.
+    const { status: checkStatus } = await callInvitationCheck(ticket, targetOrgId);
+    if (checkStatus !== "new") {
       const returnPath = safeRedirectPath(
         `/accept-invite${targetOrgId ? `?org=${encodeURIComponent(targetOrgId)}` : ""}`,
         window.location.origin,
@@ -308,11 +315,12 @@ export default function AcceptInvitePage() {
     const { error: siError } = await signIn.ticket({ ticket });
 
     if (!siError && signIn.status === "complete") {
-      // signIn.ticket() returned complete: this ticket belongs to an existing account.
-      // The pre-check should have caught this — if we're here, it was inconclusive
-      // (network error, invitation not found). Redirect to sign-in without activating
-      // the session. The session will expire naturally; we do not revoke it because
-      // the revoke endpoint was removed (unauthenticated revocation is a DoS risk).
+      // signIn.ticket() returned complete: the email already has a Clerk account.
+      // The pre-check confirmed "new" but Clerk disagrees — a race condition or a
+      // stale check result.  Sign out the auto-activated session before redirecting
+      // so that the sign-in page doesn't show "Continue as…" for a session the
+      // user didn't intentionally create.
+      try { await signOut({ sessionId: signIn.createdSessionId ?? undefined }); } catch { /* non-fatal */ }
       const returnPath = safeRedirectPath(
         `/accept-invite${targetOrgId ? `?org=${encodeURIComponent(targetOrgId)}` : ""}`,
         window.location.origin,
@@ -328,7 +336,10 @@ export default function AcceptInvitePage() {
       return;
     }
 
-    if (siError && siCode !== "external_account_not_found") {
+    // "external_account_not_found": SSO account has no matching Clerk user yet.
+    // "organization_invitation_identification_not_exist": email has no Clerk account.
+    // Both mean "not found in sign-in DB" — fall through to signUp.ticket().
+    if (siError && siCode !== "external_account_not_found" && siCode !== "organization_invitation_identification_not_exist") {
       console.error("[accept-invite]", siCode);
       showError(ticketErrorMsg(siCode), siCode);
       return;
