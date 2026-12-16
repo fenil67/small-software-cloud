@@ -1,9 +1,13 @@
 /**
- * accept-invite/page.tsx — simple redirect-shim tests.
+ * accept-invite/page.tsx — redirect-shim tests.
  *
  * The page no longer handles Clerk ticket redemption.  It just redirects:
  *   - signed in  → /invitations
  *   - signed out → /sign-in?redirect_url=%2Finvitations
+ *
+ * While redirecting (or while isLoaded=false) the page shows:
+ *   - Primary:   "Sign in" link
+ *   - Secondary: "New to Utir? Create an account" link
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -23,10 +27,10 @@ vi.mock("@clerk/nextjs", () => ({
 
 // Stub AuthCard so we don't pull in the full component tree
 vi.mock("../../../../components/auth/AuthCard", () => ({
-  AuthCard: ({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) => (
+  AuthCard: ({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) => (
     <div data-testid="auth-card">
       <h1>{title}</h1>
-      <p>{subtitle}</p>
+      {subtitle && <p>{subtitle}</p>}
       {children}
     </div>
   ),
@@ -44,14 +48,45 @@ beforeEach(() => {
   mockUseUser.mockReset();
 });
 
-describe("loading state", () => {
-  it("shows Redirecting… and does not redirect while isLoaded=false", () => {
+// ── Copy and structure ─────────────────────────────────────────────────────────
+
+describe("copy and structure (loading state)", () => {
+  it("shows 'Sign in' as primary link", () => {
     mockUseUser.mockReturnValue({ isLoaded: false, isSignedIn: false });
     render(<AcceptInvitePage />);
-    expect(screen.getByText("Redirecting…")).toBeTruthy();
+    const signInLink = screen.getByRole("link", { name: "Sign in" });
+    expect(signInLink).toBeTruthy();
+    expect((signInLink as HTMLAnchorElement).href).toContain("/sign-in");
+    expect((signInLink as HTMLAnchorElement).href).toContain("redirect_url");
+  });
+
+  it("shows 'Create an account' as secondary link after Sign in", () => {
+    mockUseUser.mockReturnValue({ isLoaded: false, isSignedIn: false });
+    render(<AcceptInvitePage />);
+    const signInLink   = screen.getByRole("link", { name: "Sign in" });
+    const createLink   = screen.getByRole("link", { name: "Create an account" });
+    expect(createLink).toBeTruthy();
+    expect((createLink as HTMLAnchorElement).href).toContain("/sign-up");
+    // Sign in link must appear before create link in DOM order
+    expect(
+      signInLink.compareDocumentPosition(createLink) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("shows 'New to Utir?' label preceding the create-account link", () => {
+    mockUseUser.mockReturnValue({ isLoaded: false, isSignedIn: false });
+    render(<AcceptInvitePage />);
+    expect(screen.getByText(/New to Utir\?/)).toBeTruthy();
+  });
+
+  it("does not redirect while isLoaded=false", () => {
+    mockUseUser.mockReturnValue({ isLoaded: false, isSignedIn: false });
+    render(<AcceptInvitePage />);
     expect(mockReplace).not.toHaveBeenCalled();
   });
 });
+
+// ── Redirect behaviour (unchanged) ────────────────────────────────────────────
 
 describe("signed in", () => {
   it("redirects to /invitations when isLoaded=true and isSignedIn=true", async () => {

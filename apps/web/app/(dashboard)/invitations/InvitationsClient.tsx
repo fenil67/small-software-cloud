@@ -109,12 +109,16 @@ export function InvitationsClient() {
       }
       // Remove from list
       setInvitations((prev) => prev?.filter((i) => i.id !== inv.id) ?? []);
-      // Switch to the new org and navigate
+      // Await setActive so Clerk registers the new org before the page loads.
+      // If it throws (e.g. org not yet propagated), we still navigate — the
+      // ?org= param tells DashboardShell to retry the switch on render.
       if (r.orgId) {
         try {
           await setActive({ organization: r.orgId });
         } catch { /* non-fatal */ }
         navigateHard(`/apps?org=${encodeURIComponent(r.orgId)}`);
+      } else {
+        navigateHard("/apps");
       }
     });
   }

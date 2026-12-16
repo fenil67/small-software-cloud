@@ -25005,6 +25005,13 @@ async function main(): Promise<void> {
       subj.includes("WI Workspace")
         ? ok("WI-1g: email subject mentions workspace name")
         : fail("WI-1g: subject missing workspace name", subj);
+
+      // WI-1h: email body contains sign-in-first copy with recipient email
+      const body = ((wi1Email as Record<string,unknown>)?.html as string ?? "") +
+                   ((wi1Email as Record<string,unknown>)?.text as string ?? "");
+      body.includes("Sign in to Utir") && body.includes(wiInviteeEmail)
+        ? ok("WI-1h: email body has sign-in-first copy with recipient email")
+        : fail("WI-1h: email body missing sign-in copy or recipient email", body.slice(0, 200));
     }
 
     // ── WI-2: Any email → own invite path, returns UUID ─────────────────────────
@@ -25147,7 +25154,7 @@ async function main(): Promise<void> {
         : fail("WI-4e: invitee not in members list");
     }
 
-    // ── WI-7: Double accept → idempotent 200 ─────────────────────────────────
+    // ── WI-7: Double accept → idempotent 200 + orgId still returned ──────────
     {
       const r = await request("POST", `/v1/workspace/invitations/${wiOwnInviteId}/accept`, {
         headers: wiInviteeHeaders,
@@ -25155,6 +25162,9 @@ async function main(): Promise<void> {
       r.status === 200
         ? ok("WI-7: double accept → 200 (idempotent)")
         : fail("WI-7: expected 200", JSON.stringify(r.body));
+      (r.body as { orgId?: string }).orgId
+        ? ok("WI-7b: orgId present in idempotent accept response")
+        : fail("WI-7b: orgId missing from idempotent accept", JSON.stringify(r.body));
     }
 
     // ── Create a fresh invite for decline/revoke/resend tests ─────────────────
@@ -25623,6 +25633,265 @@ async function main(): Promise<void> {
       outboxRows[0]?.n >= 1
         ? ok("WI-N5e: email queued in outbox after resend")
         : fail("WI-N5e: no queued email");
+    }
+
+    // ── WI-UX1: inviterName shown correctly when inviter has no prior users row ─
+    // Bug 5 regression: before the fix, requireClerkAdmin would leave userId=null
+    // and email=null for brand-new admins, so invited_by_name and invited_by_email
+    // would both be "". The my-invitations response fell back to "Someone".
+    // After fix: requireClerkAdmin calls ensureUser when no row exists, so
+    // invited_by_name/email are always populated from Clerk data.
+    {
+      const ux1OrgClerkId     = "clerk_org_ux1test";
+      const ux1AdminClerkId   = "user_ux1admin";
+      const ux1AdminEmail     = "ux1-admin@test.local";
+      const ux1InviteeClerkId = "user_ux1invitee";
+      const ux1InviteeEmail   = "ux1-invitee@test.local";
+
+      // Create org
+      const { rows: ux1OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'UX1 Workspace','ux1-workspace') RETURNING id",
+        [ux1OrgClerkId],
+      );
+      const ux1OrgId = ux1OrgRows[0].id;
+
+      // Admin registered in Clerk stub but NOT in users table (simulates brand-new account)
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: ux1AdminClerkId, email: ux1AdminEmail, verified: true },
+      });
+      // Org membership stub: admin is a member with admin role
+      await request("POST", "/test/set-clerk-org-members", {
+        body: {
+          clerkOrgId: ux1OrgClerkId,
+          members: [
+            { userId: ux1AdminClerkId, role: "org:admin", email: ux1AdminEmail, firstName: "UX1", lastName: "Admin", joinedAt: new Date().toISOString() },
+          ],
+        },
+      });
+      // Invitee: registered in Clerk stub and in users table so my-invitations works
+      await pool.query(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        [ux1InviteeClerkId, ux1InviteeEmail],
+      );
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: ux1InviteeClerkId, email: ux1InviteeEmail, verified: true },
+      });
+
+      const ux1AdminHeaders = {
+        "x-test-clerk-user-id":  ux1AdminClerkId,
+        "x-test-clerk-org-id":   ux1OrgClerkId,
+        "x-test-clerk-org-role": "org:admin",
+      };
+      const ux1InviteeHeaders = {
+        "x-test-clerk-user-id":  ux1InviteeClerkId,
+        "x-test-clerk-org-id":   ux1OrgClerkId,
+        "x-test-clerk-org-role": "org:member",
+      };
+
+      // Admin sends invite; requireClerkAdmin should call ensureUser (no users row)
+      const ux1Cr = await request("POST", "/v1/workspace/invitations", {
+        headers: ux1AdminHeaders,
+        body: { email: ux1InviteeEmail, role: "org:member" },
+      });
+      ux1Cr.status === 201
+        ? ok("WI-UX1a: admin with no users row can send invite → 201")
+        : fail("WI-UX1a: expected 201", JSON.stringify(ux1Cr.body));
+
+      const ux1InviteId = (ux1Cr.body as { id?: string }).id ?? "";
+
+      // After requireClerkAdmin called ensureUser, users row should exist
+      const { rows: ux1UserRows } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id = $1", [ux1AdminClerkId],
+      );
+      ux1UserRows.length > 0
+        ? ok("WI-UX1b: ensureUser created users row for new admin")
+        : fail("WI-UX1b: users row still missing after invite");
+
+      // GET my-invitations should show real inviterName, not "Someone"
+      const ux1Ir = await request("GET", "/v1/workspace/my-invitations", {
+        headers: ux1InviteeHeaders,
+      });
+      const ux1Invs = (ux1Ir.body as { invitations?: Array<{ id: string; inviterName: string }> }).invitations ?? [];
+      const ux1Inv  = ux1Invs.find((i) => i.id === ux1InviteId);
+      ux1Inv && ux1Inv.inviterName && ux1Inv.inviterName !== "Someone"
+        ? ok(`WI-UX1c: inviterName is "${ux1Inv.inviterName}" (not "Someone")`)
+        : fail("WI-UX1c: inviterName is 'Someone' or missing", JSON.stringify(ux1Inv));
+    }
+
+    // ── WI-UX2: GET /v1/me returns pending_invitations_count for brand-new user ─
+    // Bug 3 regression: before fix, GET /v1/me for a user with no users row returned
+    // pending_invitations_count=0 because the email subquery returned NULL.
+    // After fix: ensureUser is called when no row exists, so the count works.
+    {
+      const ux2ClerkId = "user_ux2brandnew";
+      const ux2Email   = "ux2-brandnew@test.local";
+
+      // Register in Clerk stub so ensureUser can fetch the email
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: ux2ClerkId, email: ux2Email, verified: true },
+      });
+
+      // Create a pending invitation for this email in wiOrgId
+      await pool.query(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by_name, invited_by_email, workspace_name)
+         VALUES ($1, $2, 'org:member', 'Admin', 'admin@test.local', 'WI Workspace')`,
+        [wiOrgId, ux2Email],
+      );
+
+      // No users row for ux2ClerkId yet — verify this
+      const { rows: ux2Before } = await pool.query<{ n: number }>(
+        "SELECT COUNT(*)::int AS n FROM users WHERE clerk_user_id=$1", [ux2ClerkId],
+      );
+      ux2Before[0].n === 0
+        ? ok("WI-UX2 precondition: no users row before GET /v1/me")
+        : fail("WI-UX2 precondition: users row already exists (test isolation)");
+
+      const ux2Headers = {
+        "x-test-clerk-user-id": ux2ClerkId,
+      };
+      const ux2R = await request("GET", "/v1/me", { headers: ux2Headers });
+      ux2R.status === 200
+        ? ok("WI-UX2a: GET /v1/me → 200 for brand-new user")
+        : fail("WI-UX2a: expected 200", String(ux2R.status));
+      const ux2Count = (ux2R.body as { pending_invitations_count?: number }).pending_invitations_count ?? 0;
+      ux2Count >= 1
+        ? ok(`WI-UX2b: pending_invitations_count=${ux2Count} (banner shows for brand-new user)`)
+        : fail("WI-UX2b: pending_invitations_count=0 — banner would not show", JSON.stringify(ux2R.body));
+
+      // users row should now exist
+      const { rows: ux2After } = await pool.query<{ n: number }>(
+        "SELECT COUNT(*)::int AS n FROM users WHERE clerk_user_id=$1", [ux2ClerkId],
+      );
+      ux2After[0].n >= 1
+        ? ok("WI-UX2c: ensureUser created users row for brand-new user")
+        : fail("WI-UX2c: users row still missing after GET /v1/me");
+    }
+
+    // ── WI-UX3: second pending row for same (org, email different case) impossible ─
+    // Proves migration 024 created a case-insensitive unique index.
+    // We bypass the application layer and INSERT directly to test the DB constraint.
+    {
+      const ux3OrgId = wiOrgId; // reuse the existing WI org
+
+      // First, ensure a pending row exists (the main WI section already created
+      // wiInvite5Id for wi-invitee5@test.local — we insert a fresh one here).
+      const ux3Email = "wi-ux3-dup@test.local";
+
+      // Clean up any leftovers from prior runs
+      await pool.query(
+        "DELETE FROM workspace_invitations WHERE org_id = $1 AND email ILIKE $2",
+        [ux3OrgId, ux3Email],
+      );
+
+      // Insert first row (lowercase)
+      await pool.query(
+        `INSERT INTO workspace_invitations (org_id, email, role, invited_by_name, invited_by_email, workspace_name)
+         VALUES ($1, $2, 'org:member', 'Admin', 'admin@test.local', 'WI Workspace')`,
+        [ux3OrgId, ux3Email.toLowerCase()],
+      );
+
+      // Attempt to insert a second row for same address in MIXED CASE — must fail
+      let ux3DupBlocked = false;
+      try {
+        await pool.query(
+          `INSERT INTO workspace_invitations (org_id, email, role, invited_by_name, invited_by_email, workspace_name)
+           VALUES ($1, $2, 'org:member', 'Admin', 'admin@test.local', 'WI Workspace')`,
+          [ux3OrgId, "WI-UX3-DUP@Test.Local"], // mixed case of same address
+        );
+      } catch (e: unknown) {
+        const pgErr = e as { code?: string };
+        if (pgErr.code === "23505") ux3DupBlocked = true;
+      }
+      ux3DupBlocked
+        ? ok("WI-UX3: DB rejects second pending row for same address (different case)")
+        : fail("WI-UX3: second pending row was not blocked — case-insensitive index missing");
+
+      // Clean up
+      await pool.query(
+        "DELETE FROM workspace_invitations WHERE org_id = $1 AND email ILIKE $2",
+        [ux3OrgId, ux3Email],
+      );
+    }
+
+    // ── WI-UX4: inviterName fallback from users table (old row with empty snapshot) ─
+    // Proves the LEFT JOIN users fallback works when invited_by_name/email are both "".
+    {
+      const ux4OrgClerkId   = "clerk_org_ux4test";
+      const ux4InviterCId   = "user_ux4inviter";
+      const ux4InviterEmail = "ux4-inviter@test.local";
+      const ux4InviterName  = "UX4 Inviter";
+      const ux4InviteeCId   = "user_ux4invitee";
+      const ux4InviteeEmail = "ux4-invitee@test.local";
+
+      // Create org
+      const { rows: ux4OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'UX4 Workspace','ux4-workspace') RETURNING id",
+        [ux4OrgClerkId],
+      );
+      const ux4OrgId = ux4OrgRows[0].id;
+
+      // Inviter has a users row with display_name
+      const { rows: ux4InviterRows } = await pool.query<{ id: string }>(
+        `INSERT INTO users (clerk_user_id, email, display_name) VALUES ($1,$2,$3)
+         ON CONFLICT (clerk_user_id) DO UPDATE SET display_name=EXCLUDED.display_name
+         RETURNING id`,
+        [ux4InviterCId, ux4InviterEmail, ux4InviterName],
+      );
+      const ux4InviterId = ux4InviterRows[0].id;
+
+      // Invitee for reading back the invitation
+      await pool.query(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        [ux4InviteeCId, ux4InviteeEmail],
+      );
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: ux4InviteeCId, email: ux4InviteeEmail, verified: true },
+      });
+
+      // Insert a "legacy" row: invited_by_name and invited_by_email are EMPTY,
+      // but invited_by points to the inviter's users.id.
+      await pool.query(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name)
+         VALUES ($1, $2, 'org:member', $3, '', '', 'UX4 Workspace')`,
+        [ux4OrgId, ux4InviteeEmail, ux4InviterId],
+      );
+
+      const ux4Headers = {
+        "x-test-clerk-user-id":  ux4InviteeCId,
+        "x-test-clerk-org-id":   ux4OrgClerkId,
+        "x-test-clerk-org-role": "org:member",
+      };
+      const ux4R = await request("GET", "/v1/workspace/my-invitations", { headers: ux4Headers });
+      const ux4Invs = (ux4R.body as { invitations?: Array<{ inviterName: string }> }).invitations ?? [];
+      const ux4Inv  = ux4Invs[0];
+
+      ux4Inv?.inviterName === ux4InviterName
+        ? ok(`WI-UX4a: inviterName from users fallback: "${ux4Inv.inviterName}"`)
+        : fail("WI-UX4a: expected display_name fallback", JSON.stringify(ux4Inv));
+
+      // Also verify "From a workspace admin" appears when invited_by is NULL too
+      await pool.query(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name)
+         VALUES ($1, $2, 'org:member', NULL, '', '', 'UX4 Workspace')`,
+        [ux4OrgId, "ux4-nobody@test.local"],
+      );
+      await pool.query(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        ["user_ux4nobody", "ux4-nobody@test.local"],
+      );
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: "user_ux4nobody", email: "ux4-nobody@test.local", verified: true },
+      });
+      const ux4NobodyR = await request("GET", "/v1/workspace/my-invitations", {
+        headers: { "x-test-clerk-user-id": "user_ux4nobody", "x-test-clerk-org-id": ux4OrgClerkId, "x-test-clerk-org-role": "org:member" },
+      });
+      const ux4NobodyInv = ((ux4NobodyR.body as { invitations?: Array<{ inviterName: string }> }).invitations ?? [])[0];
+      ux4NobodyInv?.inviterName === "From a workspace admin"
+        ? ok('WI-UX4b: inviterName = "From a workspace admin" when no inviter info available')
+        : fail("WI-UX4b: expected 'From a workspace admin'", JSON.stringify(ux4NobodyInv));
     }
 
     // ── WI-M1: Mutation — remove verified-email ownership check in accept ─────

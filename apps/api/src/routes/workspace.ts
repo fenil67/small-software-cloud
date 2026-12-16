@@ -15,6 +15,7 @@ import { pool } from "../db";
 import { deleteWorkspaceData, destroyWorkspaceFlyApps } from "../lib/workspaceDelete";
 import {
   deleteClerkOrg,
+  ensureUser,
   getClerkOrgDisplayName,
   listOrgMembersAll,
   revokeOrgInvitationClerk,
@@ -60,7 +61,9 @@ async function requireClerkAdmin(
     return null;
   }
 
-  // Resolve actor info for the activity event
+  // Resolve actor info for the activity event.
+  // If no users row exists yet (first admin action by a brand-new account),
+  // create it via ensureUser so invited_by_name/email are always populated.
   let userId: string | null = null;
   let email: string | null = null;
   if (sscAuth.clerkUserId) {
@@ -70,6 +73,18 @@ async function requireClerkAdmin(
     );
     userId = userRows[0]?.id ?? null;
     email = userRows[0]?.email ?? null;
+    if (!userId) {
+      try {
+        userId = await ensureUser(sscAuth.clerkUserId);
+        const { rows: syncedRows } = await pool.query<{ email: string }>(
+          "SELECT email FROM users WHERE id = $1",
+          [userId],
+        );
+        email = syncedRows[0]?.email ?? null;
+      } catch {
+        // Non-fatal: activity log will have null actor
+      }
+    }
   }
 
   return { orgId: rows[0].id, clerkOrgId: sscAuth.clerkOrgId, userId, email };
@@ -777,18 +792,28 @@ workspaceRouter.get(
       role: string;
       invited_by_name: string;
       invited_by_email: string;
+      inviter_display_name: string | null;
+      inviter_user_email: string | null;
       created_at: Date;
       expires_at: Date;
     }>(
-      `SELECT wi.id, wi.org_id, o.clerk_org_id, wi.workspace_name,
+      // lower(wi.email) matches normalised verifiedEmails; DISTINCT ON deduplicates
+      // any legacy rows that pre-date migration 024's case-insensitive unique index.
+      // LEFT JOIN users gives a fallback inviter label for old rows with empty
+      // invited_by_name / invited_by_email.
+      `SELECT DISTINCT ON (wi.org_id, lower(wi.email))
+              wi.id, wi.org_id, o.clerk_org_id, wi.workspace_name,
               wi.email, wi.role, wi.invited_by_name, wi.invited_by_email,
+              u.display_name  AS inviter_display_name,
+              u.email         AS inviter_user_email,
               wi.created_at, wi.expires_at
        FROM workspace_invitations wi
        JOIN orgs o ON o.id = wi.org_id
-       WHERE wi.email = ANY($1::text[])
+       LEFT JOIN users u ON u.id = wi.invited_by
+       WHERE lower(wi.email) = ANY($1::text[])
          AND wi.status = 'pending'
          AND wi.expires_at > now()
-       ORDER BY wi.created_at DESC`,
+       ORDER BY wi.org_id, lower(wi.email), wi.created_at DESC`,
       [verifiedEmails],
     );
 
@@ -799,7 +824,13 @@ workspaceRouter.get(
         workspaceName: r.workspace_name,
         email: r.email,
         role: r.role,
-        inviterName: r.invited_by_name || r.invited_by_email || "Someone",
+        // Prefer denormalised snapshot; fall back to live users row for old rows;
+        // last resort is a generic label — never "Someone".
+        inviterName: r.invited_by_name ||
+                     r.invited_by_email ||
+                     r.inviter_display_name ||
+                     r.inviter_user_email ||
+                     "From a workspace admin",
         inviterEmail: r.invited_by_email,
         createdAt: r.created_at.toISOString(),
         expiresAt: r.expires_at.toISOString(),
@@ -844,8 +875,9 @@ workspaceRouter.post(
       return;
     }
     if (wi.status === "accepted") {
-      // Idempotent: already accepted (e.g. double-click)
-      res.json({ accepted: true });
+      // Idempotent: already accepted (e.g. double-click) — still return orgId so
+      // the client can navigate to the workspace.
+      res.json({ accepted: true, orgId: wi.clerk_org_id });
       return;
     }
     if (wi.status !== "pending") {
