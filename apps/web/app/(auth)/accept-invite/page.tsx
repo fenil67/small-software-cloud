@@ -28,9 +28,21 @@ export default function AcceptInvitePage() {
   }, [isLoaded, isSignedIn]);
 
   return (
-    <AuthCard title="Joining workspace" subtitle="Just a moment…">
-      <p style={{ margin: 0, fontSize: "13px", color: "var(--fg-3)", textAlign: "center" }}>
-        Redirecting…
+    <AuthCard title="You've been invited" subtitle="Sign in to accept the invitation.">
+      <a
+        href="/sign-in?redirect_url=%2Finvitations"
+        className="mt-2 w-full block rounded-xl bg-btn-bg px-4 py-2.5 text-sm font-semibold text-btn-fg text-center transition-opacity hover:opacity-90"
+      >
+        Sign in
+      </a>
+      <p className="mt-4 text-center text-xs text-fg-3">
+        New to Utir?{" "}
+        <a
+          href="/sign-up?redirect_url=%2Finvitations"
+          className="font-medium text-fg underline underline-offset-3"
+        >
+          Create an account
+        </a>
       </p>
     </AuthCard>
   );

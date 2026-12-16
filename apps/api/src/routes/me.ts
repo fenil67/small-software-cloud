@@ -11,7 +11,7 @@ import { asyncHandler } from "../lib/asyncHandler";
 import { pool } from "../db";
 import { isAdminId } from "./admin";
 import { normalizeAppUrl } from "../lib/appUrl";
-import { getUserOrgIds, deleteClerkUser, deleteClerkOrg } from "../lib/clerkSync";
+import { getUserOrgIds, ensureUser, deleteClerkUser, deleteClerkOrg } from "../lib/clerkSync";
 import { deleteWorkspaceData, destroyWorkspaceFlyApps } from "../lib/workspaceDelete";
 import { deleteUserData } from "../lib/userDelete";
 import { safeErr } from "../lib/safeErr";
@@ -43,8 +43,17 @@ meRouter.get(
     // Count pending workspace_invitations for this user's primary email.
     // Uses primary email only (no extra Clerk API call) for speed.
     // The /invitations page does the full verified-emails lookup.
+    // For brand-new accounts with no users row yet, ensureUser syncs the row
+    // so the email subquery returns a result and the banner shows immediately.
     let pending_invitations_count = 0;
     try {
+      const { rows: existsRows } = await pool.query<{ n: number }>(
+        "SELECT 1 AS n FROM users WHERE clerk_user_id = $1 LIMIT 1",
+        [clerkUserId],
+      );
+      if (existsRows.length === 0) {
+        await ensureUser(clerkUserId);
+      }
       const { rows: invRows } = await pool.query<{ n: number }>(
         `SELECT COUNT(*)::int AS n
          FROM workspace_invitations

@@ -21,6 +21,8 @@ export interface WorkspaceInviteEmailParams {
   role: string;
   /** Full URL to the /invitations page on the Utir dashboard */
   acceptUrl: string;
+  /** Email address of the recipient (to show in sign-in instructions) */
+  recipientEmail: string;
 }
 
 function escapeHtml(s: string): string {
@@ -42,15 +44,16 @@ function roleLabel(role: string): string {
 }
 
 export function buildWorkspaceInviteEmail(params: WorkspaceInviteEmailParams): BuiltEmail {
-  const { inviterName, inviterEmail, workspaceName, role, acceptUrl } = params;
+  const { inviterName, inviterEmail, workspaceName, role, acceptUrl, recipientEmail } = params;
 
   const subject = sanitizeSubject(`${inviterName} invited you to ${workspaceName} on Utir`);
 
-  const eName       = escapeHtml(inviterName);
-  const eEmail      = escapeHtml(inviterEmail);
-  const eWorkspace  = escapeHtml(workspaceName);
-  const eUrl        = escapeHtml(acceptUrl);
-  const eRole       = escapeHtml(roleLabel(role));
+  const eName           = escapeHtml(inviterName);
+  const eEmail          = escapeHtml(inviterEmail);
+  const eWorkspace      = escapeHtml(workspaceName);
+  const eUrl            = escapeHtml(acceptUrl);
+  const eRole           = escapeHtml(roleLabel(role));
+  const eRecipientEmail = escapeHtml(recipientEmail);
 
   const hasDisplayName = inviterName !== inviterEmail;
   const inviterLine      = hasDisplayName ? `${eName} (${eEmail})` : eEmail;
@@ -92,7 +95,8 @@ export function buildWorkspaceInviteEmail(params: WorkspaceInviteEmailParams): B
                 as an <strong style="color:#0d0d0d;">${eRole}</strong>.
               </p>
               <p style="margin:8px 0 0;font-size:13px;color:#888;line-height:1.5;">
-                Sign in or create an account with this email address to accept.
+                Sign in to Utir with <strong style="color:#555;">${eRecipientEmail}</strong> to accept.
+                No account yet? Create one with this email address.
               </p>
             </td>
           </tr>
@@ -130,7 +134,7 @@ export function buildWorkspaceInviteEmail(params: WorkspaceInviteEmailParams): B
     "",
     `${inviterLineText} invited you to join "${workspaceName}" as an ${roleLabel(role)}.`,
     "",
-    `Sign in or create an account with this email address to accept:`,
+    `Sign in to Utir with ${recipientEmail} to accept. No account yet? Create one with this email address.`,
     acceptUrl,
     "",
     "---",

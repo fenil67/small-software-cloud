@@ -299,6 +299,8 @@ interface WorkspaceInviteRow {
   invited_by_email: string;
   workspace_name: string;
   role: string;
+  inviter_display_name: string | null;
+  inviter_user_email: string | null;
 }
 
 async function processWorkspaceInviteRow(
@@ -322,8 +324,11 @@ async function processWorkspaceInviteRow(
   let wiRow: WorkspaceInviteRow | null = null;
   try {
     const { rows } = await pool.query<WorkspaceInviteRow>(
-      `SELECT invited_by_name, invited_by_email, workspace_name, role
-       FROM workspace_invitations WHERE id = $1`,
+      `SELECT wi.invited_by_name, wi.invited_by_email, wi.workspace_name, wi.role,
+              u.display_name AS inviter_display_name, u.email AS inviter_user_email
+       FROM workspace_invitations wi
+       LEFT JOIN users u ON u.id = wi.invited_by
+       WHERE wi.id = $1`,
       [row.workspace_invite_id],
     );
     wiRow = rows[0] ?? null;
@@ -346,12 +351,17 @@ async function processWorkspaceInviteRow(
   const webUrl = process.env.WEB_URL ?? "";
   const acceptUrl = `${webUrl}/invitations`;
 
-  const { subject, html, text } = buildWorkspaceInviteEmail({
-    inviterName:   wiRow.invited_by_name  || wiRow.invited_by_email || "Someone",
-    inviterEmail:  wiRow.invited_by_email,
-    workspaceName: wiRow.workspace_name   || "a workspace",
-    role:          wiRow.role,
+  const { subject, html, text } = buildWorkspaceInviteEmail({ // nosemgrep: ajinabraham.njsscan.xss.xss_node.express_xss
+    inviterName:    wiRow.invited_by_name  ||
+                    wiRow.invited_by_email ||
+                    wiRow.inviter_display_name ||
+                    wiRow.inviter_user_email ||
+                    "From a workspace admin",
+    inviterEmail:   wiRow.invited_by_email,
+    workspaceName:  wiRow.workspace_name   || "a workspace",
+    role:           wiRow.role,
     acceptUrl,
+    recipientEmail: row.to_email,
   });
 
   try {
