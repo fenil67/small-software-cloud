@@ -10,6 +10,11 @@
  * Any other Clerk response (200, 5xx, network error) is treated as an error and blocks
  * --apply so we never accidentally delete a live user due to a transient API hiccup.
  *
+ * Apps owned by a stale user are KEPT: deleteUserData sets owner_id = NULL so the
+ * app continues running in its workspace.  Workspaces (orgs) are NOT deleted even
+ * when the stale user was the sole member — the org becomes memberless but all its
+ * apps and data survive.
+ *
  * Usage inside `railway ssh --service api --environment staging|production`:
  *   node dist/scripts/cleanup-stale-members.js           # dry run (safe, read-only)
  *   node dist/scripts/cleanup-stale-members.js --apply   # remove stale users from DB
@@ -66,6 +71,43 @@ async function clerkUserExists(clerkUserId: string): Promise<boolean> {
   throw new Error(`Clerk returned HTTP ${status} for user ${clerkUserId}`);
 }
 
+interface UserInfo {
+  id: string;
+  clerkUserId: string;
+  email: string;
+  appSlugs: string[];
+  activeKeyCount: number;
+}
+
+/** Fetch apps owned and active API key count for a user (read-only, used for dry-run report). */
+async function fetchUserInfo(userId: string, clerkUserId: string, email: string): Promise<UserInfo> {
+  const [appsResult, keysResult] = await Promise.all([
+    pool.query<{ slug: string }>(
+      `SELECT slug FROM apps WHERE owner_id = $1 AND deleted_at IS NULL ORDER BY slug`,
+      [userId],
+    ),
+    pool.query<{ count: string }>(
+      `SELECT COUNT(*) AS count FROM api_keys WHERE created_by = $1 AND revoked_at IS NULL`,
+      [userId],
+    ),
+  ]);
+  return {
+    id: userId,
+    clerkUserId,
+    email,
+    appSlugs: appsResult.rows.map((r) => r.slug),
+    activeKeyCount: parseInt(keysResult.rows[0].count, 10),
+  };
+}
+
+function formatUserLine(info: UserInfo): string {
+  const masked = maskEmail(info.email);
+  const appPart = info.appSlugs.length > 0
+    ? `apps=${info.appSlugs.length} (${info.appSlugs.join(", ")})`
+    : "apps=0";
+  return `id=${info.id} ${masked}: ${appPart}, keys=${info.activeKeyCount}`;
+}
+
 async function main(): Promise<void> {
   console.log(APPLY ? "Mode: APPLY (will remove stale users from our DB)" : "Mode: DRY RUN (no writes)");
   console.log(`Scanning up to ${MAX_USERS} users…\n`);
@@ -82,7 +124,7 @@ async function main(): Promise<void> {
 
   console.log(`Found ${rows.length} user(s) to scan.\n`);
 
-  const staleUsers: Array<{ id: string; clerkUserId: string; email: string }> = [];
+  const staleUsers: UserInfo[] = [];
   let errorCount = 0;
 
   for (const row of rows) {
@@ -98,15 +140,18 @@ async function main(): Promise<void> {
     }
 
     if (exists) {
-      // User still lives in Clerk — never touch them regardless of org_members state
       continue;
     }
 
-    staleUsers.push({ id: row.id, clerkUserId: row.clerk_user_id, email: row.email });
-    console.log(`  [stale] id=${row.id} ${masked}`);
+    const info = await fetchUserInfo(row.id, row.clerk_user_id, row.email);
+    staleUsers.push(info);
+    console.log(`  [stale] ${formatUserLine(info)}`);
   }
 
   console.log(`\nScan complete: scanned=${rows.length} stale=${staleUsers.length} errors=${errorCount}`);
+
+  const totalApps = staleUsers.reduce((s, u) => s + u.appSlugs.length, 0);
+  const totalKeys = staleUsers.reduce((s, u) => s + u.activeKeyCount, 0);
 
   if (errorCount > 0) {
     console.error(`\n${errorCount} error(s) encountered — refusing to run --apply. Fix Clerk connectivity first.`);
@@ -118,7 +163,9 @@ async function main(): Promise<void> {
   }
 
   if (!APPLY) {
+    console.log(`\nTotals: stale_users=${staleUsers.length} apps_kept=${totalApps} keys_to_revoke=${totalKeys}`);
     console.log(`\nDry run. Rerun with --apply to remove ${staleUsers.length} stale user(s) from DB.`);
+    console.log("Note: apps will be kept (owner_id → NULL). Workspaces are not deleted.");
     await pool.end();
     return;
   }
@@ -130,47 +177,27 @@ async function main(): Promise<void> {
   }
 
   // Apply: remove each stale user from our DB only.
-  // Uses deleteUserData (same path as the user.deleted webhook).
-  // deleteUserData uses the shared pool from ../db — we import it here.
-  // Note: we do NOT call any Fly cleanup (destroyWorkspaceFlyApps); that is
-  // handled separately after reviewing the output.
+  // deleteUserData already NULLs apps.owner_id so apps survive in their workspace.
+  // Workspaces (orgs) are NOT deleted: sole-member orgs become memberless but all
+  // their apps, deployments, and env vars stay intact.
   const { deleteUserData } = await import("../lib/userDelete");
-  const { deleteWorkspaceData } = await import("../lib/workspaceDelete");
 
   let removed = 0;
   for (const user of staleUsers) {
-    const masked = maskEmail(user.email);
     try {
-      // Find sole-member orgs for this user (same logic as the webhook)
-      const { rows: soleOrgs } = await pool.query<{ id: string }>(
-        `SELECT o.id FROM orgs o
-         WHERE o.deleted_at IS NULL
-           AND EXISTS (
-             SELECT 1 FROM org_members om WHERE om.org_id = o.id AND om.user_id = $1
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM org_members om2 WHERE om2.org_id = o.id AND om2.user_id != $1
-           )`,
-        [user.id],
-      );
-      for (const org of soleOrgs) {
-        await deleteWorkspaceData(org.id, { requestId: `cleanup-stale-members:${user.id}` });
-        console.log(`  [cleanup] id=${user.id} ${masked}: deleted sole-member workspace org_id=${org.id}`);
-      }
-
-      await deleteUserData(user.id, {
+      const result = await deleteUserData(user.id, {
         clerkUserId: user.clerkUserId,
         requestId: `cleanup-stale-members:${user.id}`,
       });
-      console.log(`  [removed] id=${user.id} ${masked}`);
+      console.log(`  [removed] ${formatUserLine(user)} → keys_revoked=${result.keys_revoked}`);
       removed++;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`  [ERROR] id=${user.id} ${masked}: removal failed — ${msg}`);
+      console.error(`  [ERROR] id=${user.id} ${maskEmail(user.email)}: removal failed — ${msg}`);
     }
   }
 
-  console.log(`\nSummary: stale=${staleUsers.length} removed=${removed}`);
+  console.log(`\nSummary: stale=${staleUsers.length} removed=${removed} apps_kept=${totalApps} keys_revoked=${totalKeys}`);
   await pool.end();
 }
 

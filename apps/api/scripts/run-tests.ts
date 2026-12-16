@@ -26365,6 +26365,113 @@ async function main(): Promise<void> {
       await pool.query("DELETE FROM users WHERE clerk_user_id=$1", [csStale2ClerkId]);
     }
 
+    // ── CS-e: stale user owns an app → app kept, owner_id=NULL, org not deleted ─
+    {
+      // Clear cs-err's 500 so it doesn't block this apply run
+      await request("POST", "/test/set-clerk-user-error", { body: { userId: csErrClerkId, httpStatus: 0 } });
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: csErrClerkId, email: "cs-err@test.local", verified: true },
+      });
+
+      const csAppSuffix = Date.now();
+      const csAppClerkId = `user_cs_app_${csAppSuffix}`;
+      const { rows: csAppUserRows } = await pool.query<{ id: string }>(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) RETURNING id",
+        [csAppClerkId, "cs-app@test.local"],
+      );
+      const csAppUserId = csAppUserRows[0].id;
+
+      const { rows: csAppOrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,$2,$3) RETURNING id",
+        [`clerk_cs_app_${csAppSuffix}`, "CS App Workspace", `cs-app-ws-${csAppSuffix}`],
+      );
+      const csAppOrgId = csAppOrgRows[0].id;
+
+      await pool.query(
+        "INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'admin')",
+        [csAppOrgId, csAppUserId],
+      );
+
+      const csAppSlug = `cs-app-${csAppSuffix}`;
+      const { rows: csAppRows } = await pool.query<{ id: string }>(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip') RETURNING id",
+        [csAppOrgId, csAppUserId, "CS Test App", csAppSlug],
+      );
+      const csAppId = csAppRows[0].id;
+
+      const { exitCode: csEExit, stdout: csEOut } = runCleanup(["--apply"]);
+      csEExit === 0
+        ? ok("CS-e1: apply exits 0 when stale user owns an app")
+        : fail("CS-e1: apply non-zero exit", `exit=${csEExit}\n${csEOut.slice(0, 400)}`);
+
+      const { rows: appAfter } = await pool.query<{ owner_id: string | null }>(
+        "SELECT owner_id FROM apps WHERE id=$1", [csAppId],
+      );
+      appAfter.length === 1
+        ? ok("CS-e2: app still exists after stale user removed")
+        : fail("CS-e2: app was deleted when stale user removed");
+
+      appAfter.length === 1 && appAfter[0].owner_id === null
+        ? ok("CS-e3: app owner_id is NULL after stale user removed")
+        : fail("CS-e3: app owner_id not NULL", String(appAfter[0]?.owner_id));
+
+      const { rows: userAfter } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE id=$1", [csAppUserId],
+      );
+      userAfter.length === 0
+        ? ok("CS-e4: stale user removed from DB")
+        : fail("CS-e4: stale user still in DB");
+
+      const { rows: orgAfter } = await pool.query<{ deleted_at: Date | null }>(
+        "SELECT deleted_at FROM orgs WHERE id=$1", [csAppOrgId],
+      );
+      orgAfter.length === 1 && orgAfter[0].deleted_at === null
+        ? ok("CS-e5: workspace not soft-deleted after sole member removed")
+        : fail("CS-e5: workspace was deleted", JSON.stringify(orgAfter[0] ?? "missing"));
+
+      // Cleanup (user was already removed by apply; clean up org + app)
+      await pool.query("DELETE FROM apps WHERE id=$1", [csAppId]);
+      await pool.query("DELETE FROM orgs WHERE id=$1", [csAppOrgId]);
+    }
+
+    // ── CS-f: dry run output includes per-user app count and slug ─────────────
+    {
+      const csDrySuffix = Date.now();
+      const csDryClerkId = `user_cs_dry_${csDrySuffix}`;
+      const { rows: csDryUserRows } = await pool.query<{ id: string }>(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) RETURNING id",
+        [csDryClerkId, "cs-dry@test.local"],
+      );
+      const csDryUserId = csDryUserRows[0].id;
+
+      const { rows: csDryOrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,$2,$3) RETURNING id",
+        [`clerk_cs_dry_${csDrySuffix}`, "CS Dry Workspace", `cs-dry-ws-${csDrySuffix}`],
+      );
+      const csDryOrgId = csDryOrgRows[0].id;
+
+      const dryAppSlug = `cs-dry-${csDrySuffix}`;
+      await pool.query(
+        "INSERT INTO apps (org_id, owner_id, name, slug, source_type) VALUES ($1,$2,$3,$4,'zip')",
+        [csDryOrgId, csDryUserId, "CS Dry App", dryAppSlug],
+      );
+
+      const { stdout: dryOut } = runCleanup([]);
+
+      dryOut.includes("apps=1")
+        ? ok("CS-f1: dry run output includes apps=1 for stale user owning an app")
+        : fail("CS-f1: dry run output missing apps=1", dryOut.slice(0, 500));
+
+      dryOut.includes(dryAppSlug)
+        ? ok("CS-f2: dry run output includes the app slug")
+        : fail("CS-f2: dry run output missing slug", dryOut.slice(0, 500));
+
+      // Cleanup (dry run made no writes)
+      await pool.query("DELETE FROM apps WHERE owner_id=$1", [csDryUserId]);
+      await pool.query("DELETE FROM orgs WHERE id=$1", [csDryOrgId]);
+      await pool.query("DELETE FROM users WHERE id=$1", [csDryUserId]);
+    }
+
     // ── CS-d: Zero Clerk write calls during all CS tests ─────────────────────
     {
       const writeCountR = await request("GET", "/test/get-clerk-write-count");
