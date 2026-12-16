@@ -25760,6 +25760,9 @@ async function main(): Promise<void> {
             DATABASE_URL: process.env.DATABASE_URL!,
             CLERK_SECRET_KEY: "test-clerk-key-cv",
             SSC_BACKFILL_CLERK_API_BASE: `http://localhost:${testPort}/clerk-stub`,
+            // listOrgMembersAll uses clerkApiBase() which reads SSC_TEST_CLERK_API_BASE
+            SSC_TEST: "1",
+            SSC_TEST_CLERK_API_BASE: `http://localhost:${testPort}/clerk-stub`,
           },
           encoding: "utf8",
           timeout: 30_000,
@@ -25857,29 +25860,115 @@ async function main(): Promise<void> {
         ? ok("CV-3b: second apply finds no pending clerk rows")
         : fail("CV-3b: unexpected rows on second apply", stdout.slice(0, 400));
     }
+
+    // ── CV-4: Invitee is already a member → invitation revoked, no email ──────
+    {
+      const cv4Email      = "cv4-member@test.local";
+      const cv4ClerkInvId = "inv_cv4member_FAKE000";
+
+      // Insert a fresh kind='clerk' pending invitation for cv4Email
+      const { rows: cv4InvRows } = await pool.query<{ id: string }>(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by, invited_by_name, invited_by_email, workspace_name, kind, clerk_invitation_id)
+         VALUES ($1,$2,'org:member',NULL,'','','CV Workspace','clerk',$3)
+         RETURNING id`,
+        [cvOrgId, cv4Email, cv4ClerkInvId],
+      );
+      const cv4InvId = cv4InvRows[0].id;
+
+      // Register cv4Email as a current Clerk org member so the check fires
+      await request("POST", "/test/set-clerk-org-members", {
+        body: {
+          clerkOrgId: cvClerkOrgId,
+          members: [{
+            userId: "user_cv4member_FAKE000",
+            role: "org:member",
+            email: cv4Email,
+            firstName: "CV4",
+            lastName: "Member",
+            joinedAt: new Date().toISOString(),
+          }],
+        },
+      });
+
+      // Register Clerk invitation so revoke doesn't 404
+      await request("POST", "/test/set-clerk-org-invitations", {
+        body: {
+          clerkOrgId: cvClerkOrgId,
+          invitations: [{
+            id: cv4ClerkInvId, emailAddress: cv4Email, role: "org:member",
+            createdAt: new Date().toISOString(),
+          }],
+        },
+      });
+
+      // Dry run → should report skip (email is already a member)
+      {
+        const { exitCode, stdout } = runConvert([]);
+        exitCode === 0
+          ? ok("CV-4a: dry run exits 0")
+          : fail("CV-4a: dry run non-zero exit", `exit=${exitCode}\n${stdout}`);
+        (stdout.includes("already a member") || stdout.includes("would skip"))
+          ? ok("CV-4b: dry run reports member-skip")
+          : fail("CV-4b: dry run missing skip message", stdout.slice(0, 400));
+      }
+
+      // Apply → invitation marked revoked, no email queued
+      {
+        const { exitCode, stdout } = runConvert(["--apply"]);
+        exitCode === 0
+          ? ok("CV-4c: apply exits 0")
+          : fail("CV-4c: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
+        const { rows: cv4StatusRows } = await pool.query<{ status: string }>(
+          "SELECT status FROM workspace_invitations WHERE id=$1", [cv4InvId],
+        );
+        cv4StatusRows[0]?.status === "revoked"
+          ? ok("CV-4d: invitation marked revoked for current member")
+          : fail("CV-4d: unexpected invitation status", cv4StatusRows[0]?.status);
+        const { rows: cv4EmailRows } = await pool.query<{ id: string }>(
+          "SELECT id FROM email_outbox WHERE workspace_invite_id=$1", [cv4InvId],
+        );
+        cv4EmailRows.length === 0
+          ? ok("CV-4e: no email queued for current member")
+          : fail("CV-4e: email was queued for current member", String(cv4EmailRows.length));
+        (stdout.includes("skipped_member") || stdout.includes("skipped"))
+          ? ok("CV-4f: summary includes skipped_member count")
+          : fail("CV-4f: summary missing skipped_member", stdout.slice(0, 400));
+      }
+    }
   }
 
   section("CS: cleanup-stale-members script");
   // ════════════════════════════════════════════════════════════════════════════
+  // cleanup-stale-members is DB-only: it scans our users table, calls Clerk
+  // GET /users/:id for each, and only removes from OUR DB those that return
+  // 404 resource_not_found. It NEVER calls any Clerk write endpoint.
+  //
+  // CS-a: User exists in Clerk (200) but has no org_members row → NOT touched.
+  //       This is the exact regression from staging (old script scanned Clerk
+  //       memberships; real users who had no users row were flagged as ghosts).
+  // CS-b: User not in Clerk (404) → removed from our DB only.
+  // CS-c: Clerk returns 500 → skipped, errors block --apply.
+  // CS-d: Zero Clerk write calls during all CS tests.
   {
     const { spawnSync: csSpawnSync } = require("child_process") as typeof import("child_process");
-    const testPort = process.env.TEST_PORT ?? "4099";
+    const csTestPort = process.env.TEST_PORT ?? "4099";
 
     function runCleanup(args: string[]): { exitCode: number; stdout: string; stderr: string } {
       const result = csSpawnSync(
         "npx",
         ["ts-node", "--project", "tsconfig.json",
-          "src/scripts/cleanup-stale-members.ts", ...args],
+          "src/scripts/cleanup-stale-members.ts", "--max", "500", ...args],
         {
           cwd: path.resolve(__dirname, ".."),
           env: {
             ...process.env,
             DATABASE_URL: process.env.DATABASE_URL!,
-            CLERK_SECRET_KEY: "test-clerk-key-cs",
-            SSC_BACKFILL_CLERK_API_BASE: `http://localhost:${testPort}/clerk-stub`,
+            CLERK_SECRET_KEY: "sk_test_cstestFAKE000",
+            SSC_BACKFILL_CLERK_API_BASE: `http://localhost:${csTestPort}/clerk-stub`,
           },
           encoding: "utf8",
-          timeout: 30_000,
+          timeout: 60_000,
         },
       );
       return {
@@ -25890,75 +25979,147 @@ async function main(): Promise<void> {
     }
 
     // ── Seed ──────────────────────────────────────────────────────────────────
-    const csClerkOrgId   = "clerk_org_cstest1";
-    const csRealClerkId  = "user_csreal";
-    const csGhostClerkId = "user_csghost"; // NOT inserted into users table
+    // cs-live:  registered in Clerk stub (200), no org_members row — must NOT be touched
+    // cs-stale: no Clerk stub (default 404 resource_not_found) — will be removed in CS-b
+    // cs-err:   Clerk stub returns 500 — must be skipped and block --apply
+    const csLiveClerkId  = `user_cs_live_${Date.now()}`;
+    const csStaleClerkId = `user_cs_stale_${Date.now()}`;
+    const csErrClerkId   = `user_cs_err_${Date.now()}`;
 
-    await pool.query<{ id: string }>(
-      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,'CS Workspace','cs-workspace') RETURNING id",
-      [csClerkOrgId],
+    const { rows: csLiveRow } = await pool.query<{ id: string }>(
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) RETURNING id",
+      [csLiveClerkId, "cs-live@test.local"],
     );
+    const csLiveUserId = csLiveRow[0].id;
 
-    // Real user: exists in users table
     await pool.query(
-      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-      [csRealClerkId, "cs-real@test.local"],
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2)",
+      [csStaleClerkId, "cs-stale@test.local"],
     );
-    // Ghost user: intentionally NOT inserted — Clerk still lists them
 
-    await request("POST", "/test/set-clerk-org-members", {
-      body: {
-        clerkOrgId: csClerkOrgId,
-        members: [
-          { userId: csRealClerkId,  role: "org:admin",  email: "cs-real@test.local",  firstName: "CS", lastName: "Real",  joinedAt: new Date().toISOString() },
-          { userId: csGhostClerkId, role: "org:member", email: "cs-ghost@test.local", firstName: "CS", lastName: "Ghost", joinedAt: new Date().toISOString() },
-        ],
-      },
+    await pool.query(
+      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2)",
+      [csErrClerkId, "cs-err@test.local"],
+    );
+
+    // cs-live → 200 (registered in Clerk stub)
+    await request("POST", "/test/set-clerk-user", {
+      body: { clerkUserId: csLiveClerkId, email: "cs-live@test.local", verified: true },
+    });
+    // cs-stale → 404 by default (no stub registered)
+    // cs-err   → 500 via error override
+    await request("POST", "/test/set-clerk-user-error", {
+      body: { userId: csErrClerkId, httpStatus: 500 },
     });
 
-    // ── CS-1: Dry run → reports ghost, no Clerk DELETE ────────────────────────
+    // Reset write counter before this section so CS-d is clean
+    await request("POST", "/test/reset-clerk-write-count");
+
+    // ── CS-a: User in Clerk (200), no org_members row → NOT touched ───────────
+    // Regression: the old script scanned Clerk org memberships and flagged
+    // anyone not in our users table as a "ghost". A real user who had just
+    // signed up in Clerk but hadn't yet made an API call (triggering ensureUser)
+    // had no users row, and was wrongly removed. The new script starts from our
+    // DB; a 200 from Clerk means "alive" regardless of org_members state.
     {
-      const { exitCode, stdout } = runCleanup([]);
-      exitCode === 0
-        ? ok("CS-1a: dry run exits 0")
-        : fail("CS-1a: dry run non-zero exit", `exit=${exitCode}\n${stdout}`);
-      (stdout.includes("ghost member") || stdout.includes("ghost_members=1"))
-        ? ok("CS-1b: dry run reports ghost member")
-        : fail("CS-1b: dry run missing ghost member report", stdout.slice(0, 400));
-      const memberResp = await request("GET", `/clerk-stub/organizations/${csClerkOrgId}/memberships`);
-      const memberData = (memberResp.body as { data: Array<{ public_user_data: { user_id: string } }> }).data;
-      memberData.length === 2
-        ? ok("CS-1c: dry run made no Clerk DELETE (both members still present)")
-        : fail("CS-1c: member count changed during dry run", String(memberData.length));
+      const { stdout } = runCleanup([]);
+      !stdout.includes(csLiveClerkId)
+        ? ok("CS-a1: dry run does not flag live user as stale")
+        : fail("CS-a1: live user incorrectly flagged stale", stdout.slice(0, 400));
+      const { rows: csLiveCheck } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE id=$1", [csLiveUserId],
+      );
+      csLiveCheck.length === 1
+        ? ok("CS-a2: live user's DB row untouched")
+        : fail("CS-a2: live user's DB row was removed");
     }
 
-    // ── CS-2: Apply → ghost removed from Clerk, real member untouched ─────────
+    // ── CS-b: Clerk 404 → removed from our DB only, Clerk not written ─────────
     {
+      // Clear the 500 override and register cs-err as 200 so it doesn't block apply
+      await request("POST", "/test/set-clerk-user-error", { body: { userId: csErrClerkId, httpStatus: 0 } });
+      await request("POST", "/test/set-clerk-user", {
+        body: { clerkUserId: csErrClerkId, email: "cs-err@test.local", verified: true },
+      });
+
       const { exitCode, stdout } = runCleanup(["--apply"]);
       exitCode === 0
-        ? ok("CS-2a: apply exits 0")
-        : fail("CS-2a: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
-      (stdout.includes("removed from Clerk") || stdout.includes("removed=1"))
-        ? ok("CS-2b: output confirms ghost member removed")
-        : fail("CS-2b: output missing removal confirmation", stdout.slice(0, 400));
-      const memberResp = await request("GET", `/clerk-stub/organizations/${csClerkOrgId}/memberships`);
-      const memberData = (memberResp.body as { data: Array<{ public_user_data: { user_id: string } }> }).data;
-      memberData.length === 1 && memberData[0].public_user_data.user_id === csRealClerkId
-        ? ok("CS-2c: real member remains, ghost member removed from Clerk")
-        : fail("CS-2c: unexpected membership state", JSON.stringify(memberData.map((m) => m.public_user_data.user_id)));
+        ? ok("CS-b1: apply exits 0 (no Clerk errors)")
+        : fail("CS-b1: apply non-zero exit", `exit=${exitCode}\n${stdout}`);
+
+      const { rows: csStaleCheck } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id=$1", [csStaleClerkId],
+      );
+      csStaleCheck.length === 0
+        ? ok("CS-b2: stale user removed from DB")
+        : fail("CS-b2: stale user still in DB");
+
+      const { rows: csLiveCheck } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE id=$1", [csLiveUserId],
+      );
+      csLiveCheck.length === 1
+        ? ok("CS-b3: live user untouched after apply")
+        : fail("CS-b3: live user removed by apply");
+
+      (stdout.includes("removed") || stdout.includes("stale="))
+        ? ok("CS-b4: output confirms removal")
+        : fail("CS-b4: output missing removal summary", stdout.slice(0, 400));
+
+      // Restore cs-err to 500 for CS-c
+      await request("POST", "/test/set-clerk-user-error", { body: { userId: csErrClerkId, httpStatus: 500 } });
     }
+
+    // ── CS-c: Clerk 500 → skipped, blocks --apply ─────────────────────────────
+    {
+      // Insert a fresh stale user (cs-stale was removed in CS-b)
+      const csStale2ClerkId = `user_cs_stale2_${Date.now()}`;
+      await pool.query(
+        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2)",
+        [csStale2ClerkId, "cs-stale2@test.local"],
+      );
+
+      const { exitCode, stdout, stderr } = runCleanup(["--apply"]);
+      exitCode !== 0
+        ? ok("CS-c1: --apply exits non-zero when Clerk errors > 0")
+        : fail("CS-c1: --apply should exit non-zero with errors", stdout.slice(0, 400));
+      (stderr.includes("refusing") || stdout.includes("refusing"))
+        ? ok("CS-c2: output explains refusal")
+        : fail("CS-c2: missing refusal message", stderr.slice(0, 200) + stdout.slice(0, 200));
+
+      const { rows: csStale2Check } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id=$1", [csStale2ClerkId],
+      );
+      csStale2Check.length === 1
+        ? ok("CS-c3: stale user2 not removed when errors block apply")
+        : fail("CS-c3: stale user2 was removed despite errors");
+
+      await pool.query("DELETE FROM users WHERE clerk_user_id=$1", [csStale2ClerkId]);
+    }
+
+    // ── CS-d: Zero Clerk write calls during all CS tests ─────────────────────
+    {
+      const writeCountR = await request("GET", "/test/get-clerk-write-count");
+      const { count } = writeCountR.body as { count: number };
+      count === 0
+        ? ok("CS-d: no Clerk write calls during CS section")
+        : fail("CS-d: unexpected Clerk write calls", `count=${count}`);
+    }
+
+    // Cleanup
+    await request("POST", "/test/set-clerk-user-error", { body: { userId: csErrClerkId, httpStatus: 0 } });
+    await pool.query(
+      "DELETE FROM users WHERE clerk_user_id = ANY($1::text[])",
+      [[csLiveClerkId, csStaleClerkId, csErrClerkId]],
+    );
   }
 
   // ════════════════════════════════════════════════════════════════════════════
-  section("SM: Stale member cleanup (user.deleted webhook)");
+  section("SM: user.deleted webhook DB cleanup");
   // ════════════════════════════════════════════════════════════════════════════
-  // When user.deleted fires, the webhook handler now queries org_members to find
-  // which Clerk orgs the user belongs to, then calls removeOrgMemberClerk for each.
-  // This prevents ghost members (Clerk's /members API still showing deleted users).
-  //
-  // We use the webhook's internal path (POST /v1/webhooks/clerk) with a signed
-  // fake event, then verify that removeOrgMemberClerk was called for the org.
-  // Test uses the Clerk stub's DELETE /organizations/:orgId/memberships/:userId handler.
+  // Verifies that POST /v1/webhooks/clerk with event type user.deleted removes
+  // the user's row from our DB and cascades org_members cleanup.
+  // Clerk removes memberships itself when a user is deleted; the webhook does
+  // not call removeOrgMemberClerk.
   {
     const smOrgName       = "SM Workspace";
     const smAdminEmail    = "sm-admin@test.local";
@@ -25984,24 +26145,13 @@ async function main(): Promise<void> {
     );
     const smUserId = smUserRows[0].id;
 
-    // Insert org_members rows so the webhook can find which orgs to clean up
+    // Insert org_members so SM-1c can verify CASCADE cleanup
     await pool.query(
       `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'member') ON CONFLICT DO NOTHING`,
       [smOrgId, smUserId],
     );
 
-    // Set up Clerk stub so removeOrgMember endpoint is registered
-    await request("POST", "/test/set-clerk-org-members", {
-      body: {
-        clerkOrgId: smClerkOrgId,
-        members: [
-          { userId: smAdminClerkId, role: "org:admin", email: smAdminEmail, firstName: "SM", lastName: "Admin", joinedAt: new Date().toISOString() },
-          { userId: smUserClerkId, role: "org:member", email: smUserEmail, firstName: "SM", lastName: "User", joinedAt: new Date().toISOString() },
-        ],
-      },
-    });
-
-    // SM-1: Fire user.deleted webhook and verify user is removed from Clerk org
+    // SM-1: Fire user.deleted webhook and verify DB cleanup
     {
       const smEventBody = { type: "user.deleted", data: { id: smUserClerkId } };
       const smSignR = await request("POST", "/test/sign-webhook-event", { body: { body: smEventBody } });
@@ -26037,20 +26187,6 @@ async function main(): Promise<void> {
       smMemberCheck[0].n === 0
         ? ok("SM-1c: org_members row removed after user.deleted")
         : fail("SM-1c: org_members row still exists");
-
-      // Clerk stub: check the DELETE /memberships/:userId was called
-      const smMembersR = await request("GET", "/v1/workspace/members", {
-        headers: {
-          "x-test-clerk-user-id": smAdminClerkId,
-          "x-test-clerk-org-id": smClerkOrgId,
-          "x-test-clerk-org-role": "org:admin",
-        },
-      });
-      const smMembersBody = smMembersR.body as { members?: Array<{ userId: string }> };
-      const smStillMember = (smMembersBody.members ?? []).some((m) => m.userId === smUserClerkId);
-      !smStillMember
-        ? ok("SM-1d: deleted user no longer in Clerk org members")
-        : fail("SM-1d: deleted user still appears as member");
     }
 
     // Cleanup

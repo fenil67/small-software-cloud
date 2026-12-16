@@ -20,6 +20,7 @@
 import dotenv from "dotenv";
 import { Pool } from "pg";
 import axios from "axios";
+import { listOrgMembersAll } from "../lib/clerkSync";
 
 dotenv.config();
 
@@ -72,10 +73,47 @@ async function main(): Promise<void> {
   console.log(`Found ${rows.length} kind='clerk' pending invitation(s)\n`);
 
   let converted = 0;
+  let skippedMember = 0;
 
   for (const row of rows) {
     const masked = maskEmail(row.email);
     const tag    = `  ${masked} wi_id=${row.id.slice(0, 8)}…`;
+
+    // Check whether this email is already a current member of the workspace.
+    // If so, the invitation is stale — mark it revoked and skip the email.
+    let isMember = false;
+    try {
+      const members = await listOrgMembersAll(row.clerk_org_id);
+      isMember = members.some((m) => m.email.toLowerCase() === row.email.toLowerCase());
+    } catch {
+      // On Clerk error, conservatively treat as not-a-member (convert anyway)
+    }
+
+    if (isMember) {
+      if (!APPLY) {
+        console.log(`${tag} → would skip (email is already a member)`);
+        skippedMember++;
+        continue;
+      }
+      // Best-effort: revoke the old Clerk ticket
+      if (row.clerk_invitation_id) {
+        try {
+          await revokeClerkInvitation(row.clerk_org_id, row.clerk_invitation_id);
+          console.log(`${tag} → Clerk ticket revoked (member skip)`);
+        } catch {
+          console.log(`${tag} → Clerk revoke failed (ignored)`);
+        }
+      }
+      await pool.query(
+        `UPDATE workspace_invitations
+         SET status = 'revoked', responded_at = now()
+         WHERE id = $1`,
+        [row.id],
+      );
+      console.log(`${tag} → skipped_member (already a workspace member; invitation revoked)`);
+      skippedMember++;
+      continue;
+    }
 
     if (!APPLY) {
       console.log(`${tag} → would convert to own-kind + queue email (dry run)`);
@@ -120,9 +158,9 @@ async function main(): Promise<void> {
   }
 
   if (APPLY) {
-    console.log(`\nSummary: found=${rows.length} converted=${converted}`);
+    console.log(`\nSummary: found=${rows.length} converted=${converted} skipped_member=${skippedMember}`);
   } else {
-    console.log(`\nSummary (dry run): found=${rows.length} would_convert=${rows.length}`);
+    console.log(`\nSummary (dry run): found=${rows.length} would_convert=${rows.length - skippedMember} skipped_member=${skippedMember}`);
     console.log("Rerun with --apply to convert and send emails.");
   }
 

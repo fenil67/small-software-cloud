@@ -1124,6 +1124,24 @@ app.post("/test/set-app-container-secrets", (req, res) => {
   res.json({ ok: true });
 });
 
+// ── Clerk write-call counter ──────────────────────────────────────────────────
+// Incremented by any write (POST/DELETE/PATCH) to /clerk-stub/* routes.
+// Tests that must never trigger a Clerk write can assert count === 0.
+let _clerkWriteCallCount = 0;
+app.use("/clerk-stub", (req, _res, next) => {
+  if (req.method === "DELETE" || req.method === "POST" || req.method === "PATCH") {
+    _clerkWriteCallCount++;
+  }
+  next();
+});
+app.get("/test/get-clerk-write-count", (_req, res) => {
+  res.json({ count: _clerkWriteCallCount });
+});
+app.post("/test/reset-clerk-write-count", (_req, res) => {
+  _clerkWriteCallCount = 0;
+  res.json({ ok: true });
+});
+
 // POST /test/set-clerk-membership { clerkOrgId, clerkUserId, isMember }
 // Controls what the fake /clerk-stub/organizations/:orgId/memberships endpoint returns.
 app.post("/test/set-clerk-membership", (req, res) => {
@@ -1631,15 +1649,40 @@ app.post("/test/set-clerk-email-user", (req, res) => {
 // (500 from ensureUser) rather than silently storing "".
 // The resource_not_found body matches Clerk's actual 404 format so checkOrgMembership
 // correctly treats the user as deleted (vs. treating it as an API error).
+// Per-user error overrides: POST /test/set-clerk-user-error { userId, httpStatus }
+// makes the stub return the specified HTTP status (e.g. 500) for that user.
+const _clerkUserErrors = new Map<string, number>(); // clerkUserId → httpStatus
 app.get("/clerk-stub/users/:id", (req, res) => {
-  const stub = _clerkUserStubs.get(req.params.id);
+  const userId = req.params.id;
+  const errorStatus = _clerkUserErrors.get(userId);
+  if (errorStatus !== undefined) {
+    res.status(errorStatus).json({ errors: [{ code: "api_error", message: "simulated clerk error" }] });
+    return;
+  }
+  const stub = _clerkUserStubs.get(userId);
   if (stub) {
     res.json(stub);
   } else {
     res.status(404).json({
-      errors: [{ code: "resource_not_found", message: `No stub registered for Clerk user ${req.params.id}` }],
+      errors: [{ code: "resource_not_found", message: `No stub registered for Clerk user ${userId}` }],
     });
   }
+});
+
+// POST /test/set-clerk-user-error { userId, httpStatus }
+// Makes GET /clerk-stub/users/:id return the given HTTP status for that user.
+// Pass httpStatus=0 to remove the override.
+app.post("/test/set-clerk-user-error", (req, res) => {
+  const { userId, httpStatus } = req.body as { userId?: string; httpStatus?: number };
+  if (!userId || httpStatus === undefined) {
+    res.status(400).json({ error: "userId and httpStatus required" }); return;
+  }
+  if (httpStatus === 0) {
+    _clerkUserErrors.delete(userId);
+  } else {
+    _clerkUserErrors.set(userId, httpStatus);
+  }
+  res.json({ ok: true });
 });
 
 // GET /clerk-stub/organizations/:id — fake Clerk GET /v1/organizations/:id
