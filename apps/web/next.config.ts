@@ -1,8 +1,71 @@
 import type { NextConfig } from "next";
 import { withSentryConfig } from "@sentry/nextjs/config";
+import { clerkHostFromKey } from "./lib/clerkCspHosts";
+
+// Derive the Clerk Frontend API host at build time from the publishable key.
+// Falls back to the *.clerk.accounts.dev wildcard when the key is absent or
+// undecodable (e.g. CI builds that don't expose the key to this step).
+const clerkInfo = clerkHostFromKey(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
+if (!clerkInfo) {
+  console.warn(
+    "[CSP] NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY missing or undecodable — " +
+    "using fallback Clerk CSP hosts (*.clerk.accounts.dev)",
+  );
+}
+
+function buildCsp(): string {
+  // Specific Clerk FAPI host (derived from the key).
+  // For pk_test_ (dev instances) we also keep the *.clerk.accounts.dev wildcard
+  // because dev instances may use multiple sub-domains for Clerk's own traffic.
+  // For pk_live_ (production) we use only the specific host.
+  // When the key is missing we fall back to the wildcard.
+  const specificHost = clerkInfo ? [`https://${clerkInfo.host}`] : [];
+  const devWildcard = !clerkInfo || clerkInfo.isDev ? ["https://*.clerk.accounts.dev"] : [];
+  const devWildcardWss = !clerkInfo || clerkInfo.isDev ? ["wss://*.clerk.accounts.dev"] : [];
+  const specificHostWss = clerkInfo ? [`wss://${clerkInfo.host}`] : [];
+
+  const scriptClerk = [...specificHost, ...devWildcard];
+  const connectClerk = [...specificHost, ...specificHostWss, ...devWildcard, ...devWildcardWss];
+  const frameClerk = [...specificHost, ...devWildcard];
+  const imgClerk = [...specificHost, ...devWildcard];
+
+  return [
+    "default-src 'self'",
+    `script-src 'self' https://js.clerk.dev ${scriptClerk.join(" ")} https://challenges.cloudflare.com 'unsafe-inline'`,
+    "style-src 'self' 'unsafe-inline'",
+    [
+      "connect-src 'self'",
+      "https://api.utir.dev",
+      "https://staging-api.utir.dev",
+      "https://api.clerk.com",
+      ...connectClerk,
+      "https://*.ingest.sentry.io",
+      "https://*.ingest.us.sentry.io",
+    ].join(" "),
+    `img-src 'self' data: https: ${imgClerk.join(" ")}`,
+    "font-src 'self'",
+    `frame-src https://accounts.clerk.com ${frameClerk.join(" ")} https://challenges.cloudflare.com`,
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+    "base-uri 'self'",
+    "worker-src 'self' blob:",
+  ].join("; ");
+}
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  poweredByHeader: false,
+  async headers() {
+    return [{
+      source: "/(.*)",
+      headers: [
+        { key: "X-Frame-Options", value: "DENY" },
+        { key: "X-Content-Type-Options", value: "nosniff" },
+        { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+        { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+        { key: "Content-Security-Policy-Report-Only", value: buildCsp() },
+      ],
+    }];
+  },
 };
 
 export default withSentryConfig(nextConfig, {

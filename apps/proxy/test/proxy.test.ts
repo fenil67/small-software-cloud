@@ -1853,3 +1853,35 @@ describe('WebSocket tunnel correctness', () => {
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. Security headers
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('security headers', () => {
+  it('SEC-1: GET /__ssc/login → security headers including CSP with nonce', async () => {
+    const res = await httpRequest({ url: `${proxyUrl}/__ssc/login?return=/&state=teststate` });
+    assert.equal(res.status, 200, 'login page should return 200');
+    assert.equal(res.headers['x-frame-options'], 'DENY', 'X-Frame-Options should be DENY');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff', 'X-Content-Type-Options should be nosniff');
+    assert.equal(res.headers['referrer-policy'], 'no-referrer', 'Referrer-Policy should be no-referrer');
+    const csp = res.headers['content-security-policy'];
+    assert.ok(typeof csp === 'string', 'Content-Security-Policy header should be present');
+    assert.ok((csp as string).includes('nonce-'), 'CSP should contain nonce-');
+    assert.ok((csp as string).includes("frame-ancestors 'none'"), 'CSP should include frame-ancestors none');
+  });
+
+  it('SEC-2: proxied customer app response does NOT have X-Frame-Options or X-Content-Type-Options added by proxy', async () => {
+    // Use the shared fakeApi/fakeApp/proxy — fakeApi defaults to allowed:true
+    const sid = await getSession('sec2-code');
+
+    const res = await httpRequest({
+      url: `${proxyUrl}/`,
+      headers: { Cookie: `__ssc_session=${sid}`, Accept: 'text/html' },
+    });
+    assert.equal(res.status, 200, 'proxied response should be 200');
+    // The proxy must NOT inject X-Frame-Options or X-Content-Type-Options into customer responses
+    assert.ok(!res.headers['x-frame-options'], 'proxy must not add X-Frame-Options to customer responses');
+    assert.ok(!res.headers['x-content-type-options'], 'proxy must not add X-Content-Type-Options to customer responses');
+  });
+});

@@ -496,6 +496,7 @@ const { activityAdminRouter, adminStatsRouter } = require("../src/routes/activit
 const { meRouter } = require("../src/routes/me") as typeof import("../src/routes/me");
 const { workspaceRouter } = require("../src/routes/workspace") as typeof import("../src/routes/workspace");
 const { _resetThrottleMapsForTest, _armInsertFailureForTest, _resetActivitySearchedThrottleForTest } = require("../src/lib/activityLog") as typeof import("../src/lib/activityLog");
+const { _resetApiKeyRateLimitForTest } = require("../src/lib/apiKeyRateLimit") as typeof import("../src/lib/apiKeyRateLimit");
 const { MemorySender, setEmailSender, disableEmailSender } = require("../src/lib/email/sender") as typeof import("../src/lib/email/sender");
 const { runEmailOutboxSender } = require("../src/lib/email/outbox") as typeof import("../src/lib/email/outbox");
 
@@ -2375,6 +2376,12 @@ app.post("/test/reset-ip-otp-map", (_req, res) => {
 // POST /test/reset-email-app-otp-map — clears in-memory per-email+app OTP rate limit
 app.post("/test/reset-email-app-otp-map", (_req, res) => {
   _resetEmailAppOtpMapForTest();
+  res.json({ ok: true });
+});
+
+// POST /test/reset-api-key-rate-limit — clears in-memory per-API-key rate limit windows
+app.post("/test/reset-api-key-rate-limit", (_req, res) => {
+  _resetApiKeyRateLimitForTest();
   res.json({ ok: true });
 });
 

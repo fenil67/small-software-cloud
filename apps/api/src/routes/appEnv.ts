@@ -135,7 +135,7 @@ async function resolveApp(req: Request, res: Response): Promise<AppCtx | null> {
   };
 }
 
-// ── GET / — list names (never values) ─────────────────────────────────────────
+// ── GET / — list names (never private values) ─────────────────────────────────
 
 appEnvRouter.get(
   "/",
@@ -144,13 +144,28 @@ appEnvRouter.get(
     const ctx = await resolveApp(req, res);
     if (!ctx) return;
 
+    // Determine whether the caller can see public_value:
+    // - Admins always can
+    // - API key callers (no userId or manage-scoped): only if in app_access
+    // - Clerk members: only if in app_access
+    let canSeePublicValue = ctx.isAdmin;
+    if (!canSeePublicValue && ctx.userId) {
+      const { rows: accRows } = await pool.query<{ x: number }>(
+        `SELECT 1 AS x FROM app_access WHERE app_id = $1 AND user_id = $2 LIMIT 1`,
+        [ctx.appId, ctx.userId],
+      );
+      canSeePublicValue = accRows.length > 0;
+    }
+
     const { rows } = await pool.query<{
       name: string;
       updated_at: string;
       updated_by_email: string | null;
+      public_value: string | null;
     }>(
       `SELECT e.name, e.updated_at,
-              u.email AS updated_by_email
+              u.email AS updated_by_email,
+              e.public_value
        FROM app_env_vars e
        LEFT JOIN users u ON u.id = e.updated_by
        WHERE e.app_id = $1
@@ -158,7 +173,13 @@ appEnvRouter.get(
       [ctx.appId],
     );
 
-    res.json(rows.map((r) => ({ ...r, is_public: isPublicName(r.name) })));
+    res.json(rows.map((r) => ({
+      name: r.name,
+      updated_at: r.updated_at,
+      updated_by_email: r.updated_by_email,
+      is_public: isPublicName(r.name),
+      ...(canSeePublicValue && r.public_value !== null ? { public_value: r.public_value } : {}),
+    })));
   }),
 );
 

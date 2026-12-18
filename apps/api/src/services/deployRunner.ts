@@ -597,9 +597,9 @@ export async function runFlyctlDeploy(
     flyArgs.push("--build-arg", `${name}=${value}`);
   }
   // Values that must be redacted from flyctl output lines (the value side of --build-arg).
-  // Only redact values ≥8 chars — short values like "true" or "1" are not secret and
-  // would cause false positives in unrelated log output.
-  const buildArgValues = buildArgs.map((a) => a.value).filter((v) => v.length >= 8);
+  // All non-empty values are redacted; short values use word-boundary matching to avoid
+  // replacing them inside unrelated words.
+  const buildArgValues = buildArgs.map((a) => a.value).filter((v) => v.length >= 1);
   // Stall check interval: fast in tests (SSC_TEST=1), 1 s in production.
   const stallCheckMs = process.env.SSC_TEST === "1" ? 50 : 1_000;
 
@@ -675,9 +675,14 @@ export async function runFlyctlDeploy(
         const lines = chunk.toString().split("\n").filter(Boolean);
         for (const line of lines) {
           let scrubbed = scrubSecrets(line);
-          // Redact build-arg values from flyctl output so they don't appear in SSE logs
+          // Redact build-arg values from flyctl output so they don't appear in SSE logs.
+          // Short values use word-boundary matching to avoid false positives in log text.
           for (const val of buildArgValues) {
-            scrubbed = scrubbed.split(val).join("[REDACTED]");
+            const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const pattern = val.length < 8
+              ? new RegExp(`(?<![\\w./-])${escaped}(?![\\w./-])`, 'g')
+              : new RegExp(escaped, 'g');
+            scrubbed = scrubbed.replace(pattern, '[REDACTED]');
           }
           outputLines.push(scrubbed);
           log(deploymentId, scrubbed);

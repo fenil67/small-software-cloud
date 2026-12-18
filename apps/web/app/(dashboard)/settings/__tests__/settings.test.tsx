@@ -1128,6 +1128,30 @@ describe("MembersSection", () => {
     });
   });
 
+  it("Remove button opens confirmation dialog before calling removeMember (M-remove-confirm: skip dialog → removeMember called without confirm → test fails)", async () => {
+    mockFetchWorkspaceMembers.mockResolvedValueOnce({ members, invitations: [] });
+    mockRemoveMember.mockResolvedValueOnce({});
+
+    render(<MembersSection isAdmin={true} />);
+    await waitFor(() => expect(screen.queryAllByRole("button", { name: /remove/i }).length).toBeGreaterThan(0));
+
+    // Click Remove — should open dialog, NOT call removeMember yet
+    fireEvent.click(screen.queryAllByRole("button", { name: /remove/i })[0]);
+    expect(mockRemoveMember).not.toHaveBeenCalled();
+
+    // Dialog should be visible with confirmation text
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeDefined());
+    expect(screen.getByText(/remove member/i)).toBeDefined();
+    // Dialog body mentions the member's email
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("bob@test.com");
+
+    // Cancel closes dialog without calling removeMember
+    fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(mockRemoveMember).not.toHaveBeenCalled();
+  });
+
   it("last_admin error shown when remove fails (M-admin-controls: guard removed → test fails)", async () => {
     mockFetchWorkspaceMembers.mockResolvedValueOnce({ members, invitations: [] });
     mockRemoveMember.mockResolvedValueOnce({ error: "last_admin" });
@@ -1139,7 +1163,14 @@ describe("MembersSection", () => {
 
     render(<MembersSection isAdmin={true} />);
     await waitFor(() => expect(screen.queryAllByRole("button", { name: /remove/i }).length).toBeGreaterThan(0));
+
+    // Click Remove to open dialog, then confirm
     fireEvent.click(screen.queryAllByRole("button", { name: /remove/i })[0]);
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeDefined());
+    // Click the confirm Remove button inside the dialog
+    const dialogRemoveBtns = screen.getAllByRole("button", { name: /remove/i });
+    const confirmBtn = dialogRemoveBtns.find((b) => b.closest("[role='dialog']"));
+    if (confirmBtn) fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toContain("last admin");

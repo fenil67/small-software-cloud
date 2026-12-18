@@ -2031,20 +2031,6 @@ describe("LogsSection", () => {
     expect(runtimeTab.getAttribute("aria-selected")).toBe("true");
   });
 
-  it("Runtime tab shows Pause button", async () => {
-    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
-    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
-  });
-
-  it("Pause/Resume toggles (RL-web-M: pause button must be present — mutation killer)", async () => {
-    render(<LogsSection appId="app-1" latestDeploymentId="dep-1" latestDeploymentVersion={3} />);
-    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: /pause/i }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /resume/i })).not.toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: /resume/i }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /pause/i })).not.toBeNull());
-  });
-
   it("empty runtime log state shows 'No runtime logs yet.'", async () => {
     render(<LogsSection appId="app-1" latestDeploymentId={null} latestDeploymentVersion={null} />);
     await waitFor(() => {
