@@ -74,7 +74,10 @@ async function renderAndLoad() {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("InvitationsClient — accept navigation", () => {
-  it("WI-INV-1: awaits setActive before navigating to /apps?org=<id>", async () => {
+  // WI-INV-1: Accept navigates directly to /apps?org=<id>; no setActive here
+  // (setActive is called by DashboardShell's ?org= handler on the destination
+  // page, avoiding ClerkProvider router.refresh() on /invitations).
+  it("WI-INV-1: accept navigates to /apps?org=<id> without calling setActive", async () => {
     await renderAndLoad();
 
     await act(async () => {
@@ -82,15 +85,13 @@ describe("InvitationsClient — accept navigation", () => {
     });
 
     await waitFor(() => expect(mockNavigateHard).toHaveBeenCalled());
-
-    // setActive must have been called before navigateHard
-    expect(callOrder).toEqual(["setActive", "navigate"]);
+    expect(mockSetActive).not.toHaveBeenCalled();
 
     const dest = mockNavigateHard.mock.calls[0][0] as string;
     expect(dest).toBe(`/apps?org=${encodeURIComponent(FAKE_INVITATION.orgId)}`);
   });
 
-  it("WI-INV-2: idempotent accept (orgId returned) → setActive then navigate", async () => {
+  it("WI-INV-2: idempotent accept (orgId returned) → navigates without setActive", async () => {
     mockAcceptInvitation.mockResolvedValue({ orgId: FAKE_INVITATION.orgId });
     await renderAndLoad();
 
@@ -98,18 +99,15 @@ describe("InvitationsClient — accept navigation", () => {
       fireEvent.click(screen.getByText("Accept"));
     });
 
-    await waitFor(() => expect(callOrder).toEqual(["setActive", "navigate"]));
+    await waitFor(() => expect(mockNavigateHard).toHaveBeenCalled());
+    expect(mockSetActive).not.toHaveBeenCalled();
     expect(mockNavigateHard).toHaveBeenCalledWith(
       `/apps?org=${encodeURIComponent(FAKE_INVITATION.orgId)}`,
     );
   });
 
-  it("WI-INV-3: setActive rejection still navigates (non-fatal)", async () => {
-    mockSetActive.mockImplementation(() => {
-      callOrder.push("setActive");
-      return Promise.reject(new Error("clerk error"));
-    });
-
+  it("WI-INV-3: accept with no orgId falls back to /apps", async () => {
+    mockAcceptInvitation.mockResolvedValue({ orgId: null });
     await renderAndLoad();
 
     await act(async () => {
@@ -117,8 +115,8 @@ describe("InvitationsClient — accept navigation", () => {
     });
 
     await waitFor(() => expect(mockNavigateHard).toHaveBeenCalled());
-    // setActive was attempted before navigate even though it threw
-    expect(callOrder).toEqual(["setActive", "navigate"]);
+    expect(mockNavigateHard).toHaveBeenCalledWith("/apps");
+    expect(mockSetActive).not.toHaveBeenCalled();
   });
 
   it("WI-INV-4: accept failure shows error, does not navigate or call setActive", async () => {

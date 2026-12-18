@@ -35,30 +35,13 @@ function dropOrgParam(): void {
   history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
 }
 
-type OrgMembershipUser = {
-  getOrganizationMemberships(params: {
-    pageSize: number;
-    initialPage: number;
-  }): Promise<{ data: { organization: { id: string } }[]; total_count: number }>;
-};
-
-async function isMemberOfPagedDS(u: OrgMembershipUser, orgId: string): Promise<boolean> {
-  const PAGE_SIZE = 50;
-  for (let page = 1; page <= 20; page++) {
-    const { data, total_count } = await u.getOrganizationMemberships({ pageSize: PAGE_SIZE, initialPage: page });
-    if (data.some((m) => m.organization.id === orgId)) return true;
-    if (data.length < PAGE_SIZE || page * PAGE_SIZE >= total_count) return false;
-  }
-  return false;
-}
-
 export function DashboardShell({ isAdmin, openAlertCount, pendingInvitationsCount, children }: DashboardShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const pathname = usePathname();
   const params = useSearchParams();
   const orgParam = params.get("org");
   const router = useRouter();
-  const { user, isLoaded } = useUser();
+  const { isLoaded } = useUser();
   const { setActive, session } = useClerk();
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   // Run-once guard: prevents the org-switch effect from firing again if
@@ -93,19 +76,11 @@ export function DashboardShell({ isAdmin, openAlertCount, pendingInvitationsCoun
       return;
     }
 
-    if (!user) {
-      dropOrgParam();
-      return;
-    }
-
-    const currentUser = user;
+    // Call setActive directly — Clerk rejects it if the user is not a member,
+    // so no separate membership pre-check is needed.  Skipping the client-side
+    // membership list query avoids propagation lag for newly-created memberships.
     void (async () => {
       try {
-        const isMember = await isMemberOfPagedDS(currentUser as OrgMembershipUser, orgParam);
-        if (!isMember) {
-          dropOrgParam();
-          return;
-        }
         dsSsSet(ssKey, "1");
         await setActive({ organization: orgParam });
         navigateHard("/apps");

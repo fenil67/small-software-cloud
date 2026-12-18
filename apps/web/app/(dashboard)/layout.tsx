@@ -7,7 +7,6 @@ import type { MeResponse } from "../../lib/api-types";
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { userId, orgId } = await auth();
   if (!userId) redirect("/sign-in");
-  if (!orgId) redirect("/onboarding");
 
   let isAdmin = false;
   let openAlertCount = 0;
@@ -19,6 +18,12 @@ export default async function DashboardLayout({ children }: { children: React.Re
     pendingInvitationsCount = me.pending_invitations_count ?? 0;
   } catch {
     // Non-fatal: treat as non-admin
+  }
+
+  if (!orgId) {
+    // Show pending invitations before forcing workspace creation.
+    if (pendingInvitationsCount > 0) redirect("/pending-invitations");
+    redirect("/onboarding");
   }
 
   return (

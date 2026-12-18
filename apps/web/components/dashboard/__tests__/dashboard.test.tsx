@@ -1662,15 +1662,11 @@ describe("DashboardLayout – sidebar fixed, main scrolls (Bug #5)", () => {
 // ═════════════════════════════════════════════════════════════════════════════
 
 describe("DashboardShell org-switch (Fix 2)", () => {
-  // DS1: ?org=org_bbb, member, active=org_aaa → setActive + navigateHard
-  it("DS1: member of target org, active org differs → setActive + navigateHard('/apps')", async () => {
+  // DS1: ?org=org_bbb, active=org_aaa → setActive + navigateHard (no membership pre-check)
+  it("DS1: target org differs from active → setActive called directly + navigateHard('/apps')", async () => {
     _mockSessionOrgId = "org_aaa";
-    const mockGetMemberships = vi.fn().mockResolvedValue({
-      data: [{ organization: { id: "org_bbb" } }],
-      total_count: 1,
-    });
     vi.mocked(useUser).mockReturnValueOnce({
-      user: { getOrganizationMemberships: mockGetMemberships },
+      user: null,
       isLoaded: true,
       isSignedIn: true,
     } as unknown as ReturnType<typeof useUser>);
@@ -1709,21 +1705,18 @@ describe("DashboardShell org-switch (Fix 2)", () => {
     expect(mockNavigateHard).not.toHaveBeenCalled();
   });
 
-  // DS3: ?org=org_bbb, not a member → dropOrgParam only, no setActive
-  it("DS3: not a member of target org → no setActive, no navigateHard", async () => {
+  // DS3: ?org=org_bbb, not a member → setActive called, throws → dropOrgParam only
+  it("DS3: setActive rejects (not a member) → no navigateHard", async () => {
     _mockSessionOrgId = "org_aaa";
-    const mockGetMemberships = vi.fn().mockResolvedValue({
-      data: [],
-      total_count: 0,
-    });
     vi.mocked(useUser).mockReturnValueOnce({
-      user: { getOrganizationMemberships: mockGetMemberships },
+      user: null,
       isLoaded: true,
       isSignedIn: true,
     } as unknown as ReturnType<typeof useUser>);
     vi.mocked(useSearchParams).mockReturnValueOnce({
       get: (k: string) => k === "org" ? "org_bbb" : null,
     } as ReturnType<typeof useSearchParams>);
+    mockSetActive.mockRejectedValueOnce(new Error("not_allowed_access"));
 
     render(
       <DashboardShell isAdmin={false} openAlertCount={0} pendingInvitationsCount={0}>
@@ -1731,8 +1724,7 @@ describe("DashboardShell org-switch (Fix 2)", () => {
       </DashboardShell>,
     );
 
-    await act(async () => { /* settle effects */ });
-    expect(mockSetActive).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockSetActive).toHaveBeenCalledWith({ organization: "org_bbb" }));
     expect(mockNavigateHard).not.toHaveBeenCalled();
   });
 
