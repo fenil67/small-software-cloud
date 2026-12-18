@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useTransition, useEffect } from "react";
-import { useClerk } from "@clerk/nextjs";
 import { fetchMyInvitations, acceptInvitation, declineInvitation } from "./actions";
 import type { WorkspaceOwnInvitation } from "../../../lib/api-types";
 import { navigateHard } from "../../../lib/navigate";
@@ -73,7 +72,6 @@ function roleLabel(role: string): string {
 // ── InvitationsClient ─────────────────────────────────────────────────────────
 
 export function InvitationsClient() {
-  const { setActive } = useClerk();
   const [invitations, setInvitations] = useState<WorkspaceOwnInvitation[] | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
@@ -109,17 +107,11 @@ export function InvitationsClient() {
       }
       // Remove from list
       setInvitations((prev) => prev?.filter((i) => i.id !== inv.id) ?? []);
-      // Await setActive so Clerk registers the new org before the page loads.
-      // If it throws (e.g. org not yet propagated), we still navigate — the
-      // ?org= param tells DashboardShell to retry the switch on render.
-      if (r.orgId) {
-        try {
-          await setActive({ organization: r.orgId });
-        } catch { /* non-fatal */ }
-        navigateHard(`/apps?org=${encodeURIComponent(r.orgId)}`);
-      } else {
-        navigateHard("/apps");
-      }
+      // Navigate to the accepted workspace.  DashboardShell's ?org= handler
+      // calls setActive there — avoiding the ClerkProvider router.refresh()
+      // that fires when setActive is called on the current page, which would
+      // briefly re-render /invitations with an empty list.
+      navigateHard(r.orgId ? `/apps?org=${encodeURIComponent(r.orgId)}` : "/apps");
     });
   }
 
