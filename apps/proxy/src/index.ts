@@ -157,19 +157,39 @@ const EXPIRED_VERIFY_CSRF_COOKIE =
   `__ssc_verify_csrf=; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; ` +
   `Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 
+/** Generate a cryptographically random nonce for use in CSP headers. */
+export function generateNonce(): string {
+  return randomBytes(16).toString('base64');
+}
+
 function proxyHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { 'X-SSC-Proxy': '1', ...extra };
 }
 
+/**
+ * Send an HTML response.
+ * When a nonce is provided the response includes security headers and a
+ * Content-Security-Policy that only allows styles/scripts with that nonce.
+ * The bare-HTML error pages (no <style>/<script>) do NOT need a nonce.
+ */
 function sendHtml(
   res: http.ServerResponse,
   status: number,
   body: string,
   extra: Record<string, string | string[]> = {},
+  nonce?: string,
 ): void {
-  const headers = proxyHeaders({
+  const baseHeaders: Record<string, string> = {
     'Content-Type': 'text/html; charset=utf-8',
-  });
+  };
+  if (nonce) {
+    baseHeaders['X-Frame-Options'] = 'DENY';
+    baseHeaders['X-Content-Type-Options'] = 'nosniff';
+    baseHeaders['Referrer-Policy'] = 'no-referrer';
+    baseHeaders['Content-Security-Policy'] =
+      `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none';`;
+  }
+  const headers = proxyHeaders(baseHeaders);
   res.writeHead(status, { ...headers, ...extra });
   res.end(body);
 }
@@ -242,6 +262,7 @@ function renderLoginPage(
   returnVal: string,
   stateVal: string,
   opts?: { noticeMsg?: string; email?: string },
+  nonce?: string,
 ): string {
   const eReturn = escHtml(returnVal);
   const eState = escHtml(stateVal);
@@ -251,6 +272,7 @@ function renderLoginPage(
     `&return=${encodeURIComponent(returnVal)}&state=${encodeURIComponent(stateVal)}`;
   const eUtirUrl = escHtml(utirUrl);
   const eEmail = opts?.email ? escHtml(opts.email) : '';
+  const nonceAttr = nonce ? ` nonce="${escHtml(nonce)}"` : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -258,7 +280,7 @@ function renderLoginPage(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Sign in to access this app</title>
-  <style>
+  <style${nonceAttr}>
     body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
     .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
     h1{font-size:18px;font-weight:600;margin:0 0 16px}
@@ -294,10 +316,12 @@ function renderVerifyPage(
   returnVal: string,
   csrfToken: string,
   opts?: { errorMsg?: string; successMsg?: string; countdownSecs?: number },
+  nonce?: string,
 ): string {
   const eEmail = escHtml(email);
   const eReturn = escHtml(returnVal);
   const eCsrf = escHtml(csrfToken);
+  const nonceAttr = nonce ? ` nonce="${escHtml(nonce)}"` : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -305,7 +329,7 @@ function renderVerifyPage(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Enter your sign-in code</title>
-  <style>
+  <style${nonceAttr}>
     body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
     .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
     h1{font-size:18px;font-weight:600;margin:0 0 8px}
@@ -341,7 +365,7 @@ function renderVerifyPage(
     <button type="submit" id="resend-btn" class="btn btn-outline">Send a new code</button>
   </form>
   <p id="resend-hint" class="msg-hint" style="display:none">Wait <span id="resend-countdown">30</span>s before requesting another code.</p>
-  ${(opts?.countdownSecs ?? 0) > 0 ? `<script>
+  ${(opts?.countdownSecs ?? 0) > 0 ? `<script${nonceAttr}>
 (function(){
   var secs=${opts!.countdownSecs!};
   var btn=document.getElementById('resend-btn');
@@ -364,16 +388,17 @@ function renderVerifyPage(
 }
 
 /** Render an error page with a try-again link. */
-function renderErrorPage(message: string, returnVal: string): string {
+function renderErrorPage(message: string, returnVal: string, nonce?: string): string {
   const eMessage = escHtml(message);
   const eReturn = escHtml(returnVal);
+  const nonceAttr = nonce ? ` nonce="${escHtml(nonce)}"` : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Error</title>
-  <style>
+  <style${nonceAttr}>
     body{margin:0;padding:40px 16px;background:#f5f5f5;font-family:system-ui,-apple-system,sans-serif;color:#111}
     .card{max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:32px}
     h1{font-size:18px;font-weight:600;margin:0 0 12px}
@@ -455,9 +480,10 @@ async function handleCallback(
       .replace(/=/g, '');
     const freshStateCookie =
       `__ssc_state=${freshState}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=1800`;
-    sendHtml(res, 200, renderLoginPage(returnPath, freshState, { noticeMsg }), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderLoginPage(returnPath, freshState, { noticeMsg }, nonce), {
       'Set-Cookie': [expireState, freshStateCookie],
-    });
+    }, nonce);
   };
 
   if (!code) {
@@ -495,17 +521,19 @@ async function handleCallback(
     );
 
     if (result.status !== 200) {
-      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+      const nonce = generateNonce();
+      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath, nonce), {
         'Set-Cookie': expireState,
-      });
+      }, nonce);
       return;
     }
 
     const body = result.body as { user_id?: string; email?: string };
     if (!body.user_id || !body.email) {
-      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+      const nonce = generateNonce();
+      sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath, nonce), {
         'Set-Cookie': expireState,
-      });
+      }, nonce);
       return;
     }
 
@@ -517,9 +545,10 @@ async function handleCallback(
     // Set both cookies: expire state, set session
     send302(res, returnPath, { 'Set-Cookie': [expireState, sessionCookie] });
   } catch {
-    sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderErrorPage('Could not complete sign-in. Please try again.', returnPath, nonce), {
       'Set-Cookie': expireState,
-    });
+    }, nonce);
   }
 }
 
@@ -548,7 +577,8 @@ function handleLoginGet(req: http.IncomingMessage, res: http.ServerResponse): vo
   const returnVal = safeReturnPath(params.get('return')) || '/';
   const stateVal = params.get('state') ?? '';
 
-  sendHtml(res, 200, renderLoginPage(returnVal, stateVal));
+  const nonce = generateNonce();
+  sendHtml(res, 200, renderLoginPage(returnVal, stateVal, undefined, nonce), {}, nonce);
 }
 
 /** POST /__ssc/login — validates CSRF state, calls API to request OTP, renders verify form. */
@@ -592,15 +622,17 @@ async function handleLoginPost(
       .replace(/=/g, '');
     const freshStateCookie =
       `__ssc_state=${freshState}; Path=/__ssc/; HttpOnly; Secure; SameSite=Lax; Max-Age=1800`;
+    const nonce = generateNonce();
     sendHtml(res, 200, renderLoginPage(returnVal, freshState, {
       noticeMsg: 'That page expired. Please enter your email again.',
       email,
-    }), { 'Set-Cookie': freshStateCookie });
+    }, nonce), { 'Set-Cookie': freshStateCookie }, nonce);
     return;
   }
 
   if (!email) {
-    sendHtml(res, 400, renderErrorPage('Please enter a valid email address.', returnVal));
+    const nonce = generateNonce();
+    sendHtml(res, 400, renderErrorPage('Please enter a valid email address.', returnVal, nonce), {}, nonce);
     return;
   }
 
@@ -623,25 +655,30 @@ async function handleLoginPost(
       const deniedCsrfCookie =
         `__ssc_verify_csrf=${deniedCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
       resendCooldownMap.set(email, Date.now());
-      sendHtml(res, 200, renderVerifyPage(email, returnVal, deniedCsrf, { countdownSecs: 30 }), {
+      const nonce = generateNonce();
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, deniedCsrf, { countdownSecs: 30 }, nonce), {
         'Set-Cookie': deniedCsrfCookie,
-      });
+      }, nonce);
       return;
     }
 
     if (result.status === 429) {
+      const nonce = generateNonce();
       sendHtml(res, 200, renderErrorPage(
         'Too many sign-in attempts. Please try again later.',
         returnVal,
-      ));
+        nonce,
+      ), {}, nonce);
       return;
     }
 
     if (result.status !== 200) {
+      const nonce = generateNonce();
       sendHtml(res, 200, renderErrorPage(
         'Could not send a sign-in code. Please try again.',
         returnVal,
-      ));
+        nonce,
+      ), {}, nonce);
       return;
     }
 
@@ -656,14 +693,17 @@ async function handleLoginPost(
       `__ssc_verify_csrf=${csrfToken}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
 
     resendCooldownMap.set(email, Date.now());
-    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfToken, { countdownSecs: 30 }), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfToken, { countdownSecs: 30 }, nonce), {
       'Set-Cookie': verifyCsrfCookie,
-    });
+    }, nonce);
   } catch {
+    const nonce = generateNonce();
     sendHtml(res, 200, renderErrorPage(
       'Could not send a sign-in code. Please try again.',
       returnVal,
-    ));
+      nonce,
+    ), {}, nonce);
   }
 }
 
@@ -697,9 +737,10 @@ async function handleVerifyPost(
   const cookies = parseCookies(req.headers.cookie);
   const csrfCookie = cookies.get('__ssc_verify_csrf') ?? '';
   if (!csrfBody || !csrfCookie) {
-    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
   const ca = Buffer.from(csrfBody);
@@ -709,16 +750,18 @@ async function handleVerifyPost(
   const cbPad = Buffer.concat([cb, Buffer.alloc(cLen - cb.length)]);
   const csrfOk = ca.length === cb.length && timingSafeEqual(caPad, cbPad);
   if (!csrfOk) {
-    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
 
   if (!email || !code) {
-    sendHtml(res, 400, renderErrorPage('Email and code are required.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 400, renderErrorPage('Email and code are required.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
 
@@ -731,10 +774,12 @@ async function handleVerifyPost(
     );
 
     if (result.status === 429) {
+      const nonce = generateNonce();
       sendHtml(res, 200, renderErrorPage(
         'Too many attempts. Request a new code.',
         returnVal,
-      ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
+        nonce,
+      ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE }, nonce);
       return;
     }
 
@@ -762,9 +807,10 @@ async function handleVerifyPost(
           : 'Wrong code, try again.';
       }
 
-      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, { errorMsg }), {
+      const nonce = generateNonce();
+      sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, { errorMsg }, nonce), {
         'Set-Cookie': newCsrfCookie,
-      });
+      }, nonce);
       return;
     }
 
@@ -778,10 +824,12 @@ async function handleVerifyPost(
       'Set-Cookie': [EXPIRED_VERIFY_CSRF_COOKIE, sessionCookie],
     });
   } catch {
+    const nonce = generateNonce();
     sendHtml(res, 200, renderErrorPage(
       'Could not verify your code. Please try again.',
       returnVal,
-    ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE });
+      nonce,
+    ), { 'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE }, nonce);
   }
 }
 
@@ -807,9 +855,10 @@ async function handleResendPost(
   const cookies = parseCookies(req.headers.cookie);
   const csrfCookie = cookies.get('__ssc_verify_csrf') ?? '';
   if (!csrfBody || !csrfCookie) {
-    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
   const ca = Buffer.from(csrfBody);
@@ -819,16 +868,18 @@ async function handleResendPost(
   const cbPad = Buffer.concat([cb, Buffer.alloc(cLen - cb.length)]);
   const csrfOk = ca.length === cb.length && timingSafeEqual(caPad, cbPad);
   if (!csrfOk) {
-    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 200, renderErrorPage('Your session expired. Please request a new code.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
 
   if (!email) {
-    sendHtml(res, 400, renderErrorPage('Email is required.', returnVal), {
+    const nonce = generateNonce();
+    sendHtml(res, 400, renderErrorPage('Email is required.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
-    });
+    }, nonce);
     return;
   }
 
@@ -837,9 +888,10 @@ async function handleResendPost(
   const msSinceLast = Date.now() - lastSent;
   if (msSinceLast < RESEND_COOLDOWN_MS) {
     // Too soon — re-render verify page with wait message, keep existing CSRF
+    const nonce = generateNonce();
     sendHtml(res, 200, renderVerifyPage(email, returnVal, csrfBody, {
       errorMsg: 'Please wait a few seconds before requesting another code.',
-    }));
+    }, nonce), {}, nonce);
     return;
   }
 
@@ -861,16 +913,18 @@ async function handleResendPost(
       `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
 
     if (result.status === 429) {
+      const nonce = generateNonce();
       sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
         errorMsg: 'Too many sign-in attempts. Please try again later.',
-      }), { 'Set-Cookie': newCsrfCookie });
+      }, nonce), { 'Set-Cookie': newCsrfCookie }, nonce);
       return;
     }
 
     if (result.status !== 200 && result.status !== 403) {
+      const nonce = generateNonce();
       sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
         errorMsg: 'Could not send a sign-in code. Please try again.',
-      }), { 'Set-Cookie': newCsrfCookie });
+      }, nonce), { 'Set-Cookie': newCsrfCookie }, nonce);
       return;
     }
 
@@ -878,10 +932,11 @@ async function handleResendPost(
     // Set cooldown timestamp before rendering.
     resendCooldownMap.set(email, Date.now());
 
+    const nonce = generateNonce();
     sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
       successMsg: 'If invited, we sent a new code.',
       countdownSecs: 30,
-    }), { 'Set-Cookie': newCsrfCookie });
+    }, nonce), { 'Set-Cookie': newCsrfCookie }, nonce);
   } catch {
     const newCsrf = randomBytes(16)
       .toString('base64')
@@ -890,9 +945,10 @@ async function handleResendPost(
       .replace(/=/g, '');
     const newCsrfCookie =
       `__ssc_verify_csrf=${newCsrf}; Path=/__ssc/; HttpOnly; Secure; SameSite=Strict; Max-Age=900`;
+    const nonce = generateNonce();
     sendHtml(res, 200, renderVerifyPage(email, returnVal, newCsrf, {
       errorMsg: 'Could not send a sign-in code. Please try again.',
-    }), { 'Set-Cookie': newCsrfCookie });
+    }, nonce), { 'Set-Cookie': newCsrfCookie }, nonce);
   }
 }
 

@@ -78,14 +78,12 @@ export function LogsSection({ appId, latestDeploymentId, latestDeploymentVersion
 
 // ─── Runtime tab ──────────────────────────────────────────────────────────────
 
-type StreamStatus = "live" | "paused" | "reconnecting" | "idle";
+type StreamStatus = "live" | "reconnecting" | "idle";
 
 function RuntimeLogsTab({ appId }: { appId: string }) {
   const { getToken } = useAuth();
   const [lines, setLines] = useState<RuntimeLogEntry[]>([]);
   const [status, setStatus] = useState<StreamStatus>("idle");
-  const [paused, setPaused] = useState(false);
-  const [pendingCount, setPendingCount] = useState(0);
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
@@ -98,8 +96,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   const atBottomRef = useRef<boolean>(true);
   // These refs are only accessed in callbacks/effects, never during render
   const highWaterRef = useRef<string | null>(null);
-  const pausedRef = useRef(false);
-  const pendingRef = useRef<RuntimeLogEntry[]>([]);
   const connectRef = useRef<(() => Promise<void>) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const backoffMsRef = useRef(1_000);
@@ -110,11 +106,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
   // Sync showPlatform to ref so connect() always reads latest value
   useEffect(() => {
     showPlatformRef.current = showPlatform;
-  });
-
-  // Sync paused state to ref (effect runs after render, not during)
-  useEffect(() => {
-    pausedRef.current = paused;
   });
 
   function scheduleReconnect(): void {
@@ -196,20 +187,15 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
               if (highWaterRef.current === null || entryId > parseInt(highWaterRef.current, 10)) {
                 highWaterRef.current = entry.id;
               }
-              if (pausedRef.current) {
-                pendingRef.current.push(entry);
-                setPendingCount((n) => n + 1);
-              } else {
-                setLines((prev) => {
-                  const next = [...prev, entry].sort((a, b) => {
-                    const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
-                    return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
-                  });
-                  return next.length > 2000 ? next.slice(next.length - 2000) : next;
+              setLines((prev) => {
+                const next = [...prev, entry].sort((a, b) => {
+                  const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+                  return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
                 });
-                if (!atBottomRef.current) {
-                  setNewLinesCount((c) => c + 1);
-                }
+                return next.length > 2000 ? next.slice(next.length - 2000) : next;
+              });
+              if (!atBottomRef.current) {
+                setNewLinesCount((c) => c + 1);
               }
             } catch { /* ignore malformed */ }
           } else if (eventName === "done") {
@@ -276,13 +262,12 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
 
   // Instant scroll to bottom when lines arrive — only when already at bottom; never smooth
   useEffect(() => {
-    if (paused) return;
     const el = containerRef.current;
     if (!el) return;
     if (atBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [lines, paused]);
+  }, [lines]);
 
   function handleScroll(): void {
     const el = containerRef.current;
@@ -297,24 +282,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
     if (el) el.scrollTop = el.scrollHeight;
     atBottomRef.current = true;
     setNewLinesCount(0);
-  }
-
-  function handlePauseResume() {
-    if (paused) {
-      const pending = pendingRef.current;
-      pendingRef.current = [];
-      setPendingCount(0);
-      setLines((prev) => {
-        const next = [...prev, ...pending].sort((a, b) => {
-          const td = new Date(a.ts).getTime() - new Date(b.ts).getTime();
-          return td !== 0 ? td : parseInt(a.id, 10) - parseInt(b.id, 10);
-        });
-        return next.length > 2000 ? next.slice(next.length - 2000) : next;
-      });
-      setPaused(false);
-    } else {
-      setPaused(true);
-    }
   }
 
   async function handleLoadOlder() {
@@ -430,22 +397,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         >
           Fly events
         </button>
-        <button
-          type="button"
-          onClick={handlePauseResume}
-          style={{
-            height: "26px",
-            padding: "0 10px",
-            borderRadius: "6px",
-            border: "1px solid var(--line-strong)",
-            background: "transparent",
-            color: "var(--fg-2)",
-            fontSize: "12px",
-            cursor: "pointer",
-          }}
-        >
-          {paused ? `Resume${pendingCount > 0 ? ` (${pendingCount})` : ""}` : "Pause"}
-        </button>
       </div>
 
       {/* Log output */}
@@ -473,7 +424,7 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
         {lines.length === 0 && status !== "reconnecting" && status !== "idle" && (
           <p style={{ margin: 0, color: "var(--fg-3)" }}>No runtime logs yet.</p>
         )}
-        {newLinesCount > 0 && !paused && (
+        {newLinesCount > 0 && (
           <div style={{ position: "sticky", top: 0, display: "flex", justifyContent: "center", pointerEvents: "none", zIndex: 1 }}>
             <button
               type="button"

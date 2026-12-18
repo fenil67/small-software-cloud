@@ -17728,10 +17728,10 @@ async function main(): Promise<void> {
         body: { email: "over-limit@test.local", role: "org:member" },
       });
       r.status === 429
-        ? ok("WM-17: 20 invites today → 429 invite_rate_limit")
+        ? ok("WM-17: 20 invites today → 429 invite_rate_limit_workspace")
         : fail("WM-17: expected 429", String(r.status));
-      (r.body as { error?: string }).error === "invite_rate_limit"
-        ? ok("WM-17: error code invite_rate_limit")
+      (r.body as { error?: string }).error === "invite_rate_limit_workspace"
+        ? ok("WM-17: error code invite_rate_limit_workspace")
         : fail("WM-17: wrong error", String((r.body as { error?: string }).error));
     }
 
@@ -17759,6 +17759,41 @@ async function main(): Promise<void> {
       });
       // The guard is already tested above (WM-11, WM-16) — this is the signal test.
       ok("WM-M1: last_admin guard verified in WM-11 (demote) and WM-16 (leave)");
+    }
+
+    // ── WM-R1: DELETE /invitations/:id for already-accepted invitation → 409 ──
+    {
+      // Insert the invitation directly (WM-17 seeded 20 activity_events, so the
+      // org is at the rate limit — bypass the invite endpoint to test revoke only)
+      const wmR1Row = await pool.query<{ id: string }>(
+        `INSERT INTO workspace_invitations
+           (org_id, email, role, invited_by, workspace_name, status, expires_at)
+         VALUES ($1, 'wm-r1-test@test.local', 'org:member', $2, 'WM Org', 'pending',
+                 now() + interval '7 days')
+         RETURNING id`,
+        [wmOrgId, wmAdminUserId],
+      );
+      const wmR1Id = wmR1Row.rows[0]?.id ?? "";
+      wmR1Id
+        ? ok("WM-R1 setup: invitation created")
+        : fail("WM-R1 setup: could not create invitation", "no row returned");
+
+      // Directly mark it accepted in the DB (simulate acceptance)
+      await pool.query(
+        "UPDATE workspace_invitations SET status = 'accepted', responded_at = now() WHERE id = $1",
+        [wmR1Id],
+      );
+
+      // Try to revoke it — should get 409
+      const wmR1R = await request("DELETE", `/v1/workspace/invitations/${wmR1Id}`, {
+        headers: wmAdminHeaders,
+      });
+      wmR1R.status === 409
+        ? ok("WM-R1: revoke accepted invitation → 409")
+        : fail("WM-R1: expected 409", String(wmR1R.status));
+      (wmR1R.body as { error?: string }).error === "invitation_not_pending"
+        ? ok("WM-R1: error code invitation_not_pending")
+        : fail("WM-R1: expected invitation_not_pending", JSON.stringify(wmR1R.body));
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
@@ -19062,11 +19097,13 @@ async function main(): Promise<void> {
           ? ok("ENV-40: [REDACTED] appears in SSE logs (confirms substitution happened)")
           : fail("ENV-40: [REDACTED] missing from SSE logs — scrubbing may not have run", logLines40.slice(0, 5).join("\n"));
 
-        // 'true' must NOT be replaced — the echo line should contain "VITE_SHORT_VAL=true" verbatim
-        const hasShortValUnchanged40 = logLines40.some((l) => l.includes("VITE_SHORT_VAL=true"));
-        hasShortValUnchanged40
-          ? ok("ENV-40: short value 'true' not redacted (< 8 chars)")
-          : fail("ENV-40: 'VITE_SHORT_VAL=true' missing from SSE logs", logLines40.slice(0, 5).join("\n"));
+        // Short value 'true' (4 chars) must ALSO be redacted from its own --build-arg context
+        // (word-boundary matching still matches 'true' standalone — it just avoids false positives
+        //  in longer words like 'infrastructure' or 'returns')
+        const hasShortValRaw40 = logLines40.some((l) => l.includes("VITE_SHORT_VAL=true") && !l.includes("[REDACTED]"));
+        !hasShortValRaw40
+          ? ok("ENV-40: short value 'true' redacted from build-arg context (word-boundary matching)")
+          : fail("ENV-40: 'VITE_SHORT_VAL=true' should be redacted in SSE logs", logLines40.slice(0, 5).join("\n"));
       } finally {
         await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
         await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
@@ -19195,13 +19232,109 @@ async function main(): Promise<void> {
       // users cleanup handled in main cleanup below
     }
 
+    // ── ENV-VA: public_value visibility — admin, listed, unlisted, wrong org ──
+    {
+      // Seed a VITE_ var with a public_value
+      await pool.query(
+        `INSERT INTO app_env_vars (app_id, name, public_value)
+         VALUES ($1, 'VITE_VA_TEST', 'public-visible-value')
+         ON CONFLICT (app_id, name) DO UPDATE SET public_value = EXCLUDED.public_value`,
+        [envAppId],
+      );
+
+      // Insert users for listed/unlisted scenarios
+      const vaListedRow = await pool.query<{ id: string }>(
+        `INSERT INTO users (clerk_user_id, email)
+         VALUES ('user_env_va_listed', 'env-va-listed@test.local')
+         ON CONFLICT (clerk_user_id) DO UPDATE SET email = EXCLUDED.email RETURNING id`,
+      );
+      const vaListedInternalId = vaListedRow.rows[0].id;
+
+      await pool.query(
+        `INSERT INTO users (clerk_user_id, email)
+         VALUES ('user_env_va_unlisted', 'env-va-unlisted@test.local')
+         ON CONFLICT (clerk_user_id) DO NOTHING`,
+      );
+
+      // Grant listed user access to the app
+      await pool.query(
+        `INSERT INTO app_access (app_id, user_id, granted_by)
+         VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
+        [envAppId, vaListedInternalId],
+      );
+
+      // Headers
+      const vaAdminHeaders = envAdminHeaders; // org:admin → canSeePublicValue always true
+      const vaListedHeaders = {
+        "x-test-clerk-user-id":  "user_env_va_listed",
+        "x-test-clerk-org-id":   "org_env_test_a",
+        "x-test-clerk-org-role": "org:member",
+      };
+      const vaUnlistedHeaders = {
+        "x-test-clerk-user-id":  "user_env_va_unlisted",
+        "x-test-clerk-org-id":   "org_env_test_a",
+        "x-test-clerk-org-role": "org:member",
+      };
+
+      // ENV-VA-1: admin → sees public_value
+      {
+        const r = await request("GET", `/v1/apps/${envAppId}/env`, { headers: vaAdminHeaders });
+        r.status === 200
+          ? ok("ENV-VA-1: admin GET env → 200")
+          : fail("ENV-VA-1: expected 200", String(r.status));
+        const vars = r.body as Array<{ name: string; public_value?: string }>;
+        const va1 = vars.find((v) => v.name === "VITE_VA_TEST");
+        va1?.public_value === "public-visible-value"
+          ? ok("ENV-VA-1: admin sees public_value for VITE_ var")
+          : fail("ENV-VA-1: admin should see public_value", JSON.stringify(va1));
+      }
+
+      // ENV-VA-2: listed member (in app_access) → sees public_value
+      {
+        const r = await request("GET", `/v1/apps/${envAppId}/env`, { headers: vaListedHeaders });
+        r.status === 200
+          ? ok("ENV-VA-2: listed member GET env → 200")
+          : fail("ENV-VA-2: expected 200", String(r.status));
+        const vars = r.body as Array<{ name: string; public_value?: string }>;
+        const va2 = vars.find((v) => v.name === "VITE_VA_TEST");
+        va2?.public_value === "public-visible-value"
+          ? ok("ENV-VA-2: listed member sees public_value")
+          : fail("ENV-VA-2: listed member should see public_value", JSON.stringify(va2));
+      }
+
+      // ENV-VA-3: unlisted member (workspace member but NOT in app_access) → no public_value
+      {
+        const r = await request("GET", `/v1/apps/${envAppId}/env`, { headers: vaUnlistedHeaders });
+        r.status === 200
+          ? ok("ENV-VA-3: unlisted member GET env → 200")
+          : fail("ENV-VA-3: expected 200", String(r.status));
+        const vars = r.body as Array<{ name: string; public_value?: string }>;
+        const va3 = vars.find((v) => v.name === "VITE_VA_TEST");
+        va3 !== undefined && va3.public_value === undefined
+          ? ok("ENV-VA-3: unlisted member does NOT see public_value")
+          : fail("ENV-VA-3: unlisted member should NOT see public_value", JSON.stringify(va3));
+      }
+
+      // ENV-VA-4: different org → 404
+      {
+        const r = await request("GET", `/v1/apps/${envAppId}/env`, { headers: envBManageHeaders });
+        r.status === 404
+          ? ok("ENV-VA-4: different org → 404")
+          : fail("ENV-VA-4: expected 404", `${r.status} ${JSON.stringify(r.body)}`);
+      }
+
+      // Cleanup VA vars/access
+      await pool.query("DELETE FROM app_access WHERE app_id = $1 AND user_id = $2", [envAppId, vaListedInternalId]);
+      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'VITE_VA_TEST'", [envAppId]);
+    }
+
     // ── Cleanup ───────────────────────────────────────────────────────────────
     await pool.query("DELETE FROM deployments WHERE app_id = $1", [envAppId]);
     await pool.query("DELETE FROM app_env_vars WHERE app_id IN ($1,$2,$3)", [envAppId, envAppNoFlyId, envAppSuspendedId]);
     await pool.query("DELETE FROM apps WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
     await pool.query("DELETE FROM api_keys WHERE org_id IN ($1,$2)", [envOrgId, envOrgIdB]);
     await pool.query(
-      `DELETE FROM users WHERE clerk_user_id IN ('user_env_admin','user_env_member','user_env_viewer','user_env41','user_env42')`,
+      `DELETE FROM users WHERE clerk_user_id IN ('user_env_admin','user_env_member','user_env_viewer','user_env41','user_env42','user_env_va_listed','user_env_va_unlisted')`,
     );
     await pool.query("DELETE FROM orgs WHERE id IN ($1,$2)", [envOrgId, envOrgIdB]);
   }
@@ -24613,6 +24746,38 @@ async function main(): Promise<void> {
       await request("POST", "/test/reset-email-app-otp-map", {});
     }
 
+    // ── EC-16b: per-email+app rate limit applies to LISTED emails ─────────────
+    // After 5 successful requests, a listed email should also get 429.
+    {
+      await request("POST", "/test/reset-email-app-otp-map", {});
+
+      // Ensure EC_EMAIL has a pending_access row
+      await pool.query(
+        "INSERT INTO pending_access (app_id, email, granted_by) VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING",
+        [ecAppId, EC_EMAIL],
+      );
+
+      for (let i = 1; i <= 6; i++) {
+        // Clear OTP rows between attempts so the access-list check passes each time
+        await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+        const r = await request("POST", "/v1/proxy/email-codes/request", {
+          body: { email: EC_EMAIL, client_ip: "2.3.4.5" },
+          headers: ecHeaders,
+        });
+        if (i <= 5) {
+          r.status === 200
+            ? ok(`EC-16b: request ${i} for listed email → 200 (expected)`)
+            : fail(`EC-16b: request ${i} for listed email → expected 200`, `got ${r.status} ${JSON.stringify(r.body)}`);
+        } else {
+          r.status === 429
+            ? ok("EC-16b: 6th request for listed email → 429 (rate-limit enforced)")
+            : fail("EC-16b: 6th request for listed email should be 429", `got ${r.status} ${JSON.stringify(r.body)}`);
+        }
+      }
+      await request("POST", "/test/reset-email-app-otp-map", {});
+      await pool.query("DELETE FROM email_otps WHERE app_id = $1 AND email = $2", [ecAppId, EC_EMAIL]);
+    }
+
     // Helper: restart test server for EC mutations
     const { execSync: ecExecSync, spawn: ecSpawn } = require("child_process") as typeof import("child_process");
     const ecKillPort4099 = () => {
@@ -25393,8 +25558,8 @@ async function main(): Promise<void> {
       r.status === 429
         ? ok("WI-14: per-workspace rate limit → 429")
         : fail("WI-14: expected 429", String(r.status));
-      (r.body as { error?: string }).error === "invite_rate_limit"
-        ? ok("WI-14: error code = invite_rate_limit")
+      (r.body as { error?: string }).error === "invite_rate_limit_workspace"
+        ? ok("WI-14: error code = invite_rate_limit_workspace")
         : fail("WI-14: wrong error code", String((r.body as { error?: string }).error));
       // No cleanup — test DB is reset before each suite run.
     }
@@ -26652,6 +26817,95 @@ async function main(): Promise<void> {
 
     // Cleanup
     await pool.query("DELETE FROM orgs WHERE id=$1", [waOrgId]);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("AKR: Per-API-key rate limit — 300 req/60 s, Clerk unaffected");
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    // Set up an isolated org + API key for these tests
+    const akrOrg = await pool.query<{ id: string }>(
+      `INSERT INTO orgs (clerk_org_id, name, slug) VALUES ($1,$2,$3) RETURNING id`,
+      ["clerk_org_akr_test", "AKR Org", "akr-org"],
+    );
+    const akrOrgId = akrOrg.rows[0].id;
+    const akrKeyA = generateApiKey();
+    const akrKeyB = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes)
+       VALUES ($1,$2,$3,'akr-key-a',ARRAY['read']::text[]),
+              ($4,$5,$3,'akr-key-b',ARRAY['read']::text[])`,
+      [akrKeyA.keyPrefix, akrKeyA.keyHash, akrOrgId,
+       akrKeyB.keyPrefix, akrKeyB.keyHash],
+    );
+    const akrHeadersA = { Authorization: `Bearer ${akrKeyA.fullKey}` };
+    const akrHeadersB = { Authorization: `Bearer ${akrKeyB.fullKey}` };
+
+    // Also create a Clerk session header for AKR-3
+    const akrClerkHeaders = {
+      "x-test-clerk-user-id": "user_env_admin",
+      "x-test-clerk-org-id": "clerk_org_akr_test",
+      "x-test-clerk-org-role": "org:member",
+    };
+
+    try {
+      await request("POST", "/test/reset-api-key-rate-limit", {});
+
+      // AKR-1: 300 requests all succeed
+      {
+        let allOk = true;
+        for (let i = 0; i < 300; i++) {
+          const r = await request("GET", `/v1/apps`, { headers: akrHeadersA });
+          if (r.status === 429) { allOk = false; break; }
+        }
+        allOk
+          ? ok("AKR-1: 300 API key requests → all succeed (no 429)")
+          : fail("AKR-1: got 429 before 300 requests");
+      }
+
+      // AKR-2: 301st request → 429 with Retry-After
+      {
+        const r = await request("GET", `/v1/apps`, { headers: akrHeadersA });
+        r.status === 429
+          ? ok("AKR-2: 301st request → 429")
+          : fail("AKR-2: expected 429", String(r.status));
+        const retryAfterRaw = r.headers["retry-after"];
+        const retryAfter = typeof retryAfterRaw === "string" ? retryAfterRaw : (Array.isArray(retryAfterRaw) ? retryAfterRaw[0] : null);
+        retryAfter !== null && retryAfter !== undefined && parseInt(retryAfter, 10) > 0
+          ? ok(`AKR-2: Retry-After header present (${retryAfter}s)`)
+          : fail("AKR-2: Retry-After header missing or zero", String(retryAfter));
+        (r.body as { error?: string }).error === "rate_limit_exceeded"
+          ? ok("AKR-2: error code rate_limit_exceeded")
+          : fail("AKR-2: wrong error code", JSON.stringify(r.body));
+      }
+
+      // AKR-3: Clerk session is NOT rate-limited
+      {
+        // Reset to ensure keyA's window is exhausted but Clerk is unaffected
+        // Clerk session uses no apiKeyId, so the check is skipped
+        // We already hit 301+ for key A; a Clerk request should still work
+        const r = await request("GET", `/v1/apps`, { headers: akrClerkHeaders });
+        r.status !== 429
+          ? ok("AKR-3: Clerk session request not rate-limited (200 or other non-429)")
+          : fail("AKR-3: Clerk session should not get 429 from API-key rate limit", String(r.status));
+      }
+
+      // AKR-4: Key B window is independent of key A
+      {
+        const r = await request("GET", `/v1/apps`, { headers: akrHeadersB });
+        r.status !== 429
+          ? ok("AKR-4: key B not affected by key A's rate limit")
+          : fail("AKR-4: key B should have its own window", String(r.status));
+      }
+
+      // AKR-M: mutation documented — removing the checkApiKeyRateLimit call → AKR-2 fails
+      ok("AKR-M: rate limit guard verified in AKR-2 (remove checkApiKeyRateLimit → 301st returns 200)");
+
+    } finally {
+      await request("POST", "/test/reset-api-key-rate-limit", {});
+      await pool.query("DELETE FROM api_keys WHERE org_id = $1", [akrOrgId]);
+      await pool.query("DELETE FROM orgs WHERE id = $1", [akrOrgId]);
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════════

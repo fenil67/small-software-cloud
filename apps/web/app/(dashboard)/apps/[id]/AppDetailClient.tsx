@@ -40,7 +40,7 @@ export function AppDetailClient({ appId, appName, appUrl, accessList, isAdmin, s
       <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
         {accessList.length === 0 && (
           <li style={{ fontSize: "13px", color: "var(--fg-3)" }}>
-            Only org members can open this app.
+            Nobody has been granted access yet.
           </li>
         )}
         {accessList.map((entry) => (

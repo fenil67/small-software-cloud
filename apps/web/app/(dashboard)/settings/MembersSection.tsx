@@ -104,7 +104,8 @@ function InviteDialog({ onClose, onInvited }: InviteDialogProps) {
       const r = await inviteMember(email.trim().toLowerCase(), role);
       if (r.error) {
         if (r.error === "already_member") setError("That person is already a member.");
-        else if (r.error === "invite_rate_limit") setError("Invite limit reached. Try again tomorrow.");
+        else if (r.error === "invite_rate_limit_workspace") setError("This workspace has reached its daily invite limit (20 per day). Try again tomorrow.");
+        else if (r.error === "invite_rate_limit_inviter") setError("You've reached the daily invite limit (10 per day). Try again tomorrow.");
         else if (r.error === "invalid_email") setError("Please enter a valid email address.");
         else setError("Could not send invitation. Please try again.");
         return;
@@ -201,6 +202,64 @@ function InviteDialog({ onClose, onInvited }: InviteDialogProps) {
   );
 }
 
+// ── Remove member confirmation dialog ────────────────────────────────────────
+
+interface RemoveMemberDialogProps {
+  memberName: string;
+  memberEmail: string;
+  onConfirm: () => void;
+  onClose: () => void;
+  removing: boolean;
+}
+
+function RemoveMemberDialog({ memberName, memberEmail, onConfirm, onClose, removing }: RemoveMemberDialogProps) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="remove-member-dialog-title"
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 50,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "rgba(0,0,0,0.5)",
+      }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div
+        style={{
+          width: "min(400px, calc(100vw - 32px))",
+          borderRadius: "14px",
+          background: "var(--bg)",
+          border: "1px solid var(--line)",
+          padding: "24px",
+          display: "flex",
+          flexDirection: "column",
+          gap: "16px",
+        }}
+      >
+        <h3 id="remove-member-dialog-title" style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>
+          Remove member
+        </h3>
+        <p style={{ margin: 0, fontSize: "13px", color: "var(--fg-2)" }}>
+          Remove <strong>{memberName}</strong> ({memberEmail}) from this workspace? They will lose access to all shared apps.
+        </p>
+        <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+          <button type="button" onClick={onClose} disabled={removing} style={btnSmall("default")}>
+            Cancel
+          </button>
+          <button type="button" onClick={onConfirm} disabled={removing} style={btnSmall("danger")}>
+            {removing ? "Removing…" : "Remove"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 
 interface Props {
@@ -215,6 +274,7 @@ export function MembersSection({ isAdmin }: Props) {
   const [actionError, setActionError] = useState<string | undefined>();
   const [leaving, startLeaveTransition] = useTransition();
   const [mutating, startMutateTransition] = useTransition();
+  const [removePending, setRemovePending] = useState<{ clerkUserId: string; name: string; email: string } | null>(null);
 
   async function load() {
     setFetchError(undefined);
@@ -234,8 +294,15 @@ export function MembersSection({ isAdmin }: Props) {
     void load();
   }
 
-  function handleRemoveMember(clerkUserId: string) {
+  function handleRemoveMember(clerkUserId: string, name: string, email: string) {
     setActionError(undefined);
+    setRemovePending({ clerkUserId, name, email });
+  }
+
+  function handleConfirmRemove() {
+    if (!removePending) return;
+    const { clerkUserId } = removePending;
+    setRemovePending(null);
     startMutateTransition(async () => {
       const r = await removeMember(clerkUserId);
       if (r.error) {
@@ -265,7 +332,10 @@ export function MembersSection({ isAdmin }: Props) {
     startMutateTransition(async () => {
       const r = await revokeInvitation(inviteId);
       if (r.error) {
-        setActionError("Could not revoke invitation. Please try again.");
+        if (r.error === "invitation_not_pending")
+          setActionError("This invitation is no longer pending. Reload the page.");
+        else
+          setActionError("Could not revoke invitation. Please try again.");
         return;
       }
       void load();
@@ -360,7 +430,7 @@ export function MembersSection({ isAdmin }: Props) {
                     </select>
                     <button
                       type="button"
-                      onClick={() => handleRemoveMember(m.userId)}
+                      onClick={() => handleRemoveMember(m.userId, displayName(m), m.email)}
                       disabled={mutating}
                       style={btnSmall("danger")}
                     >
@@ -442,6 +512,15 @@ export function MembersSection({ isAdmin }: Props) {
       )}
 
       {showInvite && <InviteDialog onClose={() => setShowInvite(false)} onInvited={handleInvited} />}
+      {removePending && (
+        <RemoveMemberDialog
+          memberName={removePending.name}
+          memberEmail={removePending.email}
+          onConfirm={handleConfirmRemove}
+          onClose={() => setRemovePending(null)}
+          removing={mutating}
+        />
+      )}
     </section>
   );
 }

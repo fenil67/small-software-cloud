@@ -303,7 +303,7 @@ workspaceRouter.post(
       const todayOrgCount = parseInt(countRows[0].n, 10);
       if (todayOrgCount >= INVITE_DAILY_LIMIT) {
         await client.query("ROLLBACK");
-        res.status(429).json({ error: "invite_rate_limit", limit: INVITE_DAILY_LIMIT });
+        res.status(429).json({ error: "invite_rate_limit_workspace", limit: INVITE_DAILY_LIMIT });
         return;
       }
 
@@ -507,20 +507,24 @@ workspaceRouter.delete(
       return;
     }
 
-    // Load the invitation to determine kind and routing
-    const { rows: wiRows } = await pool.query<{
-      id: string; email: string; kind: string; clerk_invitation_id: string | null;
+    // Check existence first (without status filter) to give better error messages
+    const { rows: existRows } = await pool.query<{
+      id: string; email: string; kind: string; clerk_invitation_id: string | null; status: string;
     }>(
-      `SELECT id, email, kind, clerk_invitation_id
+      `SELECT id, email, kind, clerk_invitation_id, status
        FROM workspace_invitations
-       WHERE id = $1 AND org_id = $2 AND status = 'pending'`,
+       WHERE id = $1 AND org_id = $2`,
       [invitationId, orgId],
     );
-    if (!wiRows[0]) {
+    if (!existRows[0]) {
       res.status(404).json({ error: "invitation_not_found" });
       return;
     }
-    const wi = wiRows[0];
+    if (existRows[0].status !== "pending") {
+      res.status(409).json({ error: "invitation_not_pending" });
+      return;
+    }
+    const wi = existRows[0];
 
     // For Clerk-kind rows, also revoke via Clerk API so the ticket becomes unusable
     if (wi.kind === "clerk" && wi.clerk_invitation_id) {

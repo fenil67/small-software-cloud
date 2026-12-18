@@ -15,6 +15,7 @@ import { pool } from "../db";
 import { hashApiKey, looksLikeApiKey } from "../lib/apiKeys";
 import { safeErr } from "../lib/safeErr";
 import { ActivityEventType, recordActivity, shouldThrottleKeyAuthFailed } from "../lib/activityLog";
+import { checkApiKeyRateLimit } from "../lib/apiKeyRateLimit";
 
 export interface SscAuth {
   type: "clerk" | "api_key";
@@ -89,6 +90,12 @@ export async function requireAuth(
           [keyHash],
         )
         .catch(() => {});
+
+      const rl = checkApiKeyRateLimit(rows[0].id);
+      if (rl.limited) {
+        res.status(429).set("Retry-After", String(rl.retryAfterSeconds)).json({ error: "rate_limit_exceeded" });
+        return;
+      }
 
       req.sscAuth = {
         type: "api_key",
