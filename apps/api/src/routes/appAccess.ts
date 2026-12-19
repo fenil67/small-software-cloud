@@ -140,8 +140,10 @@ appAccessRouter.post(
     const { appId, granterId, orgId } = auth;
 
     const rawEmail = ((req.body as { email?: string }).email ?? "").trim().toLowerCase();
-    if (!rawEmail || rawEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
-      res.status(400).json({ error: "validation_error", message: "Invalid email address." });
+    if (!rawEmail || rawEmail.length > 254 ||
+        !/^[\x21-\x7E]+$/.test(rawEmail) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({ error: "validation_error", message: "Use a plain email address (letters, numbers and standard symbols only)." });
       return;
     }
 

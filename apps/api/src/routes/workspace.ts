@@ -276,8 +276,12 @@ workspaceRouter.post(
     const inviteEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const inviteRole  = typeof body.role  === "string" ? body.role.trim()              : "org:member";
 
-    if (!inviteEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inviteEmail)) {
-      res.status(400).json({ error: "invalid_email" });
+    // Length cap → ASCII-only → shape (order matters: cap before regex; ASCII check blocks
+    // Cyrillic/fullwidth homoglyph spoofing — both invitee and workspace owner see only ASCII).
+    if (!inviteEmail || inviteEmail.length > 254 ||
+        !/^[\x21-\x7E]+$/.test(inviteEmail) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inviteEmail)) {
+      res.status(400).json({ error: "invalid_email", message: "Use a plain email address (letters, numbers and standard symbols only)." });
       return;
     }
     if (!INVITE_VALID_ROLES.has(inviteRole)) {

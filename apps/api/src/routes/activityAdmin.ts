@@ -375,8 +375,11 @@ activityAdminRouter.post(
       return;
     }
     const trimmedEmail = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail) || trimmedEmail.length > 254) {
-      res.status(400).json({ error: "validation_error", message: "Invalid email address." });
+    // Length cap → ASCII-only → shape (order: cap before regex; ASCII blocks homoglyph spoofing).
+    if (trimmedEmail.length > 254 ||
+        !/^[\x21-\x7E]+$/.test(trimmedEmail) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      res.status(400).json({ error: "validation_error", message: "Use a plain email address (letters, numbers and standard symbols only)." });
       return;
     }
 
