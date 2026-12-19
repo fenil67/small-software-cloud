@@ -73,6 +73,9 @@ async function resolveProxyAuth(req: Request): Promise<string | null> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function isValidEmail(s: string): boolean {
+  // Length cap first (ReDoS guard), then ASCII-only, then shape.
+  if (s.length > 254) return false;
+  if (!/^[\x21-\x7E]+$/.test(s)) return false; // reject non-ASCII (Cyrillic, fullwidth, etc.)
   return /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(s);
 }
 

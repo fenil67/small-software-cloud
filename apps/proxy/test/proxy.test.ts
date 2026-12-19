@@ -1009,7 +1009,7 @@ describe('logging prefix', () => {
 
 describe('email OTP sign-in', () => {
   /** Helper: get the __ssc_state cookie + state value from an unauthenticated redirect. */
-  async function getLoginStatePair(): Promise<{ state: string; cookie: string }> {
+  async function getStatePair(): Promise<{ state: string; cookie: string }> {
     const res = await httpRequest({
       url: `${proxyUrl}/need-login`,
       headers: { Accept: 'text/html' },
@@ -1024,7 +1024,7 @@ describe('email OTP sign-in', () => {
   }
 
   it('GET /__ssc/login renders HTML with Utir SSO link and email form', async () => {
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const res = await httpRequest({
       url: `${proxyUrl}/__ssc/login?return=%2F&state=${encodeURIComponent(state)}`,
       headers: { Cookie: `__ssc_state=${cookie}`, Accept: 'text/html' },
@@ -1038,7 +1038,7 @@ describe('email OTP sign-in', () => {
 
   it('POST /__ssc/login with valid email → 200 verify form + sets __ssc_verify_csrf cookie', async () => {
     fakeApi.reset();
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const body = `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`;
     const res = await httpRequest({
       method: 'POST',
@@ -1085,7 +1085,7 @@ describe('email OTP sign-in', () => {
   it('POST /__ssc/login when API returns 403 (not on list) → verify form shown (user enumeration prevention)', async () => {
     fakeApi.reset();
     fakeApi.emailCodeRequest = { status: 403, body: { error: 'not_on_access_list' } };
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const body = `email=nobody%40example.com&state=${encodeURIComponent(state)}&return=%2F`;
     const res = await httpRequest({
       method: 'POST',
@@ -1113,7 +1113,7 @@ describe('email OTP sign-in', () => {
     fakeApi.emailAccess = { status: 200, body: { allowed: true }, reachable: true };
 
     // Get a verify CSRF token via a successful login POST
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const loginBody = `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2Fdash`;
     const loginRes = await httpRequest({
       method: 'POST',
@@ -1197,7 +1197,7 @@ describe('email OTP sign-in', () => {
     fakeApi.emailAccess = { status: 200, body: { allowed: true }, reachable: true };
 
     // Get a session via email verify
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const loginRes = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1241,7 +1241,7 @@ describe('email OTP sign-in', () => {
     fakeApi.reset();
     fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
 
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1263,7 +1263,7 @@ describe('email OTP sign-in', () => {
     fakeApi.reset();
     fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
 
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1340,7 +1340,7 @@ describe('email OTP sign-in', () => {
 
   it('verify page shows "has been invited" copy (never reveals list membership)', async () => {
     fakeApi.reset();
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const res = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1360,7 +1360,7 @@ describe('email OTP sign-in', () => {
     fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
 
     // Get a verify CSRF via initial login POST
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const loginRes = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1408,7 +1408,7 @@ describe('email OTP sign-in', () => {
     fakeApi.reset();
     fakeApi.emailCodeRequest = { status: 200, body: { ok: true } };
 
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     // Use a unique email so no prior cooldown exists
     const email = 'cooldown-test-' + Date.now() + '@example.com';
     const body = `email=${encodeURIComponent(email)}&state=${encodeURIComponent(state)}&return=%2F`;
@@ -1521,7 +1521,7 @@ describe('email OTP sign-in', () => {
 
   it('POST /__ssc/login with valid state → verify form shown (unchanged behavior)', async () => {
     fakeApi.reset();
-    const { state, cookie } = await getLoginStatePair();
+    const { state, cookie } = await getStatePair();
     const res = await httpRequest({
       method: 'POST',
       url: `${proxyUrl}/__ssc/login`,
@@ -1852,6 +1852,57 @@ describe('WebSocket tunnel correctness', () => {
       await new Promise<void>((r) => bigServer.close(() => r()));
     }
   });
+
+  // ── Unicode / non-ASCII email rejection ──────────────────────────────────
+  // Cyrillic 'а' (U+0430) is visually identical to ASCII 'a' but non-ASCII;
+  // fullwidth 'ａ' (U+FF41) is a Unicode compatibility char.  Both must be
+  // rejected at every proxy email entry point to prevent homoglyph spoofing.
+  it('SEC-U1: Cyrillic lookalike email → 400 at /__ssc/login', async () => {
+    fakeApi.reset();
+    const { state, cookie } = await getStatePair();
+    const cyrillicEmail = '\u0430dmin@example.com'; // Cyrillic 'а'
+    const body = `email=${encodeURIComponent(cyrillicEmail)}&state=${encodeURIComponent(state)}&return=%2F`;
+    const res = await httpRequest({
+      method: 'POST', url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `__ssc_state=${cookie}` },
+      body,
+    });
+    assert.equal(res.status, 400, 'Cyrillic email should be rejected at login');
+    assert.ok(res.body.includes('plain email address'), 'must show ASCII-only error message');
+    assert.ok(!fakeApi.receivedEmailRequestBody, 'API must not be called with non-ASCII email');
+  });
+
+  it('SEC-U2: Fullwidth email → 400 at /__ssc/login', async () => {
+    fakeApi.reset();
+    const { state, cookie } = await getStatePair();
+    const fullwidthEmail = '\uFF41dmin@example.com'; // fullwidth 'ａ'
+    const body = `email=${encodeURIComponent(fullwidthEmail)}&state=${encodeURIComponent(state)}&return=%2F`;
+    const res = await httpRequest({
+      method: 'POST', url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `__ssc_state=${cookie}` },
+      body,
+    });
+    assert.equal(res.status, 400, 'Fullwidth email should be rejected at login');
+    assert.ok(res.body.includes('plain email address'), 'must show ASCII-only error message');
+    assert.ok(!fakeApi.receivedEmailRequestBody, 'API must not be called with non-ASCII email');
+  });
+
+  it('SEC-U3: Cyrillic email → 400 at /__ssc/verify', async () => {
+    fakeApi.reset();
+    // The verify CSRF check runs first; we need matching cookie+field.
+    const csrfToken = 'test-csrf-secU3';
+    const cyrillicEmail = '\u0430dmin@example.com';
+    const res = await httpRequest({
+      method: 'POST', url: `${proxyUrl}/__ssc/verify`,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `__ssc_verify_csrf=${csrfToken}`,
+      },
+      body: `email=${encodeURIComponent(cyrillicEmail)}&code=123456&csrf=${encodeURIComponent(csrfToken)}&return=%2F`,
+    });
+    assert.equal(res.status, 400, 'Cyrillic email should be rejected at verify');
+    assert.ok(!fakeApi.receivedEmailVerifyBody, 'API must not be called with non-ASCII email');
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1883,5 +1934,33 @@ describe('security headers', () => {
     // The proxy must NOT inject X-Frame-Options or X-Content-Type-Options into customer responses
     assert.ok(!res.headers['x-frame-options'], 'proxy must not add X-Frame-Options to customer responses');
     assert.ok(!res.headers['x-content-type-options'], 'proxy must not add X-Content-Type-Options to customer responses');
+  });
+
+  it('SEC-3: request with both Transfer-Encoding: chunked and Content-Length is handled safely (no hang, TE wins)', async () => {
+    // RFC 7230 §3.3.3: when TE is present CL must be ignored.  Node's llhttp enforces
+    // this, so the proxy should respond promptly regardless of the (lying) CL value.
+    // We use a raw TCP socket because Node's http.request normalises these headers.
+    const body = 'email=sec3-test%40example.com';
+    const chunkHex = body.length.toString(16);
+    const rawRequest =
+      `POST /__ssc/login HTTP/1.1\r\n` +
+      `Host: 127.0.0.1:${proxy.port}\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `Content-Length: 9999\r\n` +  // lie — actual chunked body is much smaller
+      `\r\n` +
+      `${chunkHex}\r\n${body}\r\n0\r\n\r\n`;
+
+    await new Promise<void>((resolve, reject) => {
+      let responseText = '';
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error('SEC-3: proxy hung on CL+TE request')); }, 3000);
+      const sock = net.createConnection(proxy.port, '127.0.0.1', () => { sock.write(rawRequest); });
+      sock.on('data', (d: Buffer) => { responseText += d.toString(); });
+      sock.on('close', () => {
+        clearTimeout(timer);
+        assert.ok(responseText.startsWith('HTTP/1.1'), 'SEC-3: proxy must reply with an HTTP response');
+        resolve();
+      });
+      sock.on('error', (err) => { clearTimeout(timer); reject(err); });
+    });
   });
 });

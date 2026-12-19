@@ -630,9 +630,9 @@ async function handleLoginPost(
     return;
   }
 
-  if (!email) {
+  if (!email || email.length > 254 || !/^[\x21-\x7E]+$/.test(email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     const nonce = generateNonce();
-    sendHtml(res, 400, renderErrorPage('Please enter a valid email address.', returnVal, nonce), {}, nonce);
+    sendHtml(res, 400, renderErrorPage('Use a plain email address (letters, numbers and standard symbols only).', returnVal, nonce), {}, nonce);
     return;
   }
 
@@ -757,7 +757,7 @@ async function handleVerifyPost(
     return;
   }
 
-  if (!email || !code) {
+  if (!email || email.length > 254 || !/^[\x21-\x7E]+$/.test(email) || !code) {
     const nonce = generateNonce();
     sendHtml(res, 400, renderErrorPage('Email and code are required.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
@@ -875,7 +875,7 @@ async function handleResendPost(
     return;
   }
 
-  if (!email) {
+  if (!email || email.length > 254 || !/^[\x21-\x7E]+$/.test(email)) {
     const nonce = generateNonce();
     sendHtml(res, 400, renderErrorPage('Email is required.', returnVal, nonce), {
       'Set-Cookie': EXPIRED_VERIFY_CSRF_COOKIE,
