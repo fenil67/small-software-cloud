@@ -2553,6 +2553,55 @@ async function main(): Promise<void> {
       typeof (r.body as any)?.message === "string" && (r.body as any).message.includes("taken-name")
         ? ok("R3: message names the conflicting app")
         : fail("R3: message should name the conflicting app", `got "${(r.body as any)?.message}"`);
+      typeof (r.body as any)?.message === "string" && (r.body as any).message.includes("workspace")
+        ? ok("R3: message mentions workspace")
+        : fail("R3: message should say 'workspace'", `got "${(r.body as any)?.message}"`);
+      typeof (r.body as any)?.existing_app_id === "string"
+        ? ok("R3: response includes existing_app_id")
+        : fail("R3: response should include existing_app_id", `got ${JSON.stringify((r.body as any)?.existing_app_id)}`);
+
+      // R3-xw: same name from a DIFFERENT workspace must NOT receive existing_app_id (no cross-workspace leak).
+      {
+        const { rows: r3xwOrgRows } = await pool.query<{ id: string }>(
+          "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_r3xw','R3xw Org','r3xw-org') RETURNING id",
+        );
+        const r3xwOrgId = r3xwOrgRows[0].id;
+        const r3xwKey = await (async () => {
+          const { fullKey, keyPrefix, keyHash } = generateApiKey();
+          await pool.query(
+            "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'r3xw-key',$3,$4)",
+            [r3xwOrgId, userId, keyPrefix, keyHash],
+          );
+          return fullKey;
+        })();
+        // Deploy the same app name in the cross-workspace — will succeed as a new app (different org).
+        const xwForm = new FormData();
+        xwForm.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+        xwForm.append("app_name", "taken-name");
+        const r3xwFirst = await request("POST", "/v1/deployments/intake/zip", { headers: authHeaders(r3xwKey), formData: xwForm });
+        r3xwFirst.status === 202
+          ? ok("R3-xw: first deploy in separate workspace → 202 (not taken)")
+          : fail("R3-xw: separate workspace should allow same name", `got ${r3xwFirst.status}`);
+
+        // Second attempt in that workspace → 409 with existing_app_id from THAT workspace only.
+        const xwForm2 = new FormData();
+        xwForm2.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
+        xwForm2.append("app_name", "taken-name");
+        const r3xwSecond = await request("POST", "/v1/deployments/intake/zip", { headers: authHeaders(r3xwKey), formData: xwForm2 });
+        const xwExistingId = (r3xwSecond.body as any)?.existing_app_id;
+        // The id must be an app belonging to r3xwOrgId, not r3OrgId.
+        if (typeof xwExistingId === "string") {
+          const { rows: xwOwner } = await pool.query<{ org_id: string }>(
+            "SELECT org_id FROM apps WHERE id=$1", [xwExistingId],
+          );
+          xwOwner[0]?.org_id === r3xwOrgId
+            ? ok("R3-xw: existing_app_id belongs to caller's workspace (no cross-org leak)")
+            : fail("R3-xw: existing_app_id leaked from wrong org", `expected ${r3xwOrgId}, got ${xwOwner[0]?.org_id}`);
+        } else {
+          fail("R3-xw: should return existing_app_id in 409", `got ${JSON.stringify(xwExistingId)}`);
+        }
+        await pool.query("DELETE FROM orgs WHERE id=$1", [r3xwOrgId]);
+      }
 
       await pool.query("DELETE FROM orgs WHERE id=$1", [r3OrgId]);
     }
@@ -11025,8 +11074,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.2"
-        ? ok("AK2b: CLI pack version is 0.3.2")
+      pack.version === "0.3.3"
+        ? ok("AK2b: CLI pack version is 0.3.3")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -11120,8 +11169,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.2"
-        ? ok("AK4b: MCP pack version is 0.3.2")
+      pack.version === "0.3.3"
+        ? ok("AK4b: MCP pack version is 0.3.3")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less

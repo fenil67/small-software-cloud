@@ -310,6 +310,95 @@ describe("getEventMeta generic fallback", () => {
   });
 });
 
+// ── email.invite_* sentence distinctions ─────────────────────────────────────
+
+describe("email invite sentence distinctions", () => {
+  it("email.invite_sent with workspace_invite_id → workspace wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_sent",
+      target_id: "user@example.com",
+      app_id: null,
+      app_name: null,
+      metadata: { workspace_invite_id: "some-uuid" },
+    });
+    const sentence = EVENT_META["email.invite_sent"].sentence(e);
+    expect(sentence).toContain("Workspace invitation email sent to");
+    expect(sentence).toContain("user@example.com");
+    expect(sentence).not.toContain("for an app");
+    expect(sentence).not.toContain("Invite email");
+  });
+
+  it("email.invite_sent without workspace_invite_id → app-share wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_sent",
+      target_id: "user@example.com",
+      app_id: "abc123",
+      app_name: "my-app",
+      metadata: {},
+    });
+    const sentence = EVENT_META["email.invite_sent"].sentence(e);
+    expect(sentence).toContain("Invite email sent to");
+    expect(sentence).toContain("user@example.com");
+    expect(sentence).toContain("my-app");
+    expect(sentence).not.toContain("Workspace invitation");
+  });
+
+  it("email.invite_queued with workspace_invite_id → workspace wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_queued",
+      target_id: "user@example.com",
+      app_id: null,
+      app_name: null,
+      metadata: { workspace_invite_id: "some-uuid" },
+    });
+    const sentence = EVENT_META["email.invite_queued"].sentence(e);
+    expect(sentence).toContain("Workspace invitation email queued for");
+    expect(sentence).not.toContain("Invite email");
+  });
+
+  it("email.invite_queued without workspace_invite_id → app-share wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_queued",
+      target_id: "user@example.com",
+      app_id: "abc123",
+      app_name: "my-app",
+      metadata: {},
+    });
+    const sentence = EVENT_META["email.invite_queued"].sentence(e);
+    expect(sentence).toContain("Invite email queued for");
+    expect(sentence).toContain("my-app");
+    expect(sentence).not.toContain("Workspace invitation");
+  });
+
+  it("email.invite_failed with workspace_invite_id → workspace wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_failed",
+      target_id: "user@example.com",
+      app_id: null,
+      app_name: null,
+      metadata: { workspace_invite_id: "some-uuid", error: "send_failed", attempts: 3 },
+    });
+    const sentence = EVENT_META["email.invite_failed"].sentence(e);
+    expect(sentence).toContain("Workspace invitation email to");
+    expect(sentence).toContain("user@example.com");
+    expect(sentence).not.toContain("Invite email");
+  });
+
+  it("email.invite_failed without workspace_invite_id → app-share wording", () => {
+    const e = makeEvent({
+      event_type: "email.invite_failed",
+      target_id: "user@example.com",
+      app_id: "abc123",
+      app_name: "my-app",
+      metadata: { error: "send_failed" },
+    });
+    const sentence = EVENT_META["email.invite_failed"].sentence(e);
+    expect(sentence).toContain("Invite email to");
+    expect(sentence).toContain("my-app");
+    expect(sentence).not.toContain("Workspace invitation");
+  });
+});
+
 // ── activity.json fixture contract ────────────────────────────────────────────
 
 describe("activity fixture contract", () => {

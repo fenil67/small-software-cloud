@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 import { withSentryConfig } from "@sentry/nextjs/config";
 import { clerkHostFromKey } from "./lib/clerkCspHosts";
+import { resolveCspHeaderName } from "./lib/cspConfig";
 
 // Derive the Clerk Frontend API host at build time from the publishable key.
 // Falls back to the *.clerk.accounts.dev wildcard when the key is absent or
@@ -52,6 +53,11 @@ function buildCsp(): string {
   ].join("; ");
 }
 
+// CSP_MODE: "report" (default) → Content-Security-Policy-Report-Only
+//           "enforce"          → Content-Security-Policy
+// Any other value or unset    → "report" with a build warning.
+const cspHeaderName = resolveCspHeaderName(process.env.CSP_MODE);
+
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   async headers() {
@@ -62,7 +68,7 @@ const nextConfig: NextConfig = {
         { key: "X-Content-Type-Options", value: "nosniff" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
         { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
-        { key: "Content-Security-Policy-Report-Only", value: buildCsp() },
+        { key: cspHeaderName, value: buildCsp() },
       ],
     }];
   },

@@ -24,7 +24,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { SscClient, PlatformUpdatingError } from "@ssc/client";
+import { SscClient, PlatformUpdatingError, NameTakenError } from "@ssc/client";
 import type { DeployEvent, RuntimeLogEntry } from "@ssc/client";
 
 // ─── Per-process deploy rate limit ────────────────────────────────────────────
@@ -65,7 +65,7 @@ export function checkRateLimit(): { allowed: boolean; message?: string } {
 export function createServer(): McpServer {
   const server = new McpServer({
     name: "ssc",
-    version: "0.3.2",
+    version: "0.3.3",
   });
 
   // ── deploy_app ──────────────────────────────────────────────────────────────
@@ -186,6 +186,20 @@ DETECT FAILURES (failure_stage="detect"):
         if (err instanceof PlatformUpdatingError) {
           return {
             content: [{ type: "text" as const, text: "Utir is updating, try again in a minute." }],
+            isError: true,
+          };
+        }
+        if (err instanceof NameTakenError && err.existingAppId) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  err.message,
+                  `To redeploy, call deploy_app again with app_id="${err.existingAppId}".`,
+                ].join("\n"),
+              },
+            ],
             isError: true,
           };
         }

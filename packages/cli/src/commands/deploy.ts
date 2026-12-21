@@ -1,4 +1,4 @@
-import { SscClient, PlatformUpdatingError } from "@ssc/client";
+import { SscClient, PlatformUpdatingError, NameTakenError } from "@ssc/client";
 import type { DeployEvent } from "@ssc/client";
 
 interface DeployFlags {
@@ -58,9 +58,14 @@ export async function deploy(
   try {
     ({ deployment_id: deploymentId, app_id: appId } = await submitDeploy());
   } catch (err) {
-    console.error(
-      `Error: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    if (err instanceof NameTakenError && err.existingAppId) {
+      console.error(`Error: ${err.message}`);
+      console.error(`\n  npx @utir/ssc deploy . --app ${err.existingAppId}`);
+    } else {
+      console.error(
+        `Error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     process.exit(1);
   }
 
