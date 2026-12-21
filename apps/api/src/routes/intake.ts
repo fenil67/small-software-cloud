@@ -66,7 +66,7 @@ async function resolveUserId(req: Request): Promise<string | null> {
 // ─── Slug helpers ─────────────────────────────────────────────────────────────
 
 class NameTakenError extends Error {
-  constructor(public appName: string) {
+  constructor(public appName: string, public orgId: string) {
     super("name_taken");
   }
 }
@@ -169,7 +169,7 @@ async function createAppAndDeployment(
         appId = rows[0].id;
       } catch (err) {
         if (appClient) await db.query("ROLLBACK TO SAVEPOINT before_name_insert").catch(() => {});
-        if (isPgUniqueViolation(err)) throw new NameTakenError(appName);
+        if (isPgUniqueViolation(err)) throw new NameTakenError(appName, orgId);
         throw err;
       }
     } else {
@@ -324,9 +324,15 @@ intakeRouter.post(
       }
     } catch (err) {
       if (err instanceof NameTakenError) {
+        const { rows: existingRows } = await pool.query<{ id: string }>(
+          `SELECT id FROM apps WHERE org_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
+          [err.orgId, slugify(err.appName)],
+        );
+        const existingId = existingRows[0]?.id;
         res.status(409).json({
           error: "name_taken",
-          message: `An app named '${err.appName}' already exists in your org. Choose a different name.`,
+          message: `An app named '${err.appName}' already exists in this workspace. To redeploy it, use --app ${existingId ?? err.appName}.`,
+          ...(existingId ? { existing_app_id: existingId } : {}),
         });
         return;
       }
@@ -484,9 +490,15 @@ intakeRouter.post("/github", requireScope("deploy"), asyncHandler(async (req: Re
     }
   } catch (err) {
     if (err instanceof NameTakenError) {
+      const { rows: existingRows } = await pool.query<{ id: string }>(
+        `SELECT id FROM apps WHERE org_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
+        [err.orgId, slugify(err.appName)],
+      );
+      const existingId = existingRows[0]?.id;
       res.status(409).json({
         error: "name_taken",
-        message: `An app named '${err.appName}' already exists in your org. Choose a different name.`,
+        message: `An app named '${err.appName}' already exists in this workspace. To redeploy it, use --app ${existingId ?? err.appName}.`,
+        ...(existingId ? { existing_app_id: existingId } : {}),
       });
       return;
     }

@@ -40,12 +40,42 @@ export class PlatformUpdatingError extends Error {
   }
 }
 
+/**
+ * Thrown by deployZip / deployGithub when the platform returns 409
+ * {"error":"name_taken"}.  The CLI catches this and prints a helpful message
+ * with the exact redeploy command.
+ */
+export class NameTakenError extends Error {
+  constructor(
+    public readonly appName: string,
+    public readonly existingAppId: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = "NameTakenError";
+  }
+}
+
 function throwIfPlatformUpdating(err: unknown): void {
   if (axios.isAxiosError(err) && err.response?.status === 503) {
     const body = err.response?.data as Record<string, unknown> | undefined;
     if (body?.error === "platform_updating") {
       const retryAfter = typeof body?.retry_after === "number" ? body.retry_after : 30;
       throw new PlatformUpdatingError(retryAfter);
+    }
+  }
+}
+
+function throwIfNameTaken(err: unknown): void {
+  if (axios.isAxiosError(err) && err.response?.status === 409) {
+    const body = err.response?.data as Record<string, unknown> | undefined;
+    if (body?.error === "name_taken") {
+      const appName = typeof body?.message === "string"
+        ? (body.message as string).match(/named '([^']+)'/)?.[1] ?? ""
+        : "";
+      const existingId = typeof body?.existing_app_id === "string" ? body.existing_app_id : null;
+      const msg = typeof body?.message === "string" ? body.message : "name_taken";
+      throw new NameTakenError(appName, existingId, msg);
     }
   }
 }
@@ -134,6 +164,7 @@ export class SscClient {
       return data;
     } catch (err) {
       throwIfPlatformUpdating(err);
+      throwIfNameTaken(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -167,6 +198,7 @@ export class SscClient {
       return data;
     } catch (err) {
       throwIfPlatformUpdating(err);
+      throwIfNameTaken(err);
       throw new Error(extractErrorMessage(err));
     }
   }
