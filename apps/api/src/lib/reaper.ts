@@ -14,7 +14,7 @@ import { pool } from "../db";
 import { safeErr } from "./safeErr";
 import { destroyFlyApp } from "../services/flyClient";
 import { killDeployProcess } from "../services/deployRunner";
-import { runProbeRound, runMetricsRound } from "./watchdog";
+import { runProbeRound, runMetricsRound, runCrashLoopRound } from "./watchdog";
 import { checkOrgMembership } from "./clerkSync";
 import { runEmailOutboxSender } from "./email/outbox";
 
@@ -418,7 +418,8 @@ export function startReaper(): void {
 
   // ── Watchdog scheduler ─────────────────────────────────────────────────────
   // Skipped when WATCHDOG_ENABLED=false or SSC_TEST=1 (tests trigger rounds
-  // explicitly via /test/run-probe-round and /test/run-metrics-round).
+  // explicitly via /test/run-probe-round, /test/run-metrics-round, and
+  // /test/run-crash-loop-round).
   if (process.env.WATCHDOG_ENABLED !== "false" && process.env.SSC_TEST !== "1") {
     // Stagger the boot run by 30 s to let the server finish starting.
     setTimeout(() => {
@@ -427,6 +428,9 @@ export function startReaper(): void {
       );
       runMetricsRound().catch((err) =>
         console.error("[watchdog] metrics boot run failed:", safeErr(err)),
+      );
+      runCrashLoopRound().catch((err) =>
+        console.error("[watchdog] crash-loop boot run failed:", safeErr(err)),
       );
     }, 30_000);
 
@@ -439,6 +443,12 @@ export function startReaper(): void {
     setInterval(() => {
       runMetricsRound().catch((err) =>
         console.error("[watchdog] metrics interval failed:", safeErr(err)),
+      );
+    }, METRICS_INTERVAL_MS);
+
+    setInterval(() => {
+      runCrashLoopRound().catch((err) =>
+        console.error("[watchdog] crash-loop interval failed:", safeErr(err)),
       );
     }, METRICS_INTERVAL_MS);
   }

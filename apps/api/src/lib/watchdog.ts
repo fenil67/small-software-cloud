@@ -666,3 +666,56 @@ export async function runMetricsRound(): Promise<void> {
     _metricsOutageAlerted = false;
   }
 }
+
+// ── Crash-loop detection ──────────────────────────────────────────────────────
+
+/**
+ * Scans app_runtime_logs for Fly platform exit events in the last 10 minutes.
+ * Any app with ≥ 2 container-exit events is considered crash-looping.
+ * Fires a "crash_loop" alert with the last app-source log line before the exit.
+ * Never throws.
+ */
+export async function runCrashLoopRound(): Promise<void> {
+  try {
+    // Find apps with ≥ 2 platform exit events in the last 10 minutes
+    const { rows: exitRows } = await pool.query<{
+      app_id: string;
+      exit_count: string;
+      last_exit_ts: Date;
+    }>(
+      `SELECT app_id, COUNT(*) AS exit_count, MAX(ts) AS last_exit_ts
+       FROM app_runtime_logs
+       WHERE source = 'platform'
+         AND ts > now() - INTERVAL '10 minutes'
+         AND (
+               line ~ '^app container exited with code'
+            OR line ~ '^restart count is'
+         )
+       GROUP BY app_id
+       HAVING COUNT(*) >= 2`,
+    );
+
+    for (const { app_id, exit_count, last_exit_ts } of exitRows) {
+      // Fetch the last app-source log line before the last exit
+      const { rows: appLogRows } = await pool.query<{ line: string }>(
+        `SELECT line FROM app_runtime_logs
+         WHERE app_id = $1
+           AND source = 'app'
+           AND ts <= $2
+         ORDER BY ts DESC, id DESC
+         LIMIT 1`,
+        [app_id, last_exit_ts],
+      );
+
+      const lastAppLine = appLogRows[0]?.line ?? "(no app output before exit)";
+
+      await recordAlert("crash_loop", app_id, {
+        message: `App crashed ${exit_count} times in the last 10 minutes. Last log: ${lastAppLine}`,
+        exit_count: parseInt(exit_count, 10),
+        last_app_line: lastAppLine,
+      });
+    }
+  } catch (err) {
+    console.error("[watchdog] runCrashLoopRound error:", safeErr(err));
+  }
+}

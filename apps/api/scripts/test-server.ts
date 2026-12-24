@@ -2507,6 +2507,16 @@ app.post("/test/run-metrics-round", async (_req, res) => {
   }
 });
 
+// POST /test/run-crash-loop-round — triggers one crash-loop detection round synchronously
+app.post("/test/run-crash-loop-round", async (_req, res) => {
+  try {
+    await watchdogModule.runCrashLoopRound();
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
 // NOTE: no clerkMiddleware() — we only test API-key auth paths
 const { orgsRouter } = require("../src/routes/orgs") as typeof import("../src/routes/orgs");
 app.use("/health", healthRouter);

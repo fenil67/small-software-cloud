@@ -3,6 +3,7 @@ import { requireAuth } from "../middleware/requireAuth";
 import { requireScope } from "../middleware/requireScope";
 import { pool } from "../db";
 import { asyncHandler } from "../lib/asyncHandler";
+import { normalizeAppUrl } from "../lib/appUrl";
 
 export const deploymentsRouter = Router();
 deploymentsRouter.use(requireAuth);
@@ -55,7 +56,7 @@ deploymentsRouter.get("/:id", requireScope("read"), asyncHandler(async (req: Req
     fly_machine_id: row.fly_machine_id ?? null,
     failure_stage: row.failure_stage ?? null,
     failure_message: row.failure_message ?? null,
-    url: row.subdomain ? `https://${row.subdomain}` : null,
+    url: normalizeAppUrl(row.subdomain),
     stream_url: `/v1/deployments/${id}/stream`,
   });
 }));
