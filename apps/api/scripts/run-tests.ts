@@ -2244,6 +2244,65 @@ async function main(): Promise<void> {
       } finally { await cleanup(d); }
     }
 
+    // ── LB-10: skipPrune — Next.js with next.config.ts → no prune step ────────
+    // next.config.ts requires TypeScript at runtime; pruning devDeps would remove
+    // it and cause "Installing TypeScript" hang at startup.
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "nextjs-ts-config", version: "1.0.0",
+          scripts: { build: "next build", start: "next start" },
+          dependencies: { next: "^15.1.0", react: "^19.0.0", "react-dom": "^19.0.0" },
+          devDependencies: { typescript: "^5.0.0", "@types/react": "^19.0.0" },
+        }));
+        // next.config.ts presence triggers skipPrune
+        await fsTmp.writeFile(pathTmp.join(d, "next.config.ts"), "export default {};");
+        const t = await detectAppType(d);
+        t.kind === "node" ? ok("LB-10: next.config.ts app → kind=node") : fail("LB-10: should be node", JSON.stringify(t));
+        if (t.kind === "node") {
+          (t as any).skipPrune === true
+            ? ok("LB-10: skipPrune=true when next.config.ts is present")
+            : fail("LB-10: skipPrune should be true for next.config.ts app", JSON.stringify(t));
+        }
+        const { internalPort } = await generateDeployFiles(d, "ssc-nxtcfg", t);
+        internalPort === 8080 ? ok("LB-10: internalPort=8080") : fail("LB-10: expected 8080");
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        !df.includes("npm prune") && !df.includes("pnpm prune") && !df.includes("yarn install --production")
+          ? ok("LB-10: Dockerfile has NO prune step (skipPrune=true)")
+          : fail("LB-10: Dockerfile must not prune when skipPrune=true", df.slice(0, 500));
+        df.includes("npm run build")
+          ? ok("LB-10: Dockerfile still has build step")
+          : fail("LB-10: Dockerfile should still run build", df.slice(0, 500));
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-11: no skipPrune when next.config.js (not .ts) ───────────────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "nextjs-js-config", version: "1.0.0",
+          scripts: { build: "next build", start: "next start" },
+          dependencies: { next: "^15.1.0", react: "^19.0.0", "react-dom": "^19.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "next.config.js"), "module.exports = {};");
+        const t = await detectAppType(d);
+        if (t.kind === "node") {
+          (t as any).skipPrune !== true
+            ? ok("LB-11: skipPrune=false for next.config.js (only .ts/.mts triggers it)")
+            : fail("LB-11: next.config.js should NOT set skipPrune");
+          const { } = await generateDeployFiles(d, "ssc-nxtjscfg", t);
+          const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+          df.includes("npm prune --omit=dev")
+            ? ok("LB-11: Dockerfile has prune step when only .js config")
+            : fail("LB-11: Dockerfile should prune for next.config.js app", df.slice(0, 500));
+        } else {
+          fail("LB-11: should be node", JSON.stringify(t));
+        }
+      } finally { await cleanup(d); }
+    }
+
     // ── LB-M1: mutation — remove hasBuildScript → LB-1 fails ─────────────────
     // Mutation proof: if detectAppType returned hasBuildScript=false for a Next.js
     // app, the Dockerfile would have no "npm run build" line and LB-1 would fail.
@@ -11488,8 +11547,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.3"
-        ? ok("AK2b: CLI pack version is 0.3.3")
+      pack.version === "0.3.4"
+        ? ok("AK2b: CLI pack version is 0.3.4")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -11583,8 +11642,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.3"
-        ? ok("AK4b: MCP pack version is 0.3.3")
+      pack.version === "0.3.4"
+        ? ok("AK4b: MCP pack version is 0.3.4")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -19789,6 +19848,85 @@ async function main(): Promise<void> {
       // Cleanup VA vars/access
       await pool.query("DELETE FROM app_access WHERE app_id = $1 AND user_id = $2", [envAppId, vaListedInternalId]);
       await pool.query("DELETE FROM app_env_vars WHERE app_id = $1 AND name = 'VITE_VA_TEST'", [envAppId]);
+    }
+
+    // ── ENV-SC: CLI env commands print actionable scope error messages ─────────
+    // Verifies that InsufficientScopeError is caught by the CLI and replaced with
+    // a human-readable message naming the missing scope.
+    {
+      const tsx = path.join(__dirname, "../node_modules/.bin/tsx");
+      const cliPath = path.join(__dirname, "../../../packages/cli/src/index.ts");
+      type CliResult = { code: number; stdout: string; stderr: string };
+      const runEnvCli = (key: string, stdinData: string | null, ...args: string[]): Promise<CliResult> =>
+        new Promise((resolve) => {
+          const child = require("child_process").spawn(tsx, [cliPath, ...args], {
+            env: withCliNodePath({
+              ...process.env,
+              SSC_API_URL: BASE_URL,
+              SSC_API_KEY: key,
+              SSC_TEST: "1",
+            }),
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
+          child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+          child.on("close", (code: number) => resolve({ code: code ?? 1, stdout, stderr }));
+          if (stdinData !== null) {
+            child.stdin.write(stdinData);
+            child.stdin.end();
+          } else {
+            child.stdin.end();
+          }
+        });
+
+      // ENV-SC-1: env list with no-scope key → 403 insufficient_scope(read) → readable message
+      {
+        const r = await runEnvCli(envKeyNoScopeData.fullKey, null, "env", "list", envAppId);
+        r.code === 1
+          ? ok("ENV-SC-1: env list with no-scope key → exit 1")
+          : fail("ENV-SC-1: should exit 1 on scope error", `code=${r.code}`);
+        (r.stderr + r.stdout).includes("can't read environment variable names")
+          ? ok("ENV-SC-1: stderr contains read-scope message")
+          : fail("ENV-SC-1: missing read-scope message", (r.stderr + r.stdout).slice(0, 200));
+        (r.stderr + r.stdout).includes("Settings → API keys") || (r.stderr + r.stdout).includes("API keys")
+          ? ok("ENV-SC-1: message links to API keys settings")
+          : fail("ENV-SC-1: message should reference API keys settings", (r.stderr + r.stdout).slice(0, 200));
+      }
+
+      // ENV-SC-2: env set with read-only key → 403 insufficient_scope(manage) → readable message
+      {
+        const r = await runEnvCli(envKeyReadData.fullKey, "somevalue\n", "env", "set", envAppId, "MY_VAR");
+        r.code === 1
+          ? ok("ENV-SC-2: env set with read-only key → exit 1")
+          : fail("ENV-SC-2: should exit 1 on scope error", `code=${r.code}`);
+        (r.stderr + r.stdout).includes("can't change environment variables")
+          ? ok("ENV-SC-2: stderr contains manage-scope message")
+          : fail("ENV-SC-2: missing manage-scope message", (r.stderr + r.stdout).slice(0, 200));
+      }
+
+      // ENV-SC-3: env unset with read-only key → 403 insufficient_scope(manage) → readable message
+      {
+        const r = await runEnvCli(envKeyReadData.fullKey, null, "env", "unset", envAppId, "MY_VAR");
+        r.code === 1
+          ? ok("ENV-SC-3: env unset with read-only key → exit 1")
+          : fail("ENV-SC-3: should exit 1 on scope error", `code=${r.code}`);
+        (r.stderr + r.stdout).includes("can't change environment variables")
+          ? ok("ENV-SC-3: stderr contains manage-scope message")
+          : fail("ENV-SC-3: missing manage-scope message", (r.stderr + r.stdout).slice(0, 200));
+      }
+
+      // ENV-SC-4: env apply with read-only key → 403 insufficient_scope(manage) → readable message
+      {
+        const r = await runEnvCli(envKeyReadData.fullKey, null, "env", "apply", envAppId);
+        r.code === 1
+          ? ok("ENV-SC-4: env apply with read-only key → exit 1")
+          : fail("ENV-SC-4: should exit 1 on scope error", `code=${r.code}`);
+        (r.stderr + r.stdout).includes("can't change environment variables")
+          ? ok("ENV-SC-4: stderr contains manage-scope message")
+          : fail("ENV-SC-4: missing manage-scope message", (r.stderr + r.stdout).slice(0, 200));
+      }
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────

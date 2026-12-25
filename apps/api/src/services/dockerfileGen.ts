@@ -157,6 +157,7 @@ function nodeDockerfile(
   nodeMajor: number = 20,
   appPort: number = APP_PORT,
   hasBuildScript = false,
+  skipPrune = false,
 ): string {
   // node_modules/.bin is not on PATH in a plain sh invocation inside Docker.
   // Any start command that calls a local binary (next, nodemon, tsx, remix-serve …)
@@ -181,10 +182,11 @@ function nodeDockerfile(
       : pm === "yarn" ? "RUN yarn build"
       : "RUN npm run build";
 
-    const pruneCmd =
-      pm === "pnpm" ? "RUN pnpm prune --prod"
-      : pm === "yarn" ? "RUN yarn install --frozen-lockfile --production --ignore-scripts"
-      : "RUN npm prune --omit=dev";
+    const pruneStep = skipPrune ? "" : (
+      pm === "pnpm" ? "\nRUN pnpm prune --prod"
+      : pm === "yarn" ? "\nRUN yarn install --frozen-lockfile --production --ignore-scripts"
+      : "\nRUN npm prune --omit=dev"
+    );
 
     return `FROM node:${nodeMajor}-alpine
 WORKDIR /app
@@ -194,8 +196,7 @@ ${installAllCmd}
 
 COPY . .
 
-${buildCmd}
-${pruneCmd}
+${buildCmd}${pruneStep}
 
 ${pathEnv}
 ENV PORT=${appPort}
@@ -425,7 +426,7 @@ export async function generateDeployFiles(
       nodeVersionLog = isDefault
         ? `Node.js: defaulting to node:${major}-alpine${buildNote}`
         : `Node.js: using node:${major}-alpine (from engines.node "${enginesNode}")${buildNote}`;
-      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort, appType.hasBuildScript);
+      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort, appType.hasBuildScript, appType.skipPrune);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
       await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
       await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));
