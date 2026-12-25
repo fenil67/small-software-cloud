@@ -163,7 +163,7 @@ export default function SignUpPage() {
   return (
     <AuthCard
       title="Create your account"
-      subtitle="Put your apps online, private to the people you choose."
+      subtitle="Private hosting for apps you build with AI."
     >
       {/* Captcha widget mount point — Clerk renders here when bot protection enabled */}
       <div id="clerk-captcha" />

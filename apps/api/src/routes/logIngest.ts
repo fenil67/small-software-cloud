@@ -50,6 +50,8 @@ const PLATFORM_PATTERNS: RegExp[] = [
   /^ERROR pidfd_send_signal failed/i,               // " ERROR pidfd_send_signal failed: No such process (os error 3)"
   // Container lifecycle (exact names only — avoids "app container stopped responding" etc.)
   /^(app|proxy) container (stopped|started|unhealthy|healthy)$/i,
+  /^app container exited with code \d+/i,              // "app container exited with code 127"
+  /^restart count is \d+\/\d+/i,                       // "restart count is 3/10"
   /^containers start sent$/i,
   // Guest kernel log (kmesg)
   /^\[\s*[\d.]+\]\s/,                               // "[  162.711332] reboot: …"

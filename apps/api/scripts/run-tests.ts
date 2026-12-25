@@ -551,6 +551,28 @@ async function main(): Promise<void> {
     (r.body as any).url ? ok(`url present: ${(r.body as any).url}`) : fail("url should be present");
   }
 
+  // C-URL-1: subdomain stored as bare hostname → no double scheme
+  {
+    await pool.query("UPDATE apps SET subdomain = $1 WHERE id = $2", ["ssc-test123.fly.dev", successAppId]);
+    const r = await request("GET", `/v1/deployments/${successDeployId}`, { headers: authHeaders(keyA) });
+    const url = (r.body as any).url as string | null;
+    console.log(`  C-URL-1 bare hostname → url=${url}`);
+    url === "https://ssc-test123.fly.dev"
+      ? ok("C-URL-1: bare hostname → https:// added exactly once")
+      : fail("C-URL-1: bare hostname must produce a single-scheme URL", String(url));
+  }
+
+  // C-URL-2: subdomain stored with https:// prefix (deployed after the fix) → no double scheme
+  {
+    await pool.query("UPDATE apps SET subdomain = $1 WHERE id = $2", ["https://ssc-test456.fly.dev", successAppId]);
+    const r = await request("GET", `/v1/deployments/${successDeployId}`, { headers: authHeaders(keyA) });
+    const url = (r.body as any).url as string | null;
+    console.log(`  C-URL-2 full https:// prefix → url=${url}`);
+    url === "https://ssc-test456.fly.dev"
+      ? ok("C-URL-2: full https:// prefix → scheme not doubled")
+      : fail("C-URL-2: full prefix must produce a single-scheme URL", String(url));
+  }
+
   // ════════════════════════════════════════════════════════════════════════════
   section("D: Deploy that fails — error event + late-join replay (scenario b)");
   // ════════════════════════════════════════════════════════════════════════════
@@ -9308,6 +9330,129 @@ async function main(): Promise<void> {
         }
       }
     }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("AG-CL: Crash-Loop Detection");
+  // ════════════════════════════════════════════════════════════════════════════
+
+  {
+    // Create a fresh app for crash-loop tests
+    const { rows: [clApp] } = await pool.query<{ id: string }>(
+      `INSERT INTO apps (org_id, owner_id, name, slug, source_type)
+       VALUES ($1, $2, 'cl-test-app', 'cl-test-app', 'zip') RETURNING id`,
+      [orgAId, userId],
+    );
+    const clAppId = clApp.id;
+
+    // Helper: insert a platform exit event
+    async function insertExitLine(appId: string, tsOffset: string, msg: string): Promise<void> {
+      await pool.query(
+        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+         VALUES ($1, now() - $2::interval, 'ab12cd34', 'ord', null, $3, $4, 'platform')`,
+        [appId, tsOffset, msg, Buffer.byteLength(msg, "utf8")],
+      );
+    }
+
+    // Helper: insert an app-source log line
+    async function insertAppLine(appId: string, tsOffset: string, msg: string): Promise<void> {
+      await pool.query(
+        `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+         VALUES ($1, now() - $2::interval, 'ab12cd34', 'ord', null, $3, $4, 'app')`,
+        [appId, tsOffset, msg, Buffer.byteLength(msg, "utf8")],
+      );
+    }
+
+    // AG-CL-1: single exit → no alert
+    {
+      await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
+      await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
+      await insertExitLine(clAppId, "1 minute", "app container exited with code 127");
+      await request("POST", "/test/run-crash-loop-round");
+      const { rows } = await pool.query(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [clAppId],
+      );
+      rows[0].n === "0"
+        ? ok("AG-CL-1: single exit → no crash_loop alert")
+        : fail("AG-CL-1: single exit must not trigger alert", rows[0].n);
+    }
+
+    // AG-CL-2: two exits within 10 min → crash_loop alert fired
+    {
+      await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
+      await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
+      await insertAppLine(clAppId, "5 minutes", "Error: sh: next: not found");
+      await insertExitLine(clAppId, "4 minutes", "app container exited with code 127");
+      await insertExitLine(clAppId, "2 minutes", "restart count is 1/10");
+      await request("POST", "/test/run-crash-loop-round");
+      const { rows } = await pool.query<{ n: string; detail: Record<string, unknown> }>(
+        "SELECT COUNT(*) AS n, (SELECT detail FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop' LIMIT 1) AS detail FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [clAppId],
+      );
+      console.log(`  AG-CL-2: alert count=${rows[0].n} detail=${JSON.stringify(rows[0].detail)}`);
+      rows[0].n === "1"
+        ? ok("AG-CL-2: two exits → exactly 1 crash_loop alert")
+        : fail("AG-CL-2: expected 1 crash_loop alert", rows[0].n);
+      const detail = rows[0].detail as Record<string, unknown> | null;
+      (detail?.last_app_line as string)?.includes("sh: next: not found")
+        ? ok("AG-CL-2: detail.last_app_line contains the last app log line")
+        : fail("AG-CL-2: detail.last_app_line missing or wrong", String(detail?.last_app_line));
+    }
+
+    // AG-CL-3: two exits older than 10 min → no alert
+    {
+      await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
+      await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
+      await insertExitLine(clAppId, "15 minutes", "app container exited with code 1");
+      await insertExitLine(clAppId, "12 minutes", "app container exited with code 1");
+      await request("POST", "/test/run-crash-loop-round");
+      const { rows } = await pool.query(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [clAppId],
+      );
+      rows[0].n === "0"
+        ? ok("AG-CL-3: exits older than 10 min → no alert")
+        : fail("AG-CL-3: stale exits must not trigger alert", rows[0].n);
+    }
+
+    // AG-CL-4: deduplication — second round with same exits does not add a second alert
+    {
+      await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
+      await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
+      await insertExitLine(clAppId, "3 minutes", "app container exited with code 127");
+      await insertExitLine(clAppId, "1 minute", "restart count is 2/10");
+      await request("POST", "/test/run-crash-loop-round");
+      await request("POST", "/test/run-crash-loop-round");
+      const { rows } = await pool.query(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [clAppId],
+      );
+      rows[0].n === "1"
+        ? ok("AG-CL-4: second round with same state → no duplicate alert (6h dedup)")
+        : fail("AG-CL-4: deduplication must prevent duplicate alerts", rows[0].n);
+    }
+
+    // AG-CL-5: exit/restart lines are classified as 'platform' by ingest
+    {
+      const exitMsg = "app container exited with code 127";
+      const restartMsg = "restart count is 3/10";
+      const { classifySource } = require("../src/routes/logIngest") as typeof import("../src/routes/logIngest");
+      classifySource(null, exitMsg) === "platform"
+        ? ok("AG-CL-5: 'app container exited with code N' classified as platform")
+        : fail("AG-CL-5: exit message must be classified as platform");
+      classifySource(null, restartMsg) === "platform"
+        ? ok("AG-CL-5: 'restart count is N/N' classified as platform")
+        : fail("AG-CL-5: restart-count message must be classified as platform");
+      classifySource(null, "Error: sh: next: not found") === "app"
+        ? ok("AG-CL-5: app error log classified as app (not platform)")
+        : fail("AG-CL-5: app error log must remain 'app' source");
+    }
+
+    // Cleanup
+    await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
+    await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
+    await pool.query("DELETE FROM apps WHERE id = $1", [clAppId]);
   }
 
   // ════════════════════════════════════════════════════════════════════════════

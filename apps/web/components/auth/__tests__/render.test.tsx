@@ -130,11 +130,11 @@ describe("AuthCard – title and optional subtitle", () => {
 
   it("renders subtitle when provided", () => {
     render(
-      <AuthCard title="Sign in to Utir" subtitle="Your apps, live and private.">
+      <AuthCard title="Sign in to Utir" subtitle="Private hosting for apps you build with AI.">
         <span />
       </AuthCard>,
     );
-    expect(screen.getByText("Your apps, live and private.")).toBeInTheDocument();
+    expect(screen.getByText("Private hosting for apps you build with AI.")).toBeInTheDocument();
   });
 
   it("omits subtitle element when not provided", () => {
@@ -156,7 +156,7 @@ describe("Sign-in page – exact copy and no emoji", () => {
 
   it("renders correct subtitle", () => {
     render(<SignInPage />);
-    expect(screen.getByText("Your apps, live and private.")).toBeInTheDocument();
+    expect(screen.getByText("Private hosting for apps you build with AI.")).toBeInTheDocument();
   });
 
   it("renders label 'Email'", () => {
@@ -194,7 +194,7 @@ describe("Sign-up page – exact copy and no emoji", () => {
   it("renders correct subtitle", () => {
     render(<SignUpPage />);
     expect(
-      screen.getByText("Put your apps online, private to the people you choose."),
+      screen.getByText("Private hosting for apps you build with AI."),
     ).toBeInTheDocument();
   });
 

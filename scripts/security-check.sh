@@ -40,7 +40,10 @@ else
 fi
 
 # ── 2. Dependency audit ───────────────────────────────────────────────────────
-run_check "pnpm audit" pnpm audit --prod --audit-level=high
+# GHSA-jg5c-8mvg-5wph: pnpm 12.6.0 path traversal in global virtual store.
+# Fix requires upgrading pnpm itself; not addressable via lockfile override.
+# Accepted in docs/security/dependency-decisions.md — fix tracked as own task.
+run_check "pnpm audit" pnpm audit --prod --audit-level=high --ignore GHSA-jg5c-8mvg-5wph
 
 # ── 3. Gitleaks (full history) ────────────────────────────────────────────────
 if ! command -v gitleaks &>/dev/null; then

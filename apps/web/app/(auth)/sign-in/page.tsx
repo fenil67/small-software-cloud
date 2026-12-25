@@ -176,7 +176,7 @@ export default function SignInPage() {
   }
 
   return (
-    <AuthCard title="Sign in to Utir" subtitle="Your apps, live and private.">
+    <AuthCard title="Sign in to Utir" subtitle="Private hosting for apps you build with AI.">
       {step === "email" && (
         <>
           <OAuthButtons
