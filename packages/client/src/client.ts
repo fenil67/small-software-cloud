@@ -11,7 +11,7 @@ import fs from "fs";
 import path from "path";
 import FormData from "form-data";
 import axios from "axios";
-import { makeAxios, extractErrorMessage, extractSharingError, extractAppError } from "./http";
+import { makeAxios, extractErrorMessage, extractSharingError, extractAppError, throwIfInsufficientScope } from "./http";
 import { resolveConfig, SscConfig } from "./config";
 import { zipDirectory } from "./zip";
 import type {
@@ -285,6 +285,7 @@ export class SscClient {
       const { data } = await ax.get<AppEnvVar[]>(`/v1/apps/${appId}/env`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -296,6 +297,7 @@ export class SscClient {
       const { data } = await ax.put<{ ok: boolean; warning?: string }>(`/v1/apps/${appId}/env`, { name, value });
       return { warning: data.warning };
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -306,6 +308,7 @@ export class SscClient {
     try {
       await ax.delete(`/v1/apps/${appId}/env/${encodeURIComponent(name)}`);
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -317,6 +320,7 @@ export class SscClient {
       const { data } = await ax.post<EnvApplyResult>(`/v1/apps/${appId}/env/apply`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }

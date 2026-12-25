@@ -960,7 +960,7 @@ app.post("/test/gen-fly-toml", async (req, res) => {
         ? { kind: "python", server: "gunicorn", entrypoint: "app:app" }
         : kind === "dockerfile"
         ? { kind: "dockerfile" }
-        : { kind: "node", packageManager: "npm", startCommand: "node index.js", hasBuildScript: false };
+        : { kind: "node", packageManager: "npm", startCommand: "node index.js", hasBuildScript: false, skipPrune: false };
 
     if (kind === "static") {
       fs.writeFileSync(path.join(tmpDir, "index.html"), "<h1>test</h1>");

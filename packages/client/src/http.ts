@@ -1,6 +1,18 @@
 import axios, { AxiosInstance } from "axios";
 import type { SscConfig } from "./config";
 
+/**
+ * Thrown when the API returns 403 { error: "insufficient_scope", required: "<scope>" }.
+ * The CLI and MCP catch this to print an actionable error message that names the
+ * missing scope and links to where to create a key with that scope.
+ */
+export class InsufficientScopeError extends Error {
+  constructor(public readonly requiredScope: string) {
+    super(`insufficient_scope:${requiredScope}`);
+    this.name = "InsufficientScopeError";
+  }
+}
+
 export function makeAxios(config: SscConfig): AxiosInstance {
   return axios.create({
     baseURL: config.apiUrl,
@@ -41,6 +53,20 @@ export function extractAppError(err: unknown): string {
     if (status === 403) return "Not allowed";
   }
   return extractErrorMessage(err);
+}
+
+/**
+ * Throws InsufficientScopeError when the API returns 403 insufficient_scope.
+ * Call at the top of every catch block before extractErrorMessage.
+ */
+export function throwIfInsufficientScope(err: unknown): void {
+  if (axios.isAxiosError(err) && err.response?.status === 403) {
+    const body = err.response?.data as Record<string, unknown> | undefined;
+    if (body?.error === "insufficient_scope") {
+      const scope = typeof body?.required === "string" ? body.required : "manage";
+      throw new InsufficientScopeError(scope);
+    }
+  }
 }
 
 /** Extracts a user-facing message from an Axios error, including the server error code. */

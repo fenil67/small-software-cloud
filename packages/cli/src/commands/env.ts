@@ -1,5 +1,26 @@
-import { createInterface } from "readline";
-import { SscClient } from "@ssc/client";
+import { SscClient, InsufficientScopeError } from "@ssc/client";
+
+/** Human-readable error for 403 insufficient_scope on env routes. */
+function scopeErrorMessage(err: unknown): string | null {
+  if (!(err instanceof InsufficientScopeError)) return null;
+  const scope = err.requiredScope;
+  if (scope === "manage") {
+    return (
+      "This API key can't change environment variables. " +
+      "Create a key with the manage scope in the dashboard (Settings → API keys)."
+    );
+  }
+  if (scope === "read") {
+    return (
+      "This API key can't read environment variable names. " +
+      "Create a key with the read scope in the dashboard (Settings → API keys)."
+    );
+  }
+  return (
+    `This API key doesn't have the required '${scope}' scope. ` +
+    "Create a key with that scope in the dashboard (Settings → API keys)."
+  );
+}
 
 /** ssc env list <app-id> */
 export async function envList(appId: string): Promise<void> {
@@ -16,7 +37,7 @@ export async function envList(appId: string): Promise<void> {
       console.log(`  ${v.name.padEnd(32)} ${when}${by}`);
     }
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(scopeErrorMessage(err) ?? (err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }
@@ -56,7 +77,7 @@ export async function envSet(appId: string, name: string): Promise<void> {
     }
     console.log(`Set ${name}. Changes take effect on next deploy or after 'ssc env apply'.`);
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(scopeErrorMessage(err) ?? (err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }
@@ -68,7 +89,7 @@ export async function envUnset(appId: string, name: string): Promise<void> {
     await client.unsetEnv(appId, name);
     console.log(`Removed ${name}.`);
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(scopeErrorMessage(err) ?? (err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }
@@ -84,7 +105,7 @@ export async function envApply(appId: string): Promise<void> {
       console.log(`Updated ${result.updated} machine${result.updated === 1 ? "" : "s"}.`);
     }
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+    console.error(scopeErrorMessage(err) ?? (err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }
@@ -92,40 +113,38 @@ export async function envApply(appId: string): Promise<void> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function promptSecret(prompt: string): Promise<string> {
+  // No readline.createInterface — readline echoes keystrokes via its own output
+  // handler even when setRawMode(true) is active. We manage raw mode + data
+  // events directly so the terminal never sees what the user types.
   return new Promise((resolve) => {
-    const rl = createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-    // Hide characters while typing (write prompt manually, suppress echoed input)
+    const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void };
     process.stdout.write(prompt);
-    // Temporarily suppress stdin echo
-    if (process.stdin.isTTY) {
-      (process.stdin as NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void }).setRawMode?.(true);
-    }
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    stdin.setEncoding("utf8");
     let value = "";
-    process.stdin.on("data", function onData(char: Buffer | string) {
-      const s = char.toString();
+
+    function onData(char: Buffer | string) {
+      const s = Buffer.isBuffer(char) ? char.toString("utf8") : (char as string);
       if (s === "\r" || s === "\n") {
-        process.stdin.removeListener("data", onData);
-        if (process.stdin.isTTY) {
-          (process.stdin as NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void }).setRawMode?.(false);
-        }
+        stdin.removeListener("data", onData);
+        stdin.setRawMode?.(false);
+        stdin.pause();
         process.stdout.write("\n");
-        rl.close();
         resolve(value);
       } else if (s === "\x03") {
         // Ctrl-C
         process.stdout.write("\n");
         process.exit(0);
       } else if (s === "\x7f" || s === "\x08") {
-        // Backspace
+        // Backspace — remove last character silently
         value = value.slice(0, -1);
       } else {
         value += s;
       }
-    });
+    }
+
+    stdin.on("data", onData);
   });
 }
 

@@ -17,7 +17,7 @@ import path from "path";
 
 export type AppType =
   | { kind: "dockerfile" }
-  | { kind: "node"; packageManager: "npm" | "pnpm" | "yarn"; startCommand: string; hasBuildScript: boolean; port?: number }
+  | { kind: "node"; packageManager: "npm" | "pnpm" | "yarn"; startCommand: string; hasBuildScript: boolean; skipPrune: boolean; port?: number }
   | { kind: "python"; server: "gunicorn" | "uvicorn"; entrypoint: string; port?: number }
   | { kind: "static" }
   | { kind: "static-build"; packageManager: "npm" | "pnpm" | "yarn"; outputDir: string; buildCmd?: string };
@@ -224,8 +224,16 @@ export async function detectAppType(dir: string): Promise<AppType> {
     }
 
     const hasBuildScript = !!buildCommand;
+
+    // next start needs TypeScript at runtime to load next.config.ts / next.config.mts.
+    // npm prune --omit=dev removes typescript (a devDependency), causing next start to
+    // try to install it inside the running container and then exit when it can't.
+    // Skip prune when any TS-extension next.config file is present.
+    const hasNextConfigTs = entries.some((e) => /^next\.config\.(ts|mts)$/i.test(e));
+    const skipPrune = hasNext && hasNextConfigTs;
+
     const port = utir?.port;
-    return { kind: "node", packageManager: pm, startCommand: resolvedStart, hasBuildScript, ...(port !== undefined ? { port } : {}) };
+    return { kind: "node", packageManager: pm, startCommand: resolvedStart, hasBuildScript, skipPrune, ...(port !== undefined ? { port } : {}) };
   }
 
   // ─── 4. Python ────────────────────────────────────────────────────────────
