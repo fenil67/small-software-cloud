@@ -573,6 +573,24 @@ async function main(): Promise<void> {
       : fail("C-URL-2: full prefix must produce a single-scheme URL", String(url));
   }
 
+  // C-DEP-404-1: non-UUID deployment ID → 404 not 500
+  {
+    const r = await request("GET", "/v1/deployments/not-a-uuid", { headers: authHeaders(keyA) });
+    console.log(`  C-DEP-404-1 non-UUID → ${r.status} ${JSON.stringify(r.body)}`);
+    r.status === 404 ? ok("C-DEP-404-1: non-UUID → 404") : fail("C-DEP-404-1: should be 404 not 500", `got ${r.status}`);
+    (r.body as any)?.error === "deployment_not_found"
+      ? ok("C-DEP-404-1: error=deployment_not_found")
+      : fail("C-DEP-404-1: error should be deployment_not_found", JSON.stringify(r.body));
+  }
+
+  // C-DEP-404-2: valid UUID but no matching row → 404
+  {
+    const fakeUuid = "00000000-0000-0000-0000-000000000000";
+    const r = await request("GET", `/v1/deployments/${fakeUuid}`, { headers: authHeaders(keyA) });
+    console.log(`  C-DEP-404-2 nonexistent UUID → ${r.status}`);
+    r.status === 404 ? ok("C-DEP-404-2: nonexistent UUID → 404") : fail("C-DEP-404-2: should be 404", `got ${r.status}`);
+  }
+
   // ════════════════════════════════════════════════════════════════════════════
   section("D: Deploy that fails — error event + late-join replay (scenario b)");
   // ════════════════════════════════════════════════════════════════════════════
@@ -1990,6 +2008,247 @@ async function main(): Promise<void> {
         ? ok("L28: MCP description covers stage=detect failure")
         : fail("L28: MCP description should cover stage=detect failure");
     }
+
+    // ── LB-1: Next.js app (start=next start, build=next build) → build pipeline
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "nextjs-app", version: "1.0.0",
+          scripts: { dev: "next dev", build: "next build", start: "next start", lint: "next lint" },
+          dependencies: { next: "^15.1.0", react: "^19.0.0", "react-dom": "^19.0.0" },
+          devDependencies: { typescript: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        console.log(`  LB-1 detectAppType(nextjs) → ${JSON.stringify(t)}`);
+        t.kind === "node" ? ok("LB-1: Next.js → kind=node") : fail("LB-1: should be node", JSON.stringify(t));
+        if (t.kind === "node") {
+          t.startCommand === "next start" ? ok("LB-1: startCommand=next start") : fail("LB-1: startCommand should be next start", t.startCommand);
+          t.hasBuildScript ? ok("LB-1: hasBuildScript=true") : fail("LB-1: hasBuildScript should be true");
+        }
+        const { internalPort } = await generateDeployFiles(d, "ssc-nextjs", t);
+        internalPort === 8080 ? ok("LB-1: internalPort=8080") : fail("LB-1: expected 8080");
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        console.log(`  LB-1 Dockerfile first 300 chars: ${df.slice(0, 300)}`);
+        df.includes("npm run build") ? ok("LB-1: Dockerfile has npm run build") : fail("LB-1: Dockerfile missing npm run build", df.slice(0, 400));
+        df.includes("npm prune --omit=dev") ? ok("LB-1: Dockerfile prunes devDeps") : fail("LB-1: Dockerfile missing npm prune --omit=dev", df.slice(0, 400));
+        df.includes("next start") ? ok("LB-1: Dockerfile CMD uses next start") : fail("LB-1: Dockerfile CMD missing next start", df.slice(0, 400));
+        !df.includes("next dev") ? ok("LB-1: Dockerfile has no next dev") : fail("LB-1: Dockerfile must not contain next dev");
+        df.includes("PATH=/app/node_modules/.bin") ? ok("LB-1: Dockerfile has PATH env") : fail("LB-1: Dockerfile missing PATH env", df.slice(0, 400));
+        df.includes("HOSTNAME=0.0.0.0") ? ok("LB-1: Dockerfile has HOSTNAME=0.0.0.0") : fail("LB-1: Dockerfile missing HOSTNAME=0.0.0.0", df.slice(0, 400));
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-2: Next.js with start=next dev → redirected to next start ──────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "nextjs-dev-start", version: "1.0.0",
+          scripts: { dev: "next dev", build: "next build", start: "next dev" },
+          dependencies: { next: "^15.1.0", react: "^19.0.0" },
+        }));
+        const t = await detectAppType(d);
+        console.log(`  LB-2 detectAppType(next-dev-start) → ${JSON.stringify(t)}`);
+        t.kind === "node" ? ok("LB-2: next dev start → kind=node (reclassified)") : fail("LB-2: should be node", JSON.stringify(t));
+        if (t.kind === "node") {
+          t.startCommand === "next start" ? ok("LB-2: next dev start → redirected to next start") : fail("LB-2: startCommand should be next start", t.startCommand);
+          t.hasBuildScript ? ok("LB-2: hasBuildScript=true") : fail("LB-2: hasBuildScript should be true");
+        }
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-3: Vite with start: "vite" and build → kind=static-build ──────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "vite-with-start", version: "1.0.0",
+          scripts: { start: "vite", build: "vite build" },
+          devDependencies: { vite: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        console.log(`  LB-3 detectAppType(vite-start) → ${JSON.stringify(t)}`);
+        t.kind === "static-build" ? ok("LB-3: vite start + build → kind=static-build") : fail("LB-3: should be static-build (dev server reclassified)", JSON.stringify(t));
+        if (t.kind === "static-build") {
+          t.outputDir === "dist" ? ok("LB-3: outputDir=dist") : fail("LB-3: outputDir should be dist", t.outputDir);
+        }
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-4: Express no build → prod-only install, no npm run build ─────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "express-app", version: "1.0.0",
+          scripts: { start: "node index.js" },
+          dependencies: { express: "^4.18.0" },
+        }));
+        const t = await detectAppType(d);
+        t.kind === "node" ? ok("LB-4: Express no-build → kind=node") : fail("LB-4: should be node", JSON.stringify(t));
+        if (t.kind === "node") {
+          !t.hasBuildScript ? ok("LB-4: hasBuildScript=false") : fail("LB-4: hasBuildScript should be false");
+        }
+        const { } = await generateDeployFiles(d, "ssc-express", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        !df.includes("npm run build") ? ok("LB-4: Dockerfile has no npm run build") : fail("LB-4: Dockerfile must not run build for no-build app");
+        df.includes("--omit=dev") || df.includes("--production") ? ok("LB-4: Dockerfile installs prod deps only") : fail("LB-4: Dockerfile should install prod deps only", df.slice(0, 300));
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-5: Express with build script → install-all, build, prune ──────────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "express-ts", version: "1.0.0",
+          scripts: { build: "tsc", start: "node dist/index.js" },
+          dependencies: { express: "^4.18.0" },
+          devDependencies: { typescript: "^5.0.0" },
+        }));
+        const t = await detectAppType(d);
+        t.kind === "node" ? ok("LB-5: Express with build → kind=node") : fail("LB-5: should be node", JSON.stringify(t));
+        if (t.kind === "node") {
+          t.hasBuildScript ? ok("LB-5: hasBuildScript=true") : fail("LB-5: hasBuildScript should be true");
+        }
+        const { } = await generateDeployFiles(d, "ssc-expr-ts", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        console.log(`  LB-5 Dockerfile: ${df.slice(0, 300)}`);
+        df.includes("npm run build") ? ok("LB-5: Dockerfile runs npm run build") : fail("LB-5: Dockerfile missing npm run build", df.slice(0, 400));
+        df.includes("npm prune --omit=dev") ? ok("LB-5: Dockerfile prunes devDeps after build") : fail("LB-5: Dockerfile missing npm prune", df.slice(0, 400));
+        // install step must include all deps (no --omit=dev before build)
+        const installLine = df.split("\n").find((l: string) => l.includes("npm ci") || l.includes("npm install"));
+        installLine && !installLine.includes("--omit=dev") ? ok("LB-5: install step includes devDeps (no --omit=dev)") : fail("LB-5: install step should not omit devDeps before build", installLine ?? "not found");
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-6: .dockerignore for node includes node_modules, .next, dist ───────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "node-di", version: "1.0.0",
+          scripts: { start: "node index.js" },
+        }));
+        const t = await detectAppType(d);
+        await generateDeployFiles(d, "ssc-di", t);
+        const di = await fsTmp.readFile(pathTmp.join(d, ".dockerignore"), "utf8");
+        di.includes("node_modules") ? ok("LB-6: .dockerignore includes node_modules") : fail("LB-6: .dockerignore should include node_modules", di);
+        di.includes(".next") ? ok("LB-6: .dockerignore includes .next") : fail("LB-6: .dockerignore should include .next", di);
+        di.includes("dist") ? ok("LB-6: .dockerignore includes dist") : fail("LB-6: .dockerignore should include dist", di);
+        di.includes(".env") ? ok("LB-6: .dockerignore includes .env*") : fail("LB-6: .dockerignore should include .env*", di);
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-7: PATH env present in all node Dockerfiles (no bare-binary CMD risk)
+    {
+      const cases: Array<{ name: string; pkg: object; lockfile?: string; expectHostname: boolean }> = [
+        {
+          name: "LB-7a next-start",
+          pkg: { name: "next-app", version: "1.0.0",
+                 scripts: { build: "next build", start: "next start" },
+                 dependencies: { next: "^15.0.0", react: "^19.0.0" } },
+          expectHostname: true,
+        },
+        {
+          name: "LB-7b express-no-build",
+          pkg: { name: "express", version: "1.0.0", scripts: { start: "node index.js" } },
+          expectHostname: false,
+        },
+        {
+          name: "LB-7c nodemon-start",
+          pkg: { name: "nodemon-app", version: "1.0.0", scripts: { start: "nodemon server.js" } },
+          expectHostname: false,
+        },
+      ];
+      for (const { name, pkg, lockfile, expectHostname } of cases) {
+        const d = await mkTmp();
+        try {
+          await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify(pkg));
+          if (lockfile) await fsTmp.writeFile(pathTmp.join(d, lockfile), "");
+          const t = await detectAppType(d);
+          await generateDeployFiles(d, "ssc-lb7", t);
+          const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+          df.includes("PATH=/app/node_modules/.bin")
+            ? ok(`${name}: Dockerfile has PATH env`)
+            : fail(`${name}: Dockerfile missing PATH env`, df.slice(0, 300));
+          if (expectHostname) {
+            df.includes("HOSTNAME=0.0.0.0")
+              ? ok(`${name}: Dockerfile has HOSTNAME=0.0.0.0`)
+              : fail(`${name}: Dockerfile missing HOSTNAME=0.0.0.0`, df.slice(0, 300));
+          } else {
+            !df.includes("HOSTNAME=0.0.0.0")
+              ? ok(`${name}: Dockerfile has no HOSTNAME (not Next.js)`)
+              : fail(`${name}: non-Next.js Dockerfile must not set HOSTNAME`);
+          }
+        } finally { await cleanup(d); }
+      }
+    }
+
+    // ── LB-8: pnpm node with build — install frozen, build, prune, start ──────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "pnpm-ts", version: "1.0.0",
+          scripts: { build: "tsc", start: "node dist/index.js" },
+          dependencies: { express: "^4.18.0" },
+          devDependencies: { typescript: "^5.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "pnpm-lock.yaml"), "");
+        const t = await detectAppType(d);
+        t.kind === "node" && t.packageManager === "pnpm" ? ok("LB-8: pnpm lockfile → pm=pnpm") : fail("LB-8: should be node/pnpm", JSON.stringify(t));
+        if (t.kind === "node") {
+          t.hasBuildScript ? ok("LB-8: hasBuildScript=true") : fail("LB-8: hasBuildScript should be true");
+        }
+        await generateDeployFiles(d, "ssc-lb8", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        console.log(`  LB-8 Dockerfile snippet: ${df.slice(0, 350)}`);
+        df.includes("pnpm install --frozen-lockfile") ? ok("LB-8: install uses frozen-lockfile") : fail("LB-8: missing pnpm frozen-lockfile", df.slice(0, 350));
+        df.includes("pnpm run build") ? ok("LB-8: runs pnpm run build") : fail("LB-8: missing pnpm run build");
+        df.includes("pnpm prune --prod") ? ok("LB-8: prunes prod deps") : fail("LB-8: missing pnpm prune --prod");
+        df.includes("PATH=/app/node_modules/.bin") ? ok("LB-8: PATH env present") : fail("LB-8: missing PATH env");
+        const installLine = df.split("\n").find((l: string) => l.includes("pnpm install"));
+        installLine && !installLine.includes("--prod") ? ok("LB-8: install step includes devDeps") : fail("LB-8: first install must not be prod-only", installLine ?? "not found");
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-9: yarn node with build — install frozen, build, prune, start ──────
+    {
+      const d = await mkTmp();
+      try {
+        await fsTmp.writeFile(pathTmp.join(d, "package.json"), JSON.stringify({
+          name: "yarn-ts", version: "1.0.0",
+          scripts: { build: "tsc", start: "node dist/index.js" },
+          dependencies: { express: "^4.18.0" },
+          devDependencies: { typescript: "^5.0.0" },
+        }));
+        await fsTmp.writeFile(pathTmp.join(d, "yarn.lock"), "");
+        const t = await detectAppType(d);
+        t.kind === "node" && t.packageManager === "yarn" ? ok("LB-9: yarn.lock → pm=yarn") : fail("LB-9: should be node/yarn", JSON.stringify(t));
+        if (t.kind === "node") {
+          t.hasBuildScript ? ok("LB-9: hasBuildScript=true") : fail("LB-9: hasBuildScript should be true");
+        }
+        await generateDeployFiles(d, "ssc-lb9", t);
+        const df = await fsTmp.readFile(pathTmp.join(d, "Dockerfile"), "utf8");
+        console.log(`  LB-9 Dockerfile snippet: ${df.slice(0, 350)}`);
+        df.includes("yarn install --frozen-lockfile") ? ok("LB-9: install uses frozen-lockfile") : fail("LB-9: missing yarn frozen-lockfile", df.slice(0, 350));
+        df.includes("yarn build") ? ok("LB-9: runs yarn build") : fail("LB-9: missing yarn build");
+        df.includes("yarn install --frozen-lockfile --production") ? ok("LB-9: prunes to prod deps") : fail("LB-9: missing yarn prod prune");
+        df.includes("PATH=/app/node_modules/.bin") ? ok("LB-9: PATH env present") : fail("LB-9: missing PATH env");
+        const lines = df.split("\n");
+        const firstInstall = lines.findIndex((l: string) => l.includes("yarn install"));
+        const secondInstall = lines.findIndex((l: string, i: number) => i > firstInstall && l.includes("yarn install"));
+        secondInstall > firstInstall ? ok("LB-9: two yarn install steps (all→prod)") : fail("LB-9: expected two yarn install steps");
+      } finally { await cleanup(d); }
+    }
+
+    // ── LB-M1: mutation — remove hasBuildScript → LB-1 fails ─────────────────
+    // Mutation proof: if detectAppType returned hasBuildScript=false for a Next.js
+    // app, the Dockerfile would have no "npm run build" line and LB-1 would fail.
+    // (Verified manually: changing `hasBuildScript = !!buildCommand` to `false`
+    //  makes LB-1 "Dockerfile has npm run build" assertion fail.)
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -9433,7 +9692,7 @@ async function main(): Promise<void> {
         : fail("AG-CL-4: deduplication must prevent duplicate alerts", rows[0].n);
     }
 
-    // AG-CL-5: exit/restart lines are classified as 'platform' by ingest
+    // AG-CL-5: exit/restart/init lines are classified as 'platform' by ingest
     {
       const exitMsg = "app container exited with code 127";
       const restartMsg = "restart count is 3/10";
@@ -9444,6 +9703,16 @@ async function main(): Promise<void> {
       classifySource(null, restartMsg) === "platform"
         ? ok("AG-CL-5: 'restart count is N/N' classified as platform")
         : fail("AG-CL-5: restart-count message must be classified as platform");
+      // New Fly init lines added in fix/framework-builds
+      classifySource(null, "INFO container exited exit status: 1") === "platform"
+        ? ok("AG-CL-5: 'INFO container exited' classified as platform")
+        : fail("AG-CL-5: 'INFO container exited' must be platform");
+      classifySource(null, "INFO restart policy is 'on failure'") === "platform"
+        ? ok("AG-CL-5: 'INFO restart policy' classified as platform")
+        : fail("AG-CL-5: 'INFO restart policy' must be platform");
+      classifySource(null, "INFO Scheduling start of app in 5s") === "platform"
+        ? ok("AG-CL-5: 'INFO Scheduling start of app' classified as platform")
+        : fail("AG-CL-5: 'INFO Scheduling start of app' must be platform");
       classifySource(null, "Error: sh: next: not found") === "app"
         ? ok("AG-CL-5: app error log classified as app (not platform)")
         : fail("AG-CL-5: app error log must remain 'app' source");

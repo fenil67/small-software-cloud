@@ -4,9 +4,6 @@ packages:
 allowBuilds:
   '@clerk/shared': true
   esbuild: false
-auditConfig:
-  ignoreGhsas:
-    - GHSA-jg5c-8mvg-5wph
 overrides:
   cross-spawn: "^7.1.1"
   "@typescript-eslint/typescript-estree>minimatch": "^11.0.8"

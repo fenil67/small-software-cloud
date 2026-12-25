@@ -1,29 +1,10 @@
 # Dependency Security Decisions
 
-Date: 2026-11-15 (updated 2026-12-21)
+Date: 2026-11-15 (updated 2026-12-25)
 Audited with: `pnpm audit` / `pnpm audit --prod`
 Post-upgrade state: vitest 4.1.12 installed; all 6 vitest/tinypool/mocker advisories resolved.
 axios bumped to ^1.21.0 (2026-12-21) — resolves GHSA-6746-99mh-37fc (axios prototype pollution via unsubscribe, high).
-
----
-
-## Accepted findings
-
-### 0. pnpm 12.6.0 — GHSA-jg5c-8mvg-5wph (critical, path: packageManagerDependencies>pnpm)
-
-| Field | Value |
-|---|---|
-| Package | `pnpm@12.6.0` (the monorepo tool itself) |
-| Advisory | GHSA-jg5c-8mvg-5wph |
-| Severity | Critical |
-| Patched in | `pnpm >= 12.10.0` |
-| Dep path | `packageManagerDependencies>pnpm` |
-
-**Why not fixed inline:** `packageManagerDependencies>pnpm` is pnpm reporting its own installed version. The only fix is to upgrade the pnpm tool itself; a lockfile override cannot address this. Upgrading pnpm requires changing `packageManager` in `package.json` and updating CI — a separate task.
-
-**Why low risk in this deployment:** The vulnerability requires a malicious package to include a crafted `version` field that uses path traversal to write outside the global virtual store. This applies when running `pnpm install` with untrusted third-party packages in an environment where the global store is shared. We do not install untrusted packages in Railway production builds (all packages come from our lockfile). The attack surface does not apply to our deployment model.
-
-**Decision:** Accept until pnpm is upgraded as a standalone task. Track in Notion Work Board.
+pnpm bumped to 12.10.0 (2026-12-25) — resolves GHSA-jg5c-8mvg-5wph (pnpm path traversal in global virtual store, critical).
 
 ---
 
