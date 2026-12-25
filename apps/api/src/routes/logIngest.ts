@@ -47,6 +47,9 @@ const PLATFORM_PATTERNS: RegExp[] = [
   /^INFO Nothing else to do, stopping/i,            // " INFO Nothing else to do, stopping..."
   /^INFO system service \w+ exited on shutdown/i,   // "INFO system service api_proxy|hallpass exited on shutdown …"
   /^INFO Starting pilot/i,                          // " INFO Starting pilot (commit: …)"
+  /^INFO container exited/i,                        // " INFO container exited exit status: 1"
+  /^INFO restart policy/i,                          // " INFO restart policy is 'on failure'"
+  /^INFO Scheduling start of app/i,                 // " INFO Scheduling start of app in …"
   /^ERROR pidfd_send_signal failed/i,               // " ERROR pidfd_send_signal failed: No such process (os error 3)"
   // Container lifecycle (exact names only — avoids "app container stopped responding" etc.)
   /^(app|proxy) container (stopped|started|unhealthy|healthy)$/i,

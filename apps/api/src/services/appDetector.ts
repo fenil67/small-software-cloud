@@ -17,7 +17,7 @@ import path from "path";
 
 export type AppType =
   | { kind: "dockerfile" }
-  | { kind: "node"; packageManager: "npm" | "pnpm" | "yarn"; startCommand: string; port?: number }
+  | { kind: "node"; packageManager: "npm" | "pnpm" | "yarn"; startCommand: string; hasBuildScript: boolean; port?: number }
   | { kind: "python"; server: "gunicorn" | "uvicorn"; entrypoint: string; port?: number }
   | { kind: "static" }
   | { kind: "static-build"; packageManager: "npm" | "pnpm" | "yarn"; outputDir: string; buildCmd?: string };
@@ -159,7 +159,7 @@ export async function detectAppType(dir: string): Promise<AppType> {
     }
 
     const scripts = (pkg.scripts as Record<string, string>) ?? {};
-    const startCommand = utir?.start ?? scripts.start ?? scripts["start:prod"] ?? null;
+    const rawStartCommand = utir?.start ?? scripts.start ?? scripts["start:prod"] ?? null;
     const buildCommand = scripts.build ?? null;
 
     const pm = has("pnpm-lock.yaml")
@@ -168,25 +168,44 @@ export async function detectAppType(dir: string): Promise<AppType> {
       ? "yarn"
       : "npm";
 
+    const allDeps: Record<string, string> = {
+      ...((pkg.dependencies as Record<string, string>) ?? {}),
+      ...((pkg.devDependencies as Record<string, string>) ?? {}),
+    };
+    const hasVite =
+      "vite" in allDeps ||
+      entries.some((e) => /^vite\.config\./i.test(e));
+    const hasReactScripts = "react-scripts" in allDeps;
+    const hasNext = "next" in allDeps;
+
+    // Commands that are static-site dev servers: Vite and CRA.
+    // When one of these is the start command and a build script exists, treat the
+    // app as a static-build (nginx-served). NOT for Next.js — Next.js is a
+    // server-rendered framework whose dev-server is replaced with "next start".
+    const isStaticDevServer = (cmd: string | null): boolean => {
+      if (!cmd) return false;
+      const c = cmd.trim();
+      return (
+        /^(npx\s+)?vite(\s+(dev|preview))?(\s|$)/.test(c) ||
+        /^react-scripts\s+start(\s|$)/.test(c)
+      );
+    };
+
     // static-build: has a build script but no start/main → Vite, CRA, etc.
-    // Checked BEFORE the "no start script" error so a Vite project is never
-    // rejected with a confusing "add a start script" message.
+    // Also reclassify when start is a static dev-server (vite, react-scripts start)
+    // and there is a build script.
     // Skip this branch when utir.json explicitly sets type=node.
-    if (buildCommand && !startCommand && !pkg.main && utir?.type !== "node") {
-      const allDeps: Record<string, string> = {
-        ...((pkg.dependencies as Record<string, string>) ?? {}),
-        ...((pkg.devDependencies as Record<string, string>) ?? {}),
-      };
-      const hasVite =
-        "vite" in allDeps ||
-        entries.some((e) => /^vite\.config\./i.test(e));
-      const hasReactScripts = "react-scripts" in allDeps;
+    if (
+      buildCommand &&
+      utir?.type !== "node" &&
+      (!rawStartCommand && !pkg.main || isStaticDevServer(rawStartCommand))
+    ) {
       const outputDir = utir?.output ?? (hasVite ? "dist" : hasReactScripts ? "build" : "dist");
       const buildCmd = utir?.build ?? undefined;
       return { kind: "static-build", packageManager: pm, outputDir, ...(buildCmd !== undefined ? { buildCmd } : {}) };
     }
 
-    if (!startCommand && !pkg.main) {
+    if (!rawStartCommand && !pkg.main) {
       throw new Error(
         withUtirHint(
           'Found package.json but no "start" script, "build" script, or "main" field. ' +
@@ -197,9 +216,16 @@ export async function detectAppType(dir: string): Promise<AppType> {
       );
     }
 
-    const resolvedStart = startCommand ?? `node ${pkg.main}`;
+    // Resolve start command: replace "next dev" with "next start" so the
+    // production image never runs the Next.js development server.
+    let resolvedStart = rawStartCommand ?? `node ${pkg.main}`;
+    if (/^next\s+dev(\s|$)/.test(resolvedStart.trim()) && hasNext) {
+      resolvedStart = "next start";
+    }
+
+    const hasBuildScript = !!buildCommand;
     const port = utir?.port;
-    return { kind: "node", packageManager: pm, startCommand: resolvedStart, ...(port !== undefined ? { port } : {}) };
+    return { kind: "node", packageManager: pm, startCommand: resolvedStart, hasBuildScript, ...(port !== undefined ? { port } : {}) };
   }
 
   // ─── 4. Python ────────────────────────────────────────────────────────────

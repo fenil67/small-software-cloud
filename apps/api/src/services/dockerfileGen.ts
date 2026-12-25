@@ -151,15 +151,67 @@ export async function readEnginesNode(dir: string): Promise<string | undefined> 
 
 // ─── Node.js ──────────────────────────────────────────────────────────────────
 
-function nodeDockerfile(pm: "npm" | "pnpm" | "yarn", startCmd: string, nodeMajor: number = 20, appPort: number = APP_PORT): string {
+function nodeDockerfile(
+  pm: "npm" | "pnpm" | "yarn",
+  startCmd: string,
+  nodeMajor: number = 20,
+  appPort: number = APP_PORT,
+  hasBuildScript = false,
+): string {
+  // node_modules/.bin is not on PATH in a plain sh invocation inside Docker.
+  // Any start command that calls a local binary (next, nodemon, tsx, remix-serve …)
+  // would fail with "sh: <bin>: not found" without this.
+  const pathEnv = "ENV PATH=/app/node_modules/.bin:$PATH";
+
+  // Next.js listens on 127.0.0.1 by default; HOSTNAME overrides that.
+  const isNextStart = /\bnext\s+start\b/.test(startCmd);
+  const hostnameEnv = isNextStart ? "\nENV HOSTNAME=0.0.0.0" : "";
+
+  if (hasBuildScript) {
+    // Install all deps (including devDeps for the build), run build, prune devDeps.
+    const installAllCmd =
+      pm === "pnpm"
+        ? "RUN npm install -g pnpm && pnpm install --frozen-lockfile"
+        : pm === "yarn"
+        ? "RUN yarn install --frozen-lockfile"
+        : "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi";
+
+    const buildCmd =
+      pm === "pnpm" ? "RUN pnpm run build"
+      : pm === "yarn" ? "RUN yarn build"
+      : "RUN npm run build";
+
+    const pruneCmd =
+      pm === "pnpm" ? "RUN pnpm prune --prod"
+      : pm === "yarn" ? "RUN yarn install --frozen-lockfile --production --ignore-scripts"
+      : "RUN npm prune --omit=dev";
+
+    return `FROM node:${nodeMajor}-alpine
+WORKDIR /app
+
+COPY package*.json ${pm === "pnpm" ? "pnpm-lock.yaml* " : pm === "yarn" ? "yarn.lock* " : ""}./
+${installAllCmd}
+
+COPY . .
+
+${buildCmd}
+${pruneCmd}
+
+${pathEnv}
+ENV PORT=${appPort}
+ENV NODE_ENV=production${hostnameEnv}
+EXPOSE ${appPort}
+
+CMD ${JSON.stringify(["sh", "-c", startCmd])}
+`;
+  }
+
+  // No build script: install prod deps only.
   const installCmd =
     pm === "pnpm"
-      ? "RUN npm install -g pnpm && pnpm install --frozen-lockfile"
+      ? "RUN npm install -g pnpm && pnpm install --frozen-lockfile --prod"
       : pm === "yarn"
-      ? "RUN yarn install --frozen-lockfile"
-      // npm ci requires a lockfile; use it when one was committed, otherwise
-      // fall back to npm install. The lockfile presence determines pm="npm"
-      // detection, so check at build time by testing for package-lock.json.
+      ? "RUN yarn install --frozen-lockfile --production"
       : "RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi";
 
   return `FROM node:${nodeMajor}-alpine
@@ -170,8 +222,9 @@ ${installCmd}
 
 COPY . .
 
+${pathEnv}
 ENV PORT=${appPort}
-ENV NODE_ENV=production
+ENV NODE_ENV=production${hostnameEnv}
 EXPOSE ${appPort}
 
 CMD ${JSON.stringify(["sh", "-c", startCmd])}
@@ -305,7 +358,7 @@ EXPOSE ${APP_PORT}
 // .dockerignore only controls what is SENT INTO the build context, not what
 // is already in the directory when docker build runs).
 const STATIC_DOCKERIGNORE = `.git\n.*\n**/.*\n*.pem\n*.key\nid_rsa*\nDockerfile\nfly.toml\n`;
-const NODE_PYTHON_DOCKERIGNORE = `.git\n`;
+const NODE_PYTHON_DOCKERIGNORE = `.git\nnode_modules\n.next\ndist\n.env*\n`;
 // static-build: exclude .git and node_modules (the build stage installs fresh).
 const STATIC_BUILD_DOCKERIGNORE = `.git\nnode_modules\n`;
 
@@ -368,10 +421,11 @@ export async function generateDeployFiles(
       const appPort = appType.port ?? APP_PORT;
       const enginesNode = await readEnginesNode(dir);
       const { major, isDefault } = pickNodeMajor(enginesNode);
+      const buildNote = appType.hasBuildScript ? ", running npm run build" : "";
       nodeVersionLog = isDefault
-        ? `Node.js: defaulting to node:${major}-alpine`
-        : `Node.js: using node:${major}-alpine (from engines.node "${enginesNode}")`;
-      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort);
+        ? `Node.js: defaulting to node:${major}-alpine${buildNote}`
+        : `Node.js: using node:${major}-alpine (from engines.node "${enginesNode}")${buildNote}`;
+      dockerfile = nodeDockerfile(appType.packageManager, appType.startCommand, major, appPort, appType.hasBuildScript);
       await fs.writeFile(path.join(dir, ".dockerignore"), NODE_PYTHON_DOCKERIGNORE);
       await fs.writeFile(path.join(dir, "Dockerfile"), dockerfile);
       await fs.writeFile(resolvedFlyTomlPath, flyToml(appName, appId ?? "", appPort, appSecretNames, appDisplayName));

@@ -19,8 +19,15 @@ async function resolveCallerOrgId(req: Request): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 deploymentsRouter.get("/:id", requireScope("read"), asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
+
+  if (!UUID_RE.test(id)) {
+    res.status(404).json({ error: "deployment_not_found" });
+    return;
+  }
 
   const callerOrgId = await resolveCallerOrgId(req);
   if (!callerOrgId) {
