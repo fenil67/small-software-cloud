@@ -336,6 +336,7 @@ const _missingFlyAppIds = new Set<string>();
 let _destroyFailuresRemaining = 0;
 let _flyErrorMode = false;
 let _egressFailMode = false;
+let _egressDeleteFailMode = false;
 let _listMachinesResult: Array<{ id: string; state?: string }> = [{ id: "test-machine-1" }];
 // AF5: when true, destroyMachine always throws — used to test destroy_error:true
 let _destroyMachineFailMode = false;
@@ -349,9 +350,20 @@ flyModule.checkFlyAppExists = async (name: string): Promise<boolean> => {
   if (_missingFlyAppIds.has(name)) return false;
   return _checkExistsResult;
 };
-flyModule.createEgressPolicy = async (appName: string) => {
-  _flyCallLog.push({ fn: "createEgressPolicy", arg: appName, body: flyModule.EGRESS_POLICY_BODY });
+flyModule.createEgressPolicy = async (appName: string, body: Record<string, unknown>) => {
+  _flyCallLog.push({ fn: "createEgressPolicy", arg: appName, body });
   if (_egressFailMode) throw new Error("network policy creation failed (test)");
+};
+// Default list: empty (no existing policies). Tests that need an existing policy
+// set this via POST /test/set-egress-policies.
+let _listEgressPoliciesResult: Array<{ id: string; name: string }> = [];
+flyModule.listEgressPolicies = async (appName: string) => {
+  _flyCallLog.push({ fn: "listEgressPolicies", arg: appName });
+  return [..._listEgressPoliciesResult];
+};
+flyModule.deleteEgressPolicy = async (appName: string, policyId: string) => {
+  _flyCallLog.push({ fn: "deleteEgressPolicy", arg: appName, body: { id: policyId } });
+  if (_egressDeleteFailMode) throw new Error("delete policy failed (test)");
 };
 flyModule.listMachines = async (appName: string) => {
   _flyCallLog.push({ fn: "listMachines", arg: appName });
@@ -886,6 +898,43 @@ app.post("/test/set-egress-fail", (req, res) => {
   res.json({ ok: true, egressFailMode: _egressFailMode });
 });
 
+// POST /test/set-egress-policies { policies: [{id,name}] }
+// Controls what GET /apps/:name/network_policies returns and what the module-level
+// listEgressPolicies stub returns. Used to simulate an existing policy that needs updating.
+app.post("/test/set-egress-policies", (req, res) => {
+  const { policies } = req.body as { policies?: Array<{ id: string; name: string }> };
+  _listEgressPoliciesResult = policies ?? [];
+  res.json({ ok: true, count: _listEgressPoliciesResult.length });
+});
+// POST /test/reset-egress-policies — restore to empty (no existing policies)
+app.post("/test/reset-egress-policies", (_req, res) => {
+  _listEgressPoliciesResult = [];
+  res.json({ ok: true });
+});
+
+// POST /test/set-egress-delete-fail { fail: bool }
+// When enabled, deleteEgressPolicy throws — used by EG-5 to verify no-throw on delete failure.
+app.post("/test/set-egress-delete-fail", (req, res) => {
+  _egressDeleteFailMode = !!(req.body as { fail?: boolean }).fail;
+  res.json({ ok: true, egressDeleteFailMode: _egressDeleteFailMode });
+});
+
+// POST /test/run-upsert-egress-policy { appName: string }
+// Calls upsertEgressPolicy(appName, EGRESS_POLICY_BODY) directly (bypassing deploy intake).
+// Used by EG-4 (create fails → no delete) and EG-5 (delete fails → no throw).
+app.post("/test/run-upsert-egress-policy", async (req, res) => {
+  const { appName } = req.body as { appName?: string };
+  if (!appName) { res.status(400).json({ ok: false, error: "appName required" }); return; }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const flyMod = require("../src/services/flyClient") as typeof import("../src/services/flyClient");
+    const result = await flyMod.upsertEgressPolicy(appName, flyMod.EGRESS_POLICY_BODY);
+    res.json({ ok: true, deleteErrors: result.deleteErrors });
+  } catch (err) {
+    res.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 // POST /test/set-destroy-machine-fail { fail: bool }
 // When enabled, the destroyMachine stub throws — used by AF5 to verify destroy_error:true.
 app.post("/test/set-destroy-machine-fail", (req, res) => {
@@ -1113,6 +1162,28 @@ app.post("/apps/:appName/machines/:machineId", (req, res) => {
     return;
   }
   res.json({ id: machineId, state: "started" });
+});
+
+// ── Fly Network Policy HTTP stubs ─────────────────────────────────────────────
+// Used by the apply-egress-policy ops script (runs in a separate process and
+// calls the real flyClient HTTP layer with FLY_API_BASE=http://localhost:PORT).
+app.get("/apps/:appName/network_policies", (_req, res) => {
+  res.json([..._listEgressPoliciesResult]);
+});
+app.post("/apps/:appName/network_policies", (req, res) => {
+  const { appName } = req.params as { appName: string };
+  _flyCallLog.push({ fn: "createEgressPolicy", arg: appName, body: req.body as Record<string, unknown> });
+  if (_egressFailMode) {
+    res.status(500).json({ error: "network policy creation failed (test)" });
+    return;
+  }
+  res.status(201).json({ id: `policy-${Date.now()}`, name: (req.body as { name?: string }).name ?? "" });
+});
+app.delete("/apps/:appName/network_policies/:policyId", (req, res) => {
+  const { appName, policyId } = req.params as { appName: string; policyId: string };
+  _flyCallLog.push({ fn: "deleteEgressPolicy", arg: appName, body: { id: policyId } });
+  if (_egressDeleteFailMode) { res.status(500).json({ error: "delete policy failed (test)" }); return; }
+  res.json({ ok: true });
 });
 
 // POST /test/set-app-container-secrets { secrets: [{env_var, name}] }

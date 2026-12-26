@@ -124,11 +124,54 @@ export async function checkFlyAppExists(appName: string): Promise<boolean> {
   }
 }
 
+/** Shape shared by EGRESS_POLICY_BODY and LEGACY_EGRESS_POLICY_BODY. */
+export interface EgressPolicyBody {
+  name: string;
+  selector: { all: boolean };
+  rules: Array<{
+    action: string;
+    direction: string;
+    ports: Array<{ protocol: string; port: number }>;
+  }>;
+}
+
 /**
- * Creates an egress network policy for a Fly app that allows DNS and HTTP/S
- * traffic while blocking everything else by default.
+ * Full egress policy: DNS + HTTP/S + DB ports.
+ * Applied to apps created on or after NETWORK_ISOLATION_CUTOFF (workspace 6PN
+ * confirmed).  DB ports are safe because Fly blocks cross-6PN traffic, so apps
+ * in different workspaces cannot reach each other over the private network.
  */
-export const EGRESS_POLICY_BODY = {
+export const EGRESS_POLICY_BODY: EgressPolicyBody = {
+  name: "ssc-default-egress",
+  selector: { all: true },
+  rules: [
+    {
+      action: "allow",
+      direction: "egress",
+      ports: [
+        { protocol: "udp", port: 53 },
+        { protocol: "tcp", port: 53 },
+        { protocol: "tcp", port: 80 },
+        { protocol: "tcp", port: 443 },
+        // Database connections — public internet only; 6PN workspace isolation
+        // prevents cross-tenant reach (Fly blocks cross-6PN traffic).
+        { protocol: "tcp", port: 5432 },   // Postgres, Supabase, Neon
+        { protocol: "tcp", port: 6543 },   // Supabase transaction pooler
+        { protocol: "tcp", port: 3306 },   // MySQL, PlanetScale
+        { protocol: "tcp", port: 27017 },  // MongoDB Atlas
+        { protocol: "tcp", port: 6379 },   // Redis, Upstash
+      ],
+    },
+  ],
+};
+
+/**
+ * Legacy egress policy: DNS + HTTP/S only.
+ * Applied to apps created before NETWORK_ISOLATION_CUTOFF that may be on the
+ * default Fly org network rather than the workspace-specific 6PN.  DB ports are
+ * withheld until the app is recreated with the correct network.
+ */
+export const LEGACY_EGRESS_POLICY_BODY: EgressPolicyBody = {
   name: "ssc-default-egress",
   selector: { all: true },
   rules: [
@@ -143,11 +186,67 @@ export const EGRESS_POLICY_BODY = {
       ],
     },
   ],
-} as const;
+};
 
-export async function createEgressPolicy(appName: string): Promise<void> {
+export async function createEgressPolicy(appName: string, body: EgressPolicyBody): Promise<void> {
   const client = makeClient();
-  await client.post(`/apps/${appName}/network_policies`, EGRESS_POLICY_BODY);
+  await client.post(`/apps/${appName}/network_policies`, body);
+}
+
+export interface FlyNetworkPolicy {
+  id: string;
+  name: string;
+}
+
+/** Lists all network policies for a Fly app. GET /apps/{name}/network_policies/ */
+export async function listEgressPolicies(appName: string): Promise<FlyNetworkPolicy[]> {
+  const client = makeClient();
+  const { data } = await client.get<FlyNetworkPolicy[]>(`/apps/${appName}/network_policies`);
+  return Array.isArray(data) ? data : [];
+}
+
+/** Deletes a network policy by id. DELETE /apps/{name}/network_policies/{id} */
+export async function deleteEgressPolicy(appName: string, policyId: string): Promise<void> {
+  const client = makeClient();
+  try {
+    await client.delete(`/apps/${appName}/network_policies/${policyId}`);
+  } catch (err) {
+    if (err instanceof FlyApiError && err.status === 404) return;
+    throw err;
+  }
+}
+
+/**
+ * Creates or replaces the ssc-default-egress policy idempotently.
+ * Order: list existing → create new → delete the old IDs (create-before-delete).
+ *
+ * Rationale: on Fly an app with no network policy has unrestricted egress, so
+ * deleting before creating would open an exposure window. If create fails, nothing
+ * is deleted and the existing restrictive policy stays. If a delete fails after a
+ * successful create, the extra allow-only duplicate is logged and ignored — it is
+ * a subset of the new policy, so no additional egress is opened.
+ *
+ * Returns { deleteErrors } so callers (e.g. the ops script) can surface partial failures.
+ */
+export async function upsertEgressPolicy(appName: string, body: EgressPolicyBody): Promise<{ deleteErrors: number }> {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const self = require("./flyClient") as typeof import("./flyClient");
+  // 1. Snapshot existing policies before creating the new one.
+  const existing = await self.listEgressPolicies(appName);
+  const toDelete = existing.filter((p) => p.name === body.name);
+  // 2. Create the new policy.  If this throws, nothing is deleted.
+  await self.createEgressPolicy(appName, body);
+  // 3. Delete the old policies.  Failures are logged but do not throw.
+  let deleteErrors = 0;
+  for (const p of toDelete) {
+    try {
+      await self.deleteEgressPolicy(appName, p.id);
+    } catch (err) {
+      console.error(`[egress] delete policy ${p.id} for ${appName} failed: ${err instanceof Error ? err.message : String(err)}`);
+      deleteErrors++;
+    }
+  }
+  return { deleteErrors };
 }
 
 export interface FlyMachine {

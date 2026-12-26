@@ -7096,6 +7096,11 @@ async function main(): Promise<void> {
               { protocol: "tcp", port: 53 },
               { protocol: "tcp", port: 80 },
               { protocol: "tcp", port: 443 },
+              { protocol: "tcp", port: 5432 },
+              { protocol: "tcp", port: 6543 },
+              { protocol: "tcp", port: 3306 },
+              { protocol: "tcp", port: 27017 },
+              { protocol: "tcp", port: 6379 },
             ],
           },
         ],
@@ -7103,6 +7108,14 @@ async function main(): Promise<void> {
       JSON.stringify(ae3EgressCall?.body) === JSON.stringify(expectedEgressBody)
         ? ok("AE3: createEgressPolicy body matches exact spec")
         : fail("AE3: createEgressPolicy body mismatch", JSON.stringify(ae3EgressCall?.body));
+
+      const listEgressIdx = ae3Log.findIndex((c) => c.fn === "listEgressPolicies");
+      listEgressIdx >= 0
+        ? ok("AE3: listEgressPolicies called (upsert path)")
+        : fail("AE3: listEgressPolicies should be called before createEgressPolicy");
+      listEgressIdx < egressIdx
+        ? ok("AE3: listEgressPolicies called before createEgressPolicy")
+        : fail("AE3: listEgressPolicies should precede createEgressPolicy in call log");
 
       // listMachines should be in the log (from successful verification path — stopMachine is NOT
       // called on success; listMachines is only called on verify failure)
@@ -11470,6 +11483,563 @@ async function main(): Promise<void> {
         }
       }
     }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("EG: Egress policy — DB ports, idempotency, redeploy path");
+  // ════════════════════════════════════════════════════════════════════════════
+  {
+    // ── EG-1: policy body has correct DB ports, email ports absent ───────────
+    {
+      const { EGRESS_POLICY_BODY } = require("../src/services/flyClient") as
+        typeof import("../src/services/flyClient");
+      const ports = EGRESS_POLICY_BODY.rules[0].ports;
+      const portNums = ports.map((p) => p.port);
+
+      // DB ports present
+      [5432, 6543, 3306, 27017, 6379].every((p) => portNums.includes(p))
+        ? ok("EG-1: DB ports (5432,6543,3306,27017,6379) all present")
+        : fail("EG-1: missing DB ports", JSON.stringify(portNums));
+
+      // DNS and HTTP/S still present
+      [53, 80, 443].every((p) => portNums.includes(p))
+        ? ok("EG-1: DNS (53) and HTTP/S (80,443) still present")
+        : fail("EG-1: DNS/HTTP ports missing", JSON.stringify(portNums));
+
+      // Email ports blocked
+      const emailPorts = [25, 465, 587];
+      emailPorts.every((p) => !portNums.includes(p))
+        ? ok("EG-1: email ports (25,465,587) absent")
+        : fail("EG-1: email port found — must stay blocked",
+            JSON.stringify(portNums.filter((p) => emailPorts.includes(p))));
+
+      // No unexpected extra ports
+      const knownPorts = new Set([53, 80, 443, 5432, 6543, 3306, 27017, 6379]);
+      const unknownPorts = portNums.filter((p) => !knownPorts.has(p));
+      unknownPorts.length === 0
+        ? ok("EG-1: no unexpected extra ports")
+        : fail("EG-1: unexpected ports found", JSON.stringify(unknownPorts));
+
+      // UDP only on port 53; all DB ports are TCP
+      const udpPorts = ports.filter((p) => p.protocol === "udp").map((p) => p.port);
+      udpPorts.length === 1 && udpPorts[0] === 53
+        ? ok("EG-1: UDP only on port 53")
+        : fail("EG-1: unexpected UDP ports", JSON.stringify(udpPorts));
+
+      const dbPortNums = [5432, 6543, 3306, 27017, 6379];
+      const dbPortEntries = ports.filter((p) => dbPortNums.includes(p.port));
+      dbPortEntries.every((p) => p.protocol === "tcp")
+        ? ok("EG-1: all DB ports are TCP")
+        : fail("EG-1: DB port with wrong protocol",
+            JSON.stringify(dbPortEntries.filter((p) => p.protocol !== "tcp")));
+    }
+
+    // ── EG-2: upsertEgressPolicy on app with existing policy → delete + create ─
+    {
+      const { rows: eg2OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_eg2','EG2 Org','eg2-org') RETURNING id",
+      );
+      const eg2OrgId = eg2OrgRows[0].id;
+      const { fullKey: eg2Key, keyPrefix: eg2KP, keyHash: eg2KH } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'eg2-key',$3,$4)",
+        [eg2OrgId, userId, eg2KP, eg2KH],
+      );
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+      // Seed an existing policy so upsertEgressPolicy must delete before creating
+      await request("POST", "/test/set-egress-policies", {
+        body: { policies: [{ id: "old-policy-id", name: "ssc-default-egress" }] },
+      });
+      await resetFlyLog();
+
+      const eg2Zip = await buildZip({
+        "package.json": JSON.stringify({ name: "eg2-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+        "index.js": "",
+      });
+      const eg2Form = new FormData();
+      eg2Form.append("code", eg2Zip, { filename: "app.zip", contentType: "application/zip" });
+      const eg2R = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg2Key), formData: eg2Form,
+      });
+      eg2R.status === 202
+        ? ok("EG-2: deploy intake → 202")
+        : fail("EG-2: deploy intake should 202", `${eg2R.status} ${JSON.stringify(eg2R.body)}`);
+      const eg2DeployId = (eg2R.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg2Poll = await pollDeployment(eg2DeployId, eg2Key, 15000);
+
+      eg2Poll.status === "success"
+        ? ok("EG-2: deploy succeeded with pre-existing policy")
+        : fail("EG-2: deploy should succeed", `stage=${eg2Poll.failure_stage} msg=${eg2Poll.failure_message}`);
+
+      const eg2Log = await getFlyLog();
+      const eg2ListIdx    = eg2Log.findIndex((c) => c.fn === "listEgressPolicies");
+      const eg2DelIdx     = eg2Log.findIndex((c) => c.fn === "deleteEgressPolicy");
+      const eg2CreateIdx  = eg2Log.findIndex((c) => c.fn === "createEgressPolicy");
+
+      eg2ListIdx >= 0
+        ? ok("EG-2: listEgressPolicies called")
+        : fail("EG-2: listEgressPolicies missing from call log");
+      eg2DelIdx >= 0
+        ? ok("EG-2: deleteEgressPolicy called (old policy removed)")
+        : fail("EG-2: deleteEgressPolicy not called — existing policy not removed");
+      (eg2Log[eg2DelIdx] as { body?: { id?: string } } | undefined)?.body?.id === "old-policy-id"
+        ? ok("EG-2: deleteEgressPolicy called with correct policy id")
+        : fail("EG-2: deleteEgressPolicy wrong policy id",
+            JSON.stringify(eg2Log[eg2DelIdx]));
+      eg2CreateIdx >= 0
+        ? ok("EG-2: createEgressPolicy called")
+        : fail("EG-2: createEgressPolicy not called");
+      eg2ListIdx < eg2CreateIdx && eg2CreateIdx < eg2DelIdx
+        ? ok("EG-2: ordering — list → create → delete (create-before-delete)")
+        : fail("EG-2: wrong upsert ordering — must be list → create → delete",
+            `list=${eg2ListIdx} create=${eg2CreateIdx} del=${eg2DelIdx}`);
+
+      // Reset
+      await request("POST", "/test/reset-egress-policies");
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+      await pool.query("DELETE FROM api_keys WHERE org_id = $1", [eg2OrgId]);
+      await pool.query("DELETE FROM orgs WHERE id = $1", [eg2OrgId]);
+    }
+
+    // ── EG-3: regular redeploy path calls upsertEgressPolicy ─────────────────
+    // A second deploy of an existing app (fly_app_id set, app still exists on Fly)
+    // must apply the current egress policy so future policy changes reach live apps.
+    {
+      const { rows: eg3OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_eg3','EG3 Org','eg3-org') RETURNING id",
+      );
+      const eg3OrgId = eg3OrgRows[0].id;
+      const { fullKey: eg3Key, keyPrefix: eg3KP, keyHash: eg3KH } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'eg3-key',$3,$4)",
+        [eg3OrgId, userId, eg3KP, eg3KH],
+      );
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+
+      // First deploy: creates the fly app and sets fly_app_id
+      const eg3Zip = await buildZip({
+        "package.json": JSON.stringify({ name: "eg3-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+        "index.js": "",
+      });
+      const eg3Form1 = new FormData();
+      eg3Form1.append("code", eg3Zip, { filename: "app.zip", contentType: "application/zip" });
+      const eg3R1 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg3Key), formData: eg3Form1,
+      });
+      eg3R1.status === 202
+        ? ok("EG-3: first deploy intake → 202")
+        : fail("EG-3: first deploy intake should 202", `${eg3R1.status} ${JSON.stringify(eg3R1.body)}`);
+      const eg3AppId = (eg3R1.body as { app_id?: string }).app_id ?? "";
+      const eg3DeployId1 = (eg3R1.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg3Poll1 = await pollDeployment(eg3DeployId1, eg3Key, 15000);
+      eg3Poll1.status === "success"
+        ? ok("EG-3: first deploy succeeded")
+        : fail("EG-3: first deploy should succeed", `stage=${eg3Poll1.failure_stage}`);
+
+      await resetFlyLog();
+
+      // Second deploy: regular redeploy path (fly_app_id exists, app exists on Fly)
+      const eg3Form2 = new FormData();
+      eg3Form2.append("code", eg3Zip, { filename: "app.zip", contentType: "application/zip" });
+      eg3Form2.append("app_id", eg3AppId);
+      const eg3R2 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg3Key), formData: eg3Form2,
+      });
+      eg3R2.status === 202
+        ? ok("EG-3: redeploy intake → 202")
+        : fail("EG-3: redeploy intake should 202", `${eg3R2.status} ${JSON.stringify(eg3R2.body)}`);
+      const eg3DeployId2 = (eg3R2.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg3Poll2 = await pollDeployment(eg3DeployId2, eg3Key, 15000);
+      eg3Poll2.status === "success"
+        ? ok("EG-3: redeploy succeeded")
+        : fail("EG-3: redeploy should succeed", `stage=${eg3Poll2.failure_stage}`);
+
+      const eg3Log = await getFlyLog();
+      const eg3CreateIdx = eg3Log.findIndex((c) => c.fn === "createEgressPolicy");
+      const eg3ListIdx   = eg3Log.findIndex((c) => c.fn === "listEgressPolicies");
+      eg3CreateIdx >= 0
+        ? ok("EG-3: createEgressPolicy called on redeploy path")
+        : fail("EG-3: createEgressPolicy not called on redeploy — policy not refreshed");
+      eg3ListIdx >= 0
+        ? ok("EG-3: listEgressPolicies called on redeploy path (upsert)")
+        : fail("EG-3: listEgressPolicies not called on redeploy");
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+      await pool.query("DELETE FROM api_keys WHERE org_id = $1", [eg3OrgId]);
+      await pool.query("DELETE FROM orgs WHERE id = $1", [eg3OrgId]);
+    }
+
+    // ── EG-4: create fails → no delete called, error surfaced ────────────────
+    // Verifies create-before-delete safety: if createEgressPolicy throws,
+    // the existing policy is never deleted (no exposure window).
+    {
+      await request("POST", "/test/set-egress-policies", {
+        body: { policies: [{ id: "eg4-old-id", name: "ssc-default-egress" }] },
+      });
+      await request("POST", "/test/set-egress-fail", { body: { fail: true } });
+      await resetFlyLog();
+
+      const eg4R = await request("POST", "/test/run-upsert-egress-policy", {
+        body: { appName: "eg4-test-app" },
+      });
+      !(eg4R.body as { ok?: boolean }).ok
+        ? ok("EG-4: upsertEgressPolicy surfaces error when create fails")
+        : fail("EG-4: should have returned ok:false when create fails");
+
+      const eg4Log = await getFlyLog();
+      const eg4HasDelete = eg4Log.some((c) => c.fn === "deleteEgressPolicy");
+      !eg4HasDelete
+        ? ok("EG-4: deleteEgressPolicy NOT called when create fails (old policy preserved)")
+        : fail("EG-4: deleteEgressPolicy was called despite create failure — old policy deleted");
+      const eg4HasCreate = eg4Log.some((c) => c.fn === "createEgressPolicy");
+      eg4HasCreate
+        ? ok("EG-4: createEgressPolicy was attempted")
+        : fail("EG-4: createEgressPolicy not in call log");
+
+      await request("POST", "/test/set-egress-fail", { body: { fail: false } });
+      await request("POST", "/test/reset-egress-policies");
+    }
+
+    // ── EG-5: delete fails after create → no throw ────────────────────────────
+    // A failed delete leaves a duplicate allow-only policy (safe, subset of new).
+    // upsertEgressPolicy must not throw and must report deleteErrors=1.
+    {
+      await request("POST", "/test/set-egress-policies", {
+        body: { policies: [{ id: "eg5-old-id", name: "ssc-default-egress" }] },
+      });
+      await request("POST", "/test/set-egress-delete-fail", { body: { fail: true } });
+      await resetFlyLog();
+
+      const eg5R = await request("POST", "/test/run-upsert-egress-policy", {
+        body: { appName: "eg5-test-app" },
+      });
+      (eg5R.body as { ok?: boolean }).ok
+        ? ok("EG-5: upsertEgressPolicy does not throw when delete fails")
+        : fail("EG-5: should succeed even when delete fails",
+            JSON.stringify(eg5R.body));
+      (eg5R.body as { deleteErrors?: number }).deleteErrors === 1
+        ? ok("EG-5: deleteErrors=1 reported")
+        : fail("EG-5: expected deleteErrors=1", JSON.stringify(eg5R.body));
+
+      const eg5Log = await getFlyLog();
+      eg5Log.some((c) => c.fn === "createEgressPolicy")
+        ? ok("EG-5: createEgressPolicy called before delete attempt")
+        : fail("EG-5: createEgressPolicy missing from log");
+      eg5Log.some((c) => c.fn === "deleteEgressPolicy")
+        ? ok("EG-5: deleteEgressPolicy was attempted (even though it failed)")
+        : fail("EG-5: deleteEgressPolicy not attempted");
+
+      await request("POST", "/test/set-egress-delete-fail", { body: { fail: false } });
+      await request("POST", "/test/reset-egress-policies");
+    }
+
+    // ── EG-6: ops script network verification via created_at cutoff ───────────
+    // GET /apps/{name} does not return the network field, so apps are classified
+    // as verified (created_at ≥ 2026-11-11, commit 90a2cc0) or unverified.
+    // --apply must skip unverified apps and list them separately.
+    {
+      const { spawnSync: eg6Spawn } = require("child_process") as typeof import("child_process");
+      const eg6TestPort = process.env.TEST_PORT ?? "4099";
+
+      function runApplyEgress(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+        const result = eg6Spawn(
+          "npx",
+          ["ts-node", "--project", "tsconfig.json",
+            "src/scripts/apply-egress-policy.ts", ...args],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            env: {
+              ...process.env,
+              DATABASE_URL: process.env.DATABASE_URL!,
+              FLY_API_TOKEN: "test-fly-token-eg6",
+              FLY_API_BASE: `http://localhost:${eg6TestPort}`,
+              SSC_TEST: "1",
+            },
+            encoding: "utf8",
+            timeout: 30_000,
+          },
+        );
+        return {
+          exitCode: result.status ?? 1,
+          stdout: (result.stdout as string) ?? "",
+          stderr: (result.stderr as string) ?? "",
+        };
+      }
+
+      // Insert two test orgs and apps directly (bypassing intake to control created_at)
+      const { rows: eg6OrgVerRow } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_eg6_v','EG6 Verified Org','eg6-verified-org') RETURNING id",
+      );
+      const eg6OrgVerId = eg6OrgVerRow[0].id;
+      const { rows: eg6OrgUnvRow } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_eg6_u','EG6 Unverified Org','eg6-unverified-org') RETURNING id",
+      );
+      const eg6OrgUnvId = eg6OrgUnvRow[0].id;
+
+      // Verified app: created after the cutoff (2026-11-15)
+      const { rows: eg6AppVerRow } = await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, owner_id, created_at)
+         VALUES ($1, 'EG6 Verified App', 'eg6-verified-app', NULL, '2026-11-15T00:00:00Z')
+         RETURNING id`,
+        [eg6OrgVerId],
+      );
+      const eg6AppVerId = eg6AppVerRow[0].id;
+      await pool.query(
+        "UPDATE apps SET fly_app_id = $1 WHERE id = $2",
+        [`eg6-fly-verified-${eg6AppVerId.slice(0, 6)}`, eg6AppVerId],
+      );
+      const { rows: eg6AppVerFlyRow } = await pool.query<{ fly_app_id: string }>(
+        "SELECT fly_app_id FROM apps WHERE id = $1", [eg6AppVerId],
+      );
+      const eg6FlyVerified = eg6AppVerFlyRow[0].fly_app_id;
+
+      // Unverified app: created before the cutoff (2026-11-01)
+      const { rows: eg6AppUnvRow } = await pool.query<{ id: string }>(
+        `INSERT INTO apps (org_id, name, slug, owner_id, created_at)
+         VALUES ($1, 'EG6 Unverified App', 'eg6-unverified-app', NULL, '2026-11-01T00:00:00Z')
+         RETURNING id`,
+        [eg6OrgUnvId],
+      );
+      const eg6AppUnvId = eg6AppUnvRow[0].id;
+      await pool.query(
+        "UPDATE apps SET fly_app_id = $1 WHERE id = $2",
+        [`eg6-fly-unverified-${eg6AppUnvId.slice(0, 6)}`, eg6AppUnvId],
+      );
+      const { rows: eg6AppUnvFlyRow } = await pool.query<{ fly_app_id: string }>(
+        "SELECT fly_app_id FROM apps WHERE id = $1", [eg6AppUnvId],
+      );
+      const eg6FlyUnverified = eg6AppUnvFlyRow[0].fly_app_id;
+
+      await request("POST", "/test/reset-egress-policies");
+
+      // ── EG-6a: dry run — both apps shown; unverified marked ─────────────────
+      {
+        const eg6aDry = runApplyEgress([]);
+        eg6aDry.stdout.includes(eg6FlyVerified)
+          ? ok("EG-6a: verified app appears in dry-run output")
+          : fail("EG-6a: verified app missing from dry-run output", eg6aDry.stdout);
+        eg6aDry.stdout.includes("UNVERIFIED")
+          ? ok("EG-6a: unverified app marked UNVERIFIED in dry-run output")
+          : fail("EG-6a: UNVERIFIED label missing from dry-run output", eg6aDry.stdout);
+        eg6aDry.stdout.includes(eg6FlyUnverified)
+          ? ok("EG-6a: unverified app fly_app_id listed in output")
+          : fail("EG-6a: unverified fly app id missing from dry-run output", eg6aDry.stdout);
+        eg6aDry.stdout.includes("unverified=1")
+          ? ok("EG-6a: summary shows unverified=1")
+          : fail("EG-6a: summary unverified count missing", eg6aDry.stdout);
+      }
+
+      // ── EG-6b: --apply — unverified app skipped, verified app updated ────────
+      {
+        await resetFlyLog();
+        const eg6bApply = runApplyEgress(["--apply"]);
+        // Other test-suite apps in the DB may also be "updated", so check
+        // the verified fly app id appears on a success (✓) line in the output.
+        eg6bApply.stdout.includes("✓ " + eg6FlyVerified) ||
+        eg6bApply.stdout.includes(eg6FlyVerified + "  app=")
+          ? ok("EG-6b: verified app appears in apply output as updated")
+          : fail("EG-6b: verified app not updated in apply output",
+              `exit=${eg6bApply.exitCode} STDOUT:\n${eg6bApply.stdout.slice(0, 600)}\nSTDERR:\n${eg6bApply.stderr.slice(0, 200)}`);
+        eg6bApply.stdout.includes("unverified=1")
+          ? ok("EG-6b: summary shows unverified=1")
+          : fail("EG-6b: unverified count missing from apply summary", eg6bApply.stdout);
+
+        const eg6bLog = await getFlyLog();
+        // createEgressPolicy called for the verified app
+        const eg6bVerCreate = eg6bLog.some(
+          (c) => c.fn === "createEgressPolicy" && c.arg === eg6FlyVerified,
+        );
+        eg6bVerCreate
+          ? ok("EG-6b: createEgressPolicy called for verified app")
+          : fail("EG-6b: createEgressPolicy not called for verified app",
+              JSON.stringify(eg6bLog.map((c) => c.fn + ":" + c.arg)));
+        // createEgressPolicy NOT called for the unverified app
+        const eg6bUnvCreate = eg6bLog.some(
+          (c) => c.fn === "createEgressPolicy" && c.arg === eg6FlyUnverified,
+        );
+        !eg6bUnvCreate
+          ? ok("EG-6b: createEgressPolicy NOT called for unverified app (skipped)")
+          : fail("EG-6b: createEgressPolicy was called for unverified app — must be skipped");
+      }
+
+      // Clean up
+      await pool.query("DELETE FROM apps WHERE id IN ($1, $2)", [eg6AppVerId, eg6AppUnvId]);
+      await pool.query("DELETE FROM orgs WHERE id IN ($1, $2)", [eg6OrgVerId, eg6OrgUnvId]);
+    }
+
+    // ── EG-7: pre-cutoff redeploy → legacy body (no DB ports) ───────────────
+    // Apps created before NETWORK_ISOLATION_CUTOFF may be on the default Fly org
+    // network, so the redeploy path must apply the legacy body (DNS+HTTP/S only).
+    {
+      const { rows: eg7OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_eg7','EG7 Org','eg7-org') RETURNING id",
+      );
+      const eg7OrgId = eg7OrgRows[0].id;
+      const { fullKey: eg7Key, keyPrefix: eg7KP, keyHash: eg7KH } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'eg7-key',$3,$4)",
+        [eg7OrgId, userId, eg7KP, eg7KH],
+      );
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+
+      // First deploy: creates the app (created_at = now = post-cutoff)
+      const eg7Zip = await buildZip({
+        "package.json": JSON.stringify({ name: "eg7-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+        "index.js": "",
+      });
+      const eg7Form1 = new FormData();
+      eg7Form1.append("code", eg7Zip, { filename: "app.zip", contentType: "application/zip" });
+      const eg7R1 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg7Key), formData: eg7Form1,
+      });
+      eg7R1.status === 202
+        ? ok("EG-7: first deploy intake → 202")
+        : fail("EG-7: first deploy intake should 202", `${eg7R1.status} ${JSON.stringify(eg7R1.body)}`);
+      const eg7AppId = (eg7R1.body as { app_id?: string }).app_id ?? "";
+      const eg7DeployId1 = (eg7R1.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg7Poll1 = await pollDeployment(eg7DeployId1, eg7Key, 15000);
+      eg7Poll1.status === "success"
+        ? ok("EG-7: first deploy succeeded")
+        : fail("EG-7: first deploy should succeed", `stage=${eg7Poll1.failure_stage}`);
+
+      // Back-date created_at to before the network isolation cutoff (2026-11-12)
+      await pool.query(
+        "UPDATE apps SET created_at = '2026-11-01T00:00:00Z' WHERE id = $1",
+        [eg7AppId],
+      );
+
+      await resetFlyLog();
+
+      // Redeploy: should apply legacy body (no port 5432)
+      const eg7Form2 = new FormData();
+      eg7Form2.append("code", eg7Zip, { filename: "app.zip", contentType: "application/zip" });
+      eg7Form2.append("app_id", eg7AppId);
+      const eg7R2 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg7Key), formData: eg7Form2,
+      });
+      eg7R2.status === 202
+        ? ok("EG-7: redeploy intake → 202")
+        : fail("EG-7: redeploy intake should 202", `${eg7R2.status} ${JSON.stringify(eg7R2.body)}`);
+      const eg7DeployId2 = (eg7R2.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg7Poll2 = await pollDeployment(eg7DeployId2, eg7Key, 15000);
+      eg7Poll2.status === "success"
+        ? ok("EG-7: pre-cutoff redeploy succeeded")
+        : fail("EG-7: pre-cutoff redeploy should succeed", `stage=${eg7Poll2.failure_stage}`);
+
+      const eg7Log = await getFlyLog();
+      const eg7CreateEntry = eg7Log.find((c) => c.fn === "createEgressPolicy");
+      eg7CreateEntry
+        ? ok("EG-7: createEgressPolicy called on pre-cutoff redeploy")
+        : fail("EG-7: createEgressPolicy not called on pre-cutoff redeploy");
+
+      // Legacy body must NOT contain port 5432
+      const eg7Body = eg7CreateEntry?.body as { rules?: Array<{ ports?: Array<{ port: number }> }> } | undefined;
+      const eg7Ports = (eg7Body?.rules ?? []).flatMap((r) => (r.ports ?? []).map((p) => p.port));
+      !eg7Ports.includes(5432)
+        ? ok("EG-7: legacy body — port 5432 absent (pre-cutoff app stays on DNS+HTTP/S only)")
+        : fail("EG-7: legacy body must NOT have port 5432", JSON.stringify(eg7Ports));
+      eg7Ports.includes(80) && eg7Ports.includes(443) && eg7Ports.includes(53)
+        ? ok("EG-7: legacy body — DNS (53) and HTTP/S (80,443) present")
+        : fail("EG-7: legacy body missing DNS/HTTP ports", JSON.stringify(eg7Ports));
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+      await pool.query("DELETE FROM api_keys WHERE org_id = $1", [eg7OrgId]);
+      await pool.query("DELETE FROM orgs WHERE id = $1", [eg7OrgId]);
+    }
+
+    // ── EG-8: post-cutoff redeploy → full body (DB ports present) ────────────
+    // Apps created on or after NETWORK_ISOLATION_CUTOFF are on a workspace 6PN
+    // network, so the redeploy path must apply the full body with DB ports.
+    {
+      const { rows: eg8OrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_eg8','EG8 Org','eg8-org') RETURNING id",
+      );
+      const eg8OrgId = eg8OrgRows[0].id;
+      const { fullKey: eg8Key, keyPrefix: eg8KP, keyHash: eg8KH } = generateApiKey();
+      await pool.query(
+        "INSERT INTO api_keys (org_id, created_by, name, key_prefix, key_hash) VALUES ($1,$2,'eg8-key',$3,$4)",
+        [eg8OrgId, userId, eg8KP, eg8KH],
+      );
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+
+      // First deploy
+      const eg8Zip = await buildZip({
+        "package.json": JSON.stringify({ name: "eg8-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+        "index.js": "",
+      });
+      const eg8Form1 = new FormData();
+      eg8Form1.append("code", eg8Zip, { filename: "app.zip", contentType: "application/zip" });
+      const eg8R1 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg8Key), formData: eg8Form1,
+      });
+      eg8R1.status === 202
+        ? ok("EG-8: first deploy intake → 202")
+        : fail("EG-8: first deploy intake should 202", `${eg8R1.status} ${JSON.stringify(eg8R1.body)}`);
+      const eg8AppId = (eg8R1.body as { app_id?: string }).app_id ?? "";
+      const eg8DeployId1 = (eg8R1.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg8Poll1 = await pollDeployment(eg8DeployId1, eg8Key, 15000);
+      eg8Poll1.status === "success"
+        ? ok("EG-8: first deploy succeeded")
+        : fail("EG-8: first deploy should succeed", `stage=${eg8Poll1.failure_stage}`);
+
+      // created_at is already now (post-cutoff) — no SQL update needed
+
+      await resetFlyLog();
+
+      // Redeploy: should apply full body (port 5432 present)
+      const eg8Form2 = new FormData();
+      eg8Form2.append("code", eg8Zip, { filename: "app.zip", contentType: "application/zip" });
+      eg8Form2.append("app_id", eg8AppId);
+      const eg8R2 = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(eg8Key), formData: eg8Form2,
+      });
+      eg8R2.status === 202
+        ? ok("EG-8: redeploy intake → 202")
+        : fail("EG-8: redeploy intake should 202", `${eg8R2.status} ${JSON.stringify(eg8R2.body)}`);
+      const eg8DeployId2 = (eg8R2.body as { deployment_id?: string }).deployment_id ?? "";
+      const eg8Poll2 = await pollDeployment(eg8DeployId2, eg8Key, 15000);
+      eg8Poll2.status === "success"
+        ? ok("EG-8: post-cutoff redeploy succeeded")
+        : fail("EG-8: post-cutoff redeploy should succeed", `stage=${eg8Poll2.failure_stage}`);
+
+      const eg8Log = await getFlyLog();
+      const eg8CreateEntry = eg8Log.find((c) => c.fn === "createEgressPolicy");
+      eg8CreateEntry
+        ? ok("EG-8: createEgressPolicy called on post-cutoff redeploy")
+        : fail("EG-8: createEgressPolicy not called on post-cutoff redeploy");
+
+      // Full body must contain port 5432
+      const eg8Body = eg8CreateEntry?.body as { rules?: Array<{ ports?: Array<{ port: number }> }> } | undefined;
+      const eg8Ports = (eg8Body?.rules ?? []).flatMap((r) => (r.ports ?? []).map((p) => p.port));
+      eg8Ports.includes(5432)
+        ? ok("EG-8: full body — port 5432 present (post-cutoff app on workspace 6PN)")
+        : fail("EG-8: full body must have port 5432", JSON.stringify(eg8Ports));
+      eg8Ports.includes(80) && eg8Ports.includes(443) && eg8Ports.includes(53)
+        ? ok("EG-8: full body — DNS (53) and HTTP/S (80,443) also present")
+        : fail("EG-8: full body missing DNS/HTTP ports", JSON.stringify(eg8Ports));
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+      await pool.query("DELETE FROM api_keys WHERE org_id = $1", [eg8OrgId]);
+      await pool.query("DELETE FROM orgs WHERE id = $1", [eg8OrgId]);
+    }
+
+    // ── EG-M1: mutation — email port in body → EG-1 email-port check fails ───
+    // Verified manually: adding { protocol: "tcp", port: 587 } to EGRESS_POLICY_BODY
+    // makes EG-1 "email ports absent" assertion fail.
+    // Verified manually: removing { protocol: "tcp", port: 5432 } makes EG-1
+    // "DB ports all present" assertion fail.
   }
 
   // ════════════════════════════════════════════════════════════════════════════

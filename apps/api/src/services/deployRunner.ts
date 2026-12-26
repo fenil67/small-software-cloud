@@ -8,7 +8,8 @@ import { promisify } from "util";
 import unzipper from "unzipper";
 import { pool } from "../db";
 import { eventBus } from "../lib/eventBus";
-import { createFlyApp, destroyFlyApp, checkFlyAppExists, createEgressPolicy, listMachines, destroyMachine } from "./flyClient";
+import { createFlyApp, destroyFlyApp, checkFlyAppExists, upsertEgressPolicy, EGRESS_POLICY_BODY, LEGACY_EGRESS_POLICY_BODY, listMachines, destroyMachine } from "./flyClient";
+import { isNetworkIsolated } from "../lib/egressIsolation";
 import { networkForOrg } from "../lib/flyNetwork";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
 import { captureException } from "../lib/sentry";
@@ -183,14 +184,16 @@ async function getApp(appId: string): Promise<{
   name: string;
   org_id: string;
   suspended_at: Date | null;
+  created_at: Date;
 }> {
   const { rows } = await pool.query<{
     fly_app_id: string | null;
     name: string;
     org_id: string;
     suspended_at: Date | null;
+    created_at: Date;
   }>(
-    "SELECT fly_app_id, name, org_id, suspended_at FROM apps WHERE id = $1",
+    "SELECT fly_app_id, name, org_id, suspended_at, created_at FROM apps WHERE id = $1",
     [appId],
   );
   if (!rows[0]) throw new DeployError("internal", "App record not found.");
@@ -958,12 +961,12 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
         flyAppName = appName;
         await pool.query("UPDATE apps SET fly_app_id = $1 WHERE id = $2", [appName, appId]);
 
-        // Egress policy (recreate path)
+        // Egress policy (recreate path — always full body: networkForOrg confirmed at createFlyApp above)
         { const t0 = Date.now(); stepLog(deploymentId, "egress_policy");
-          try { await createEgressPolicy(appName); }
+          log(deploymentId, "Setting egress network policy (full: recreated app)…");
+          try { await upsertEgressPolicy(appName, EGRESS_POLICY_BODY); }
           catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
           stepLog(deploymentId, "egress_policy", t0); }
-        log(deploymentId, "Setting egress network policy…");
 
         // Proxy token — always reissue on recreate
         { const t0 = Date.now(); stepLog(deploymentId, "proxy_credentials");
@@ -973,7 +976,16 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           catch (err) { stepLog(deploymentId, "proxy_credentials", t0); if (err instanceof DeployError) throw err; throw new DeployError("provision", "Failed to set proxy credentials. Please try again."); }
           stepLog(deploymentId, "proxy_credentials", t0); }
       } else {
-        // Existing redeploy — ensure proxy credentials exist (issue if missing)
+        // Existing redeploy — full body only if app was created after network-isolation cutoff;
+        // legacy body (DNS+HTTP/S) for older apps that may be on the default Fly org network.
+        { const t0 = Date.now(); stepLog(deploymentId, "egress_policy");
+          const isolated = isNetworkIsolated(app.created_at);
+          log(deploymentId, `Applying egress network policy (${isolated ? "full" : "legacy"})…`);
+          const egressBody = isolated ? EGRESS_POLICY_BODY : LEGACY_EGRESS_POLICY_BODY;
+          try { await upsertEgressPolicy(appName, egressBody); }
+          catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
+          stepLog(deploymentId, "egress_policy", t0); }
+        // Ensure proxy credentials exist (issue if missing)
         const { rows: credRows } = await pool.query<{ app_id: string }>(
           "SELECT app_id FROM proxy_credentials WHERE app_id = $1",
           [appId],
@@ -1005,10 +1017,10 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       flyAppName = appName;
       await pool.query("UPDATE apps SET fly_app_id = $1 WHERE id = $2", [appName, appId]);
 
-      // Egress policy (first deploy path)
+      // Egress policy (first deploy path — always full body: networkForOrg used in createFlyApp above)
       { const t0 = Date.now(); stepLog(deploymentId, "egress_policy");
-        log(deploymentId, "Setting egress network policy…");
-        try { await createEgressPolicy(appName); }
+        log(deploymentId, "Setting egress network policy (full: new app)…");
+        try { await upsertEgressPolicy(appName, EGRESS_POLICY_BODY); }
         catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
         stepLog(deploymentId, "egress_policy", t0); }
 
