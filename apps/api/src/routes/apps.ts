@@ -90,7 +90,8 @@ appsRouter.get("/:id/deployments", requireScope("read"), asyncHandler(async (req
   if (!appCheck.rows[0]) { res.status(404).json({ error: "app_not_found" }); return; }
 
   const { rows } = await pool.query(
-    `SELECT id, status, version, started_at, finished_at, failure_stage, failure_message
+    `SELECT id, status, version, started_at, finished_at, failure_stage, failure_message,
+            error_code, app_startup_logs
      FROM deployments
      WHERE app_id = $1
      ORDER BY created_at DESC

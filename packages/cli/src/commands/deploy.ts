@@ -101,5 +101,17 @@ export async function deploy(
     }
   });
 
-  if (failed) process.exit(1);
+  if (failed) {
+    // Best-effort: fetch startup logs and print them so the user can diagnose the crash.
+    try {
+      const dep = await client.getDeployment(deploymentId);
+      if (dep.app_startup_logs && dep.app_startup_logs.length > 0) {
+        process.stderr.write("\nApp startup output:\n");
+        for (const line of dep.app_startup_logs) {
+          process.stderr.write(`  ${line}\n`);
+        }
+      }
+    } catch { /* best-effort */ }
+    process.exit(1);
+  }
 }

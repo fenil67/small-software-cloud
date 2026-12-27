@@ -5084,7 +5084,7 @@ async function main(): Promise<void> {
     );
 
     // Issue a proxy token for the app (for /codes tests in AC4/AC5)
-    const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+    const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
     const acProxyToken = await issueProxyToken(acAppId);
 
     // Set up fake Clerk responses for existing AC users — required because /codes now
@@ -5945,7 +5945,7 @@ async function main(): Promise<void> {
 
   {
     // ── AB setup: users, apps, access, proxy credentials ──────────────────────
-    const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+    const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
 
     // User 1 — has access to the proxy app
     const abClerkUserId1 = "clerk_ab_user_1";
@@ -6704,6 +6704,10 @@ async function main(): Promise<void> {
     );
     void aeKeyRows; // used implicitly via aeKey
 
+    // Exempt aeOrg from all deploy rate limits (hourly+daily) for the entire AE+PC block.
+    // The hardcoded 10/hour limit would fire if AE sub-sections are not isolated.
+    await request("POST", "/test/set-workspace-limits", { body: { unlimitedOrgId: aeOrgId } });
+
     // Minimal Node.js zip — same as Section S
     const aeZip = await buildZip({
       "package.json": JSON.stringify({
@@ -7117,12 +7121,13 @@ async function main(): Promise<void> {
         ? ok("AE3: listEgressPolicies called before createEgressPolicy")
         : fail("AE3: listEgressPolicies should precede createEgressPolicy in call log");
 
-      // listMachines should be in the log (from successful verification path — stopMachine is NOT
-      // called on success; listMachines is only called on verify failure)
+      // In test mode (SSC_TEST=1) watchAppStartup uses the mock path and never calls
+      // listMachines; the call only happens inside watchAppStartup when real logic runs
+      // (_disableTestStartupMock=true).  On verify failure, listMachines IS called (Step 4b).
       const verifyLog = ae3Log.filter((c) => c.fn === "listMachines");
       verifyLog.length === 0
-        ? ok("AE3: listMachines NOT called on successful deploy (correct)")
-        : fail("AE3: listMachines should not be called when verify succeeds");
+        ? ok("AE3: listMachines NOT called on successful deploy in test-mock mode (correct)")
+        : fail("AE3: listMachines should not be called when verify succeeds in mock mode");
 
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
     }
@@ -7231,11 +7236,11 @@ async function main(): Promise<void> {
         ? ok("AE5: redeploy succeeded")
         : fail("AE5: redeploy should succeed", ae5bPoll.failure_message ?? "");
       const ae5bCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
-      // stdin captured is from the last flyctl invocation (flyctl deploy) — no secrets import
+      // stdin captured is from the last flyctl invocation (flyctl secrets import) — token should be rotated
       const ae5bHadToken = ae5bCapture.stdin.includes("SSC_PROXY_TOKEN=sscp_");
-      !ae5bHadToken
-        ? ok("AE5: token NOT reissued on redeploy (existing credentials kept)")
-        : fail("AE5: token should not be reissued when proxy_credentials row exists");
+      ae5bHadToken
+        ? ok("AE5: token rotated on redeploy (always rotate for watchAppStartup)")
+        : fail("AE5: token should always be reissued on redeploy");
 
       // Recreate (checkFlyAppExists returns false → recreate path → reissue token)
       await request("POST", "/test/set-fly-check-exists", { body: { result: false } });
@@ -7252,6 +7257,462 @@ async function main(): Promise<void> {
 
       // Restore defaults
       await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+    }
+
+    // ── PC: Proxy credential live/pending model ────────────────────────────────
+    // issueProxyTokenForRedeploy writes to pending_token_hash only.
+    // promoteOrClearPendingByImage inspects which image the machines are running
+    // and either promotes pending → live (new image) or clears pending (old image).
+    {
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+      // Ensure listMachines error mode is off
+      await request("POST", "/test/set-fly-list-machines-error", { body: { error: false } });
+
+      // Helper to extract SSC_PROXY_TOKEN from flyctl stdin capture
+      function extractToken(stdin: string): string | null {
+        const m = stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/);
+        return m ? m[1] : null;
+      }
+
+      // PC-1: two consecutive failed builds → no lockout
+      // First deploy sets token_hash=T1. Failed redeploys set pending but machines
+      // report old image → pending cleared each time. T1 stays valid throughout.
+      {
+        // First deploy — establish T1
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc1-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc1a = await aeIntake({ app_name: "pc1-app" });
+        const pc1aPoll = await pollDeployment(pc1a.deployment_id, aeKey, 15000);
+        pc1aPoll.status === "success"
+          ? ok("PC-1: first deploy succeeded")
+          : fail("PC-1: first deploy should succeed", pc1aPoll.failure_message ?? "");
+
+        const pc1aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const t1 = extractToken(pc1aCapture.stdin);
+        t1 ? ok("PC-1: first deploy issued T1") : fail("PC-1: first deploy should issue a proxy token");
+
+        // Failed redeploy #1: flyctl fails, machines report OLD image → pending cleared, T1 unchanged
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc1-machine", config: { image: "registry.fly.io/test-app:deployment-old-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc1b = await aeIntake({ app_id: pc1a.app_id });
+        const pc1bPoll = await pollDeployment(pc1b.deployment_id, aeKey, 15000);
+        pc1bPoll.status === "failed"
+          ? ok("PC-1: failed redeploy #1 → deployment failed")
+          : fail("PC-1: redeploy #1 should fail", pc1bPoll.status);
+
+        // Failed redeploy #2: same scenario
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc1-machine", config: { image: "registry.fly.io/test-app:deployment-old-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc1c = await aeIntake({ app_id: pc1a.app_id });
+        const pc1cPoll = await pollDeployment(pc1c.deployment_id, aeKey, 15000);
+        pc1cPoll.status === "failed"
+          ? ok("PC-1: failed redeploy #2 → deployment failed")
+          : fail("PC-1: redeploy #2 should fail", pc1cPoll.status);
+
+        // T1 still resolves after two consecutive failed redeployments
+        if (t1) {
+          const resolveRes = (await request("POST", "/test/resolve-proxy-token", { body: { token: t1 } })).body as { app_id: string | null };
+          resolveRes.app_id === pc1a.app_id
+            ? ok("PC-1: T1 still resolves after two failed redeployments (no lockout)")
+            : fail("PC-1: T1 should still resolve after failed redeployments", `app_id=${resolveRes.app_id}`);
+        }
+
+        // Restore
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // PC-2: failed build → pending cleared, live token (T1) unchanged
+      // After failed redeploy, T2 (the pending token) must NOT resolve.
+      {
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc2-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc2a = await aeIntake({ app_name: "pc2-app" });
+        await pollDeployment(pc2a.deployment_id, aeKey, 15000);
+        const pc2aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc2T1 = extractToken(pc2aCapture.stdin);
+
+        // Failed redeploy: machines show old image → pending cleared
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "failure" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc2-machine", config: { image: "registry.fly.io/test-app:deployment-old-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc2b = await aeIntake({ app_id: pc2a.app_id });
+        await pollDeployment(pc2b.deployment_id, aeKey, 15000);
+        const pc2bCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc2T2 = extractToken(pc2bCapture.stdin);
+
+        // T1 still resolves (live token unchanged)
+        if (pc2T1) {
+          const resolveT1 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc2T1 } })).body as { app_id: string | null };
+          resolveT1.app_id === pc2a.app_id
+            ? ok("PC-2: T1 still resolves after failed redeploy (live token unchanged)")
+            : fail("PC-2: T1 should still resolve after failed redeploy", `app_id=${resolveT1.app_id}`);
+        }
+
+        // T2 no longer resolves (pending was cleared because machines show old image)
+        if (pc2T2) {
+          const resolveT2 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc2T2 } })).body as { app_id: string | null };
+          resolveT2.app_id === null
+            ? ok("PC-2: T2 (pending) does not resolve after failed redeploy (cleared)")
+            : fail("PC-2: T2 should not resolve after pending cleared", `app_id=${resolveT2.app_id}`);
+        } else {
+          fail("PC-2: failed redeploy should still stage a pending token");
+        }
+
+        // Restore
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // PC-3: successful redeploy → pending promoted → old token (T1) stops resolving
+      {
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc3-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc3a = await aeIntake({ app_name: "pc3-app" });
+        await pollDeployment(pc3a.deployment_id, aeKey, 15000);
+        const pc3aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc3T1 = extractToken(pc3aCapture.stdin);
+
+        // Successful redeploy: machines show new image → pending promoted to live → T1 cleared
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc3b = await aeIntake({ app_id: pc3a.app_id });
+        const pc3bPoll = await pollDeployment(pc3b.deployment_id, aeKey, 15000);
+        pc3bPoll.status === "success"
+          ? ok("PC-3: successful redeploy succeeded")
+          : fail("PC-3: redeploy should succeed", pc3bPoll.failure_message ?? "");
+
+        // T1 no longer resolves (pending promoted → T2 is now token_hash; T1 discarded)
+        if (pc3T1) {
+          const resolveT1 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc3T1 } })).body as { app_id: string | null };
+          resolveT1.app_id === null
+            ? ok("PC-3: T1 no longer resolves after successful redeploy (promoted away)")
+            : fail("PC-3: T1 should stop resolving after pending promoted to live", `app_id=${resolveT1.app_id}`);
+        }
+
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // PC-4: app_crashed with new image running → pending promoted, deploy failed
+      // flyctl succeeds and machines show new image, but watchAppStartup returns app_crashed.
+      // The pending token should still be promoted because the new image IS running.
+      {
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc4-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc4a = await aeIntake({ app_name: "pc4-app" });
+        await pollDeployment(pc4a.deployment_id, aeKey, 15000);
+        const pc4aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc4T1 = extractToken(pc4aCapture.stdin);
+
+        // Redeploy: flyctl succeeds, machines show new image, but startup returns app_crashed
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-next-startup-result", { body: { outcome: "app_crashed", firstCrashLine: "Error: cannot connect to DB" } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc4b = await aeIntake({ app_id: pc4a.app_id });
+        const pc4bPoll = await pollDeployment(pc4b.deployment_id, aeKey, 15000);
+        pc4bPoll.status === "failed"
+          ? ok("PC-4: app_crashed redeploy → deployment failed")
+          : fail("PC-4: app_crashed redeploy should fail", pc4bPoll.status);
+
+        // Despite the crash, the new image ran the proxy → pending was promoted → T2 resolves
+        const pc4bCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc4T2 = extractToken(pc4bCapture.stdin);
+        if (pc4T2) {
+          const resolveT2 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc4T2 } })).body as { app_id: string | null };
+          resolveT2.app_id === pc4a.app_id
+            ? ok("PC-4: T2 (pending → promoted) resolves after app_crashed redeploy")
+            : fail("PC-4: T2 should resolve after pending promoted on app_crashed", `app_id=${resolveT2.app_id}`);
+        } else {
+          fail("PC-4: redeploy should have staged a pending token");
+        }
+
+        // T1 no longer resolves (promoted away)
+        if (pc4T1) {
+          const resolveT1 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc4T1 } })).body as { app_id: string | null };
+          resolveT1.app_id === null
+            ? ok("PC-4: T1 no longer resolves after pending promoted on app_crashed")
+            : fail("PC-4: T1 should not resolve after pending promoted", `app_id=${resolveT1.app_id}`);
+        }
+
+        // Restore
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // PC-5: API error during image check → both T1 and T2 resolve
+      // listMachines throws → promoteOrClearPendingByImage leaves both tokens valid.
+      {
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc5-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc5a = await aeIntake({ app_name: "pc5-app" });
+        await pollDeployment(pc5a.deployment_id, aeKey, 15000);
+        const pc5aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc5T1 = extractToken(pc5aCapture.stdin);
+
+        // Redeploy with listMachines throwing → both tokens stay valid
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-fly-list-machines-error", { body: { error: true } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc5b = await aeIntake({ app_id: pc5a.app_id });
+        const pc5bPoll = await pollDeployment(pc5b.deployment_id, aeKey, 15000);
+        pc5bPoll.status === "success"
+          ? ok("PC-5: redeploy succeeded despite listMachines error")
+          : fail("PC-5: redeploy should succeed", pc5bPoll.failure_message ?? "");
+
+        const pc5bCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc5T2 = extractToken(pc5bCapture.stdin);
+
+        // T1 still resolves (live token was not cleared on API error)
+        if (pc5T1) {
+          const resolveT1 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc5T1 } })).body as { app_id: string | null };
+          resolveT1.app_id === pc5a.app_id
+            ? ok("PC-5: T1 still resolves after listMachines error (both tokens valid)")
+            : fail("PC-5: T1 should still resolve on API error", `app_id=${resolveT1.app_id}`);
+        }
+
+        // T2 also resolves (pending was not cleared either)
+        if (pc5T2) {
+          const resolveT2 = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc5T2 } })).body as { app_id: string | null };
+          resolveT2.app_id === pc5a.app_id
+            ? ok("PC-5: T2 also resolves after listMachines error (both tokens valid)")
+            : fail("PC-5: T2 should also resolve on API error", `app_id=${resolveT2.app_id}`);
+        } else {
+          fail("PC-5: redeploy should have staged a pending token");
+        }
+
+        // Restore
+        await request("POST", "/test/set-fly-list-machines-error", { body: { error: false } });
+        await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // PC-6: first deploy sets token_hash directly (no pending); token resolves
+      {
+        await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "pc6-machine", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        await request("POST", "/test/clear-flyctl-capture");
+        const pc6 = await aeIntake({ app_name: "pc6-app" });
+        const pc6Poll = await pollDeployment(pc6.deployment_id, aeKey, 15000);
+        pc6Poll.status === "success"
+          ? ok("PC-6: first deploy succeeded")
+          : fail("PC-6: first deploy should succeed", pc6Poll.failure_message ?? "");
+
+        const pc6Capture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+        const pc6Token = extractToken(pc6Capture.stdin);
+        if (pc6Token) {
+          const resolveRes = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc6Token } })).body as { app_id: string | null };
+          resolveRes.app_id === pc6.app_id
+            ? ok("PC-6: first-deploy token resolves correctly (token_hash set directly)")
+            : fail("PC-6: first-deploy token should resolve to its app", `app_id=${resolveRes.app_id}`);
+        } else {
+          fail("PC-6: first deploy should issue a proxy token");
+        }
+
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // ── PC-T: extractDeploymentTag unit tests (in-process, no server) ──────────
+      // These guard the tag-extraction logic used in promoteOrClearPendingByImage.
+      {
+        const { extractDeploymentTag } = require("../src/services/deployRunner") as typeof import("../src/services/deployRunner");
+
+        // Exact match (flyctl output format)
+        extractDeploymentTag("registry.fly.io/my-app:deployment-abc123") === "deployment-abc123"
+          ? ok("PC-T1: exact flyctl output → deployment-abc123")
+          : fail("PC-T1: expected deployment-abc123", String(extractDeploymentTag("registry.fly.io/my-app:deployment-abc123")));
+
+        // Same tag with @sha256 digest suffix → still same tag
+        extractDeploymentTag("registry.fly.io/my-app:deployment-abc123@sha256:deadbeef") === "deployment-abc123"
+          ? ok("PC-T2: sha256 suffix stripped → deployment-abc123")
+          : fail("PC-T2: expected deployment-abc123", String(extractDeploymentTag("registry.fly.io/my-app:deployment-abc123@sha256:deadbeef")));
+
+        // Non-deployment tag → null
+        extractDeploymentTag("registry.fly.io/my-app:latest") === null
+          ? ok("PC-T3: non-deployment tag → null")
+          : fail("PC-T3: expected null", String(extractDeploymentTag("registry.fly.io/my-app:latest")));
+
+        // No colon → null
+        extractDeploymentTag("my-app-image") === null
+          ? ok("PC-T4: no colon → null")
+          : fail("PC-T4: expected null", String(extractDeploymentTag("my-app-image")));
+
+        // Null / undefined → null
+        extractDeploymentTag(null) === null && extractDeploymentTag(undefined) === null
+          ? ok("PC-T5: null/undefined → null")
+          : fail("PC-T5: expected null for null/undefined inputs");
+      }
+
+      // ── PC-7/8/9: image-tag matching integration tests ────────────────────────
+      // The flyctl stub outputs "image: registry.fly.io/test-app:deployment-test-deploy-ref"
+      // We vary the machine's config.image to test each promotion branch.
+      {
+        // Helper to issue one real redeploy and check the resulting token states.
+        // Returns { liveToken, pendingToken } extracted from flyctl stdin captures.
+        const pcRunRedeploy = async (
+          appId: string,
+          machineImage: string | null,
+        ): Promise<{ liveToken: string | null; pendingToken: string | null }> => {
+          // Set machine image (or no machine at all when null)
+          const machines = machineImage === null
+            ? []
+            : [{ id: "test-machine-1", config: { image: machineImage } }];
+          await request("POST", "/test/set-machines", { body: { machines } });
+          await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+          await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+          await request("POST", "/test/clear-flyctl-capture");
+
+          // First, do the initial deploy (gets token_hash set)
+          // We use the existing appId from a prior deploy for redeploy
+          const form = new FormData();
+          form.append("code", aeZip, { filename: "app.zip", contentType: "application/zip" });
+          form.append("app_id", appId);
+          const r = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(aeKey), formData: form,
+          });
+          const { deployment_id } = r.body as Record<string, string>;
+          await pollDeployment(deployment_id, aeKey, 15000);
+
+          const cap = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const m = cap.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/);
+          return { liveToken: m ? m[1] : null, pendingToken: null };
+        };
+
+        // Create a fresh app for tag-matching tests
+        const pcTagForm = new FormData();
+        pcTagForm.append("code", aeZip, { filename: "app.zip", contentType: "application/zip" });
+        pcTagForm.append("app_name", "pc-tag-base");
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+        const pcTagBase = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(aeKey), formData: pcTagForm,
+        });
+        const { app_id: pcTagAppId } = pcTagBase.body as Record<string, string>;
+        const pcTagBaseDep = (pcTagBase.body as Record<string, string>).deployment_id;
+        await pollDeployment(pcTagBaseDep, aeKey, 15000);
+
+        // Capture the first token (token_hash after first deploy)
+        await request("POST", "/test/clear-flyctl-capture");
+
+        // PC-7: machine has same tag + @sha256 digest → promoted (not locked out)
+        {
+          await request("POST", "/test/set-machines", { body: {
+            machines: [{ id: "test-machine-1", config: {
+              image: "registry.fly.io/test-app:deployment-test-deploy-ref@sha256:aaabbbccc",
+            } }],
+          } });
+          const capBefore = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const t1 = capBefore.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/) ? capBefore.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/)![1] : null;
+
+          await request("POST", "/test/clear-flyctl-capture");
+          const pc7Form = new FormData();
+          pc7Form.append("code", aeZip, { filename: "app.zip", contentType: "application/zip" });
+          pc7Form.append("app_id", pcTagAppId);
+          const pc7Intake = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(aeKey), formData: pc7Form,
+          });
+          await pollDeployment((pc7Intake.body as Record<string, string>).deployment_id, aeKey, 15000);
+
+          const pc7Cap = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const t2 = pc7Cap.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/)?.[1] ?? null;
+
+          // After promotion, t2 (the pending token) should now resolve
+          if (t2) {
+            const r2 = (await request("POST", "/test/resolve-proxy-token", { body: { token: t2 } })).body as { app_id: string | null };
+            r2.app_id === pcTagAppId
+              ? ok("PC-7: sha256 suffix in machine image → tag matches → pending promoted → T2 resolves")
+              : fail("PC-7: T2 should resolve after promotion", `app_id=${r2.app_id}`);
+          } else {
+            fail("PC-7: no pending token captured");
+          }
+        }
+
+        // PC-8: machine has a different deployment tag → cleared (live token safe)
+        {
+          await request("POST", "/test/set-machines", { body: {
+            machines: [{ id: "test-machine-1", config: {
+              image: "registry.fly.io/test-app:deployment-completely-different-tag",
+            } }],
+          } });
+
+          // Capture current live token before the redeploy
+          const pc8CapBefore = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const pc8LiveToken = pc8CapBefore.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/)?.[1] ?? null;
+
+          await request("POST", "/test/clear-flyctl-capture");
+          const pc8Form = new FormData();
+          pc8Form.append("code", aeZip, { filename: "app.zip", contentType: "application/zip" });
+          pc8Form.append("app_id", pcTagAppId);
+          const pc8Intake = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(aeKey), formData: pc8Form,
+          });
+          await pollDeployment((pc8Intake.body as Record<string, string>).deployment_id, aeKey, 15000);
+
+          const pc8Cap = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const pc8PendingToken = pc8Cap.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/)?.[1] ?? null;
+
+          // Pending should be cleared (different tag), so the pending token no longer resolves
+          if (pc8PendingToken) {
+            const r = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc8PendingToken } })).body as { app_id: string | null };
+            r.app_id === null
+              ? ok("PC-8: different deployment tag → pending cleared → T2 does not resolve")
+              : fail("PC-8: T2 should not resolve after pending cleared", `app_id=${r.app_id}`);
+          } else {
+            ok("PC-8: different deployment tag → no pending token observed (already cleared)");
+          }
+        }
+
+        // PC-9: unparseable machine image (no "deployment-" prefix) → left-both
+        {
+          await request("POST", "/test/set-machines", { body: {
+            machines: [{ id: "test-machine-1", config: {
+              image: "registry.fly.io/test-app:latest",   // non-deployment tag
+            } }],
+          } });
+
+          await request("POST", "/test/clear-flyctl-capture");
+          const pc9Form = new FormData();
+          pc9Form.append("code", aeZip, { filename: "app.zip", contentType: "application/zip" });
+          pc9Form.append("app_id", pcTagAppId);
+          const pc9Intake = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(aeKey), formData: pc9Form,
+          });
+          await pollDeployment((pc9Intake.body as Record<string, string>).deployment_id, aeKey, 15000);
+
+          const pc9Cap = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
+          const pc9PendingToken = pc9Cap.stdin.match(/SSC_PROXY_TOKEN=(sscp_[A-Za-z0-9_-]+)/)?.[1] ?? null;
+
+          // Unparseable tag → left-both → pending token should still resolve
+          if (pc9PendingToken) {
+            const r = (await request("POST", "/test/resolve-proxy-token", { body: { token: pc9PendingToken } })).body as { app_id: string | null };
+            r.app_id === pcTagAppId
+              ? ok("PC-9: unparseable machine image → left-both → T2 (pending) still resolves")
+              : fail("PC-9: T2 should still resolve when image is unparseable", `app_id=${r.app_id}`);
+          } else {
+            fail("PC-9: no pending token captured for unparseable-image test");
+          }
+        }
+
+        // Restore machine to default state
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }] } });
+      }
+
+      // Restore defaults
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 3, maxDeploysPerDay: 30 } });
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
     }
 
@@ -7484,7 +7945,8 @@ async function main(): Promise<void> {
           await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
           await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
           // Restore global high limit — VP-M1 restart drops the maxApps:50 set at suite start
-          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+          // Also restore the aeOrg rate-limit exemption (server restart wipes UNLIMITED_WORKSPACE_IDS).
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500, unlimitedOrgId: aeOrgId } });
         }
       }
     }
@@ -7887,10 +8349,12 @@ async function main(): Promise<void> {
         ftmStart();
         await waitForServer(60);
         // Restore global high limit — restart drops maxApps:50 set at suite start
-        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500, unlimitedOrgId: null } });
         await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
       }
     }
+    // Clear aeOrg rate-limit exemption now that the entire AE+PC+FT block is done.
+    await request("POST", "/test/set-workspace-limits", { body: { unlimitedOrgId: null } });
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -7899,7 +8363,7 @@ async function main(): Promise<void> {
 
   {
     // ── AF setup ──────────────────────────────────────────────────────────────
-    const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+    const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
 
     // Admin user — clerk ID matches PLATFORM_ADMIN_CLERK_IDS = "user_admintest1"
     const afAdminClerkId = "user_admintest1";
@@ -15833,7 +16297,7 @@ async function main(): Promise<void> {
         "UPDATE apps SET subdomain = $1 WHERE id = $2",
         [`https://as-app-x.fly.dev`, asAppXId],
       );
-      const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+      const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
       const asProxyToken = await issueProxyToken(asAppXId);
 
       // Post codes then exchange
@@ -16877,7 +17341,7 @@ async function main(): Promise<void> {
         "INSERT INTO app_access (app_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
         [wdPrxAppId, wdPrxUserId],
       );
-      const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+      const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
       const wdPrxToken = await issueProxyToken(wdPrxAppId);
 
       // /access baseline: app alive → allowed:true
@@ -25501,7 +25965,7 @@ async function main(): Promise<void> {
   {
     section("EC: Email OTP sign-in");
 
-    const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+    const { issueProxyTokenForFirstDeploy: issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
 
     // Create a test user, org + app for email OTP tests
     const ecUser = await pool.query<{ id: string }>(
@@ -28286,6 +28750,446 @@ async function main(): Promise<void> {
         r.status !== 500
           ? ok(`SEC-U4: email-codes/request Cyrillic email → ${r.status} (not 500)`)
           : fail("SEC-U4: email-codes/request Cyrillic email → 500", JSON.stringify(r.body));
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // DS: deploy startup crash detection
+  // Uses real deployRunner + mock watchAppStartup result.
+  // ════════════════════════════════════════════════════════════════════════════
+  section("DS: deploy startup crash detection");
+  {
+    // Shared org + API key for all DS tests
+    const { rows: dsOrgRows } = await pool.query<{ id: string }>(
+      "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_ds','DS Org','ds-org') RETURNING id",
+    );
+    const dsOrgId = dsOrgRows[0].id;
+    const { fullKey: dsKey, keyPrefix: dsKP, keyHash: dsKH } = generateApiKey();
+    await pool.query(
+      `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+       VALUES ($1,'ds-key',$2,$3,'{read,deploy,manage}')`,
+      [dsOrgId, dsKP, dsKH],
+    );
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+    await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+
+    const dsZip = await buildZip({
+      "package.json": JSON.stringify({ name: "ds-test-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+      "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+    });
+
+    const dsDeploy = async (appName: string, appId?: string): Promise<{ deploymentId: string; appId: string }> => {
+      const form = new FormData();
+      form.append("code", dsZip, { filename: "app.zip", contentType: "application/zip" });
+      form.append("app_name", appName);
+      if (appId) form.append("app_id", appId);
+      const r = await request("POST", "/v1/deployments/intake/zip", {
+        headers: authHeaders(dsKey), formData: form,
+      });
+      const b = r.body as Record<string, string>;
+      return { deploymentId: b.deployment_id, appId: b.app_id };
+    };
+
+    const dsGetDeployment = async (deploymentId: string) => {
+      const r = await request("GET", `/v1/deployments/${deploymentId}`, {
+        headers: authHeaders(dsKey),
+      });
+      return r.body as Record<string, unknown>;
+    };
+
+    // ── DS-1: app_crashed → stage=app_startup, error_code=app_crashed ────────
+    // firstCrashLine should be the most recent app-source log line, not a platform exit line.
+    {
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_crashed", firstCrashLine: "sh: next: not found", appStartupLogs: ["sh: next: not found"] },
+      });
+      const { deploymentId: ds1DepId } = await dsDeploy("ds1-app");
+      const ds1Poll = await pollDeployment(ds1DepId, dsKey, 15000);
+
+      ds1Poll.status === "failed"
+        ? ok("DS-1: app_crashed → deployment status=failed")
+        : fail("DS-1: expected status=failed", ds1Poll.status);
+      ds1Poll.failure_stage === "app_startup"
+        ? ok("DS-1: failure_stage=app_startup")
+        : fail("DS-1: failure_stage should be app_startup", ds1Poll.failure_stage ?? "");
+      ds1Poll.failure_message?.includes("crashed")
+        ? ok("DS-1: failure_message mentions crashed")
+        : fail("DS-1: failure_message should mention crashed", ds1Poll.failure_message ?? "");
+
+      const ds1Full = await dsGetDeployment(ds1DepId);
+      ds1Full.error_code === "app_crashed"
+        ? ok("DS-1: error_code=app_crashed")
+        : fail("DS-1: error_code should be app_crashed", String(ds1Full.error_code));
+      // firstCrashLine is the most recent app-source line (e.g. "sh: next: not found"), not a platform exit line.
+      Array.isArray(ds1Full.app_startup_logs) && (ds1Full.app_startup_logs as string[]).includes("sh: next: not found")
+        ? ok("DS-1: app_startup_logs contains app-source crash line")
+        : fail("DS-1: app_startup_logs missing expected app-source line", JSON.stringify(ds1Full.app_startup_logs));
+      ds1Poll.failure_message?.includes("sh: next: not found")
+        ? ok("DS-1: failure_message includes app-source crash line (not platform exit line)")
+        : fail("DS-1: failure_message should include app-source crash line", ds1Poll.failure_message ?? "");
+    }
+
+    // ── DS-2: app_not_responding → stage=app_startup, error_code=app_not_responding ──
+    {
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_not_responding" },
+      });
+      const { deploymentId: ds2DepId } = await dsDeploy("ds2-app");
+      const ds2Poll = await pollDeployment(ds2DepId, dsKey, 15000);
+
+      ds2Poll.status === "failed"
+        ? ok("DS-2: app_not_responding → deployment status=failed")
+        : fail("DS-2: expected status=failed", ds2Poll.status);
+      ds2Poll.failure_stage === "app_startup"
+        ? ok("DS-2: failure_stage=app_startup")
+        : fail("DS-2: failure_stage should be app_startup", ds2Poll.failure_stage ?? "");
+
+      const ds2Full = await dsGetDeployment(ds2DepId);
+      ds2Full.error_code === "app_not_responding"
+        ? ok("DS-2: error_code=app_not_responding")
+        : fail("DS-2: error_code should be app_not_responding", String(ds2Full.error_code));
+      ds2Full.app_startup_logs === null
+        ? ok("DS-2: app_startup_logs=null for app_not_responding")
+        : fail("DS-2: app_startup_logs should be null", JSON.stringify(ds2Full.app_startup_logs));
+    }
+
+    // ── DS-3: healthy (default mock) → success, error_code=null ──────────────
+    {
+      // Reset to healthy (default) — no prior mock set
+      await request("POST", "/test/set-next-startup-result", { body: { outcome: "healthy" } });
+      const { deploymentId: ds3DepId } = await dsDeploy("ds3-app");
+      const ds3Poll = await pollDeployment(ds3DepId, dsKey, 15000);
+
+      ds3Poll.status === "success"
+        ? ok("DS-3: healthy → deployment status=success")
+        : fail("DS-3: expected status=success", `${ds3Poll.status} stage=${ds3Poll.failure_stage}`);
+
+      const ds3Full = await dsGetDeployment(ds3DepId);
+      ds3Full.error_code === null
+        ? ok("DS-3: error_code=null on success")
+        : fail("DS-3: error_code should be null on success", String(ds3Full.error_code));
+      ds3Full.app_startup_logs === null
+        ? ok("DS-3: app_startup_logs=null on success")
+        : fail("DS-3: app_startup_logs should be null on success", JSON.stringify(ds3Full.app_startup_logs));
+    }
+
+    // ── DS-4: get_deployment_status returns all new fields ────────────────────
+    {
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_crashed", firstCrashLine: "Error: Cannot find module './server'", appStartupLogs: ["Error: Cannot find module './server'"] },
+      });
+      const { deploymentId: ds4DepId } = await dsDeploy("ds4-app");
+      await pollDeployment(ds4DepId, dsKey, 15000);
+
+      const ds4Full = await dsGetDeployment(ds4DepId);
+      ("error_code" in ds4Full)
+        ? ok("DS-4: get_deployment_status response has error_code field")
+        : fail("DS-4: response missing error_code field", JSON.stringify(Object.keys(ds4Full)));
+      ("app_startup_logs" in ds4Full)
+        ? ok("DS-4: get_deployment_status response has app_startup_logs field")
+        : fail("DS-4: response missing app_startup_logs field", JSON.stringify(Object.keys(ds4Full)));
+    }
+
+    // ── DS-7: app_crashed fires recordAlert("crash_loop", ...) ──────────────────
+    // Verify that a watchdog_alerts row is inserted when the deploy startup watcher
+    // detects a crash.  Uses the same crash_loop kind as the watchdog so the 6-hour
+    // dedup prevents double-alerting if the watchdog rounds afterwards.
+    let ds7AppId: string;
+    {
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_crashed", firstCrashLine: "ReferenceError: x is not defined", appStartupLogs: ["ReferenceError: x is not defined"] },
+      });
+      const { deploymentId: ds7DepId, appId: _ds7AppId } = await dsDeploy("ds7-app");
+      ds7AppId = _ds7AppId;
+      await pollDeployment(ds7DepId, dsKey, 15000);
+
+      const { rows: alertRows } = await pool.query<{ kind: string }>(
+        "SELECT kind FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop' ORDER BY created_at DESC LIMIT 1",
+        [ds7AppId],
+      );
+      alertRows.length > 0
+        ? ok("DS-7: crash_loop alert row inserted in watchdog_alerts on app_crashed")
+        : fail("DS-7: no crash_loop alert row found after app_crashed", "0 rows");
+    }
+
+    // ── DS-8: alert dedup — second app_crashed for same app within 6h → no new row ─
+    {
+      const { rows: beforeRows } = await pool.query<{ id: string }>(
+        "SELECT id FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [ds7AppId],
+      );
+      const beforeCount = beforeRows.length;
+
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_crashed", firstCrashLine: "another crash", appStartupLogs: [] },
+      });
+      // Redeploy the SAME app (ds7AppId) to test the per-app dedup.
+      const { deploymentId: ds8DepId } = await dsDeploy("ds8-app", ds7AppId);
+      await pollDeployment(ds8DepId, dsKey, 15000);
+
+      const { rows: afterRows } = await pool.query<{ id: string }>(
+        "SELECT id FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [ds7AppId],
+      );
+      afterRows.length === beforeCount
+        ? ok("DS-8: second app_crashed for same app within 6h → no new alert row (dedup)")
+        : fail("DS-8: expected dedup to block second alert row", `before=${beforeCount} after=${afterRows.length}`);
+    }
+
+    await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+    // watchdog_alerts has no CASCADE on app_id FK — delete before orgs
+    await pool.query("DELETE FROM watchdog_alerts WHERE app_id IN (SELECT id FROM apps WHERE org_id=$1)", [dsOrgId]);
+    await pool.query("DELETE FROM orgs WHERE id=$1", [dsOrgId]);
+
+    // ── DS-W: Real watchAppStartup (disable mock) ──────────────────────────────
+    // These tests disable _disableTestStartupMock so watchAppStartup runs real logic
+    // against the Fly stub. SSC_APP_STARTUP_WATCH_MS=2000 for fast timeout.
+    // Timestamps for machine events must be > startedAtMs (which is captured right before
+    // flyctl runs). We use Date.now() + 5000ms for the start event so it's definitely
+    // after startedAtMs even accounting for small clock differences.
+    {
+      const { rows: dswOrgRows } = await pool.query<{ id: string }>(
+        "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_dsw','DSW Org','dsw-org') RETURNING id",
+      );
+      const dswOrgId = dswOrgRows[0].id;
+      const { fullKey: dswKey, keyPrefix: dswKP, keyHash: dswKH } = generateApiKey();
+      await pool.query(
+        `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+         VALUES ($1,'dsw-key',$2,$3,'{read,deploy,manage}')`,
+        [dswOrgId, dswKP, dswKH],
+      );
+
+      await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+      await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+      await request("POST", "/test/set-disable-startup-mock", { body: { disable: true } });
+
+      // Set 2s startup watch timeout (fast for test)
+      await request("POST", "/test/set-deploy-timeouts", { body: { startupWatchMs: 2000 } });
+
+      const dswZip = await buildZip({
+        "package.json": JSON.stringify({ name: "dsw-test-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+        "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+      });
+
+      const dswDeploy = async (appName: string, appId?: string): Promise<{ deploymentId: string; appId: string }> => {
+        const form = new FormData();
+        form.append("code", dswZip, { filename: "app.zip", contentType: "application/zip" });
+        form.append("app_name", appName);
+        if (appId) form.append("app_id", appId);
+        const r = await request("POST", "/v1/deployments/intake/zip", {
+          headers: authHeaders(dswKey), formData: form,
+        });
+        const b = r.body as Record<string, string>;
+        return { deploymentId: b.deployment_id, appId: b.app_id };
+      };
+
+      // DS-W1: 2 exits after first start → app_crashed
+      {
+        // Set machine "dsw1-machine" with:
+        // - an update event (old machine stop) before our startedAtMs
+        // - a start event at NOW+5000ms (new process)
+        // - two exit events at NOW+5300ms and NOW+5500ms (crashes)
+        const now = Date.now();
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "dsw1-machine" }] } });
+        await request("POST", "/test/set-machine-events", {
+          body: {
+            events: [
+              { id: "e1", type: "update", status: "success", timestamp: now + 5000 },
+              { id: "e2", type: "start",  status: "success", timestamp: now + 5200 },
+              { id: "e3", type: "exit",   status: "failed",  timestamp: now + 5300 },
+              { id: "e4", type: "start",  status: "success", timestamp: now + 5400 },
+              { id: "e5", type: "exit",   status: "failed",  timestamp: now + 5500 },
+            ],
+          },
+        });
+        await request("POST", "/test/set-app-health-mode", { body: { mode: "up" } });
+
+        const { deploymentId: dsw1DepId } = await dswDeploy("dsw1-app");
+        const dsw1Poll = await pollDeployment(dsw1DepId, dswKey, 15000);
+
+        dsw1Poll.status === "failed"
+          ? ok("DS-W1: 2 exits after first start → app_crashed → deployment failed")
+          : fail("DS-W1: expected status=failed", dsw1Poll.status);
+        dsw1Poll.failure_stage === "app_startup"
+          ? ok("DS-W1: failure_stage=app_startup")
+          : fail("DS-W1: failure_stage should be app_startup", dsw1Poll.failure_stage ?? "");
+
+        const dsw1Full = (await request("GET", `/v1/deployments/${dsw1DepId}`, { headers: authHeaders(dswKey) })).body as Record<string, unknown>;
+        dsw1Full.error_code === "app_crashed"
+          ? ok("DS-W1: error_code=app_crashed from real watchAppStartup")
+          : fail("DS-W1: error_code should be app_crashed", String(dsw1Full.error_code));
+      }
+
+      // DS-W2: 1 start + no exits + health up → deployment success
+      {
+        const now = Date.now();
+        await request("POST", "/test/set-machines", { body: { machines: [{ id: "dsw2-machine" }] } });
+        await request("POST", "/test/set-machine-events", {
+          body: {
+            events: [
+              { id: "e1", type: "stop",  status: "success", timestamp: now + 5000 },
+              { id: "e2", type: "start", status: "success", timestamp: now + 5100 },
+            ],
+          },
+        });
+        await request("POST", "/test/set-app-health-mode", { body: { mode: "up" } });
+
+        const { deploymentId: dsw2DepId } = await dswDeploy("dsw2-app");
+        const dsw2Poll = await pollDeployment(dsw2DepId, dswKey, 15000);
+
+        dsw2Poll.status === "success"
+          ? ok("DS-W2: start + no exits + health up → deployment success")
+          : fail("DS-W2: expected status=success", `${dsw2Poll.status} stage=${dsw2Poll.failure_stage}`);
+      }
+
+      // DS-W3: empty machineIds + health down → timeout → app_not_responding
+      {
+        await request("POST", "/test/set-machines", { body: { machines: [] } });
+        await request("POST", "/test/set-machine-events", { body: { events: [] } });
+        await request("POST", "/test/set-app-health-mode", { body: { mode: "down" } });
+
+        const { deploymentId: dsw3DepId } = await dswDeploy("dsw3-app");
+        const dsw3Poll = await pollDeployment(dsw3DepId, dswKey, 10000);
+
+        dsw3Poll.status === "failed"
+          ? ok("DS-W3: empty machines + health down → timeout → deployment failed")
+          : fail("DS-W3: expected status=failed", dsw3Poll.status);
+        dsw3Poll.failure_stage === "app_startup"
+          ? ok("DS-W3: failure_stage=app_startup")
+          : fail("DS-W3: failure_stage should be app_startup", dsw3Poll.failure_stage ?? "");
+
+        const dsw3Full = (await request("GET", `/v1/deployments/${dsw3DepId}`, { headers: authHeaders(dswKey) })).body as Record<string, unknown>;
+        dsw3Full.error_code === "app_not_responding"
+          ? ok("DS-W3: error_code=app_not_responding after timeout with no machines")
+          : fail("DS-W3: error_code should be app_not_responding", String(dsw3Full.error_code));
+      }
+
+      // Teardown
+      await request("POST", "/test/set-deploy-timeouts", { body: { startupWatchMs: 60000 } });
+      await request("POST", "/test/set-disable-startup-mock", { body: { disable: false } });
+      await request("POST", "/test/set-app-health-mode", { body: { mode: "up" } });
+      await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1" }] } });
+      await request("POST", "/test/set-machine-events", { body: { events: [] } });
+      await request("POST", "/test/set-workspace-limits", { body: { maxApps: 3, maxDeploysPerDay: 30 } });
+      await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
+      await pool.query("DELETE FROM watchdog_alerts WHERE app_id IN (SELECT id FROM apps WHERE org_id=$1)", [dswOrgId]);
+      await pool.query("DELETE FROM orgs WHERE id=$1", [dswOrgId]);
+    }
+
+    // ── DS-M1 (.bak mutation): remove step 4c → app_crashed → success ────────
+    // Mutate deployRunner.ts to comment out the startup watch step.
+    // With the mutation, app_crashed mock has no effect and deploy succeeds.
+    {
+      const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+      const bakPath = deployRunnerPath + ".bak";
+      const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+      // Target: the opening line of step 4c
+      const ORIGINAL_4C = `    // Step 4c: watch for app startup crash (60 s window)`;
+      const MUTATED_4C  = `    // MUTATED — step 4c removed`;
+      // Also need to remove the actual block to avoid syntax errors.
+      // Replace the entire step 4c block: from "// Step 4c:" through the closing "}"
+      const step4cBlockStart = `    // Step 4c: watch for app startup crash (60 s window)\n    { const t0 = Date.now(); stepLog(deploymentId, "app_startup_watch");`;
+      const step4cBlockEnd = `      stepLog(deploymentId, "app_startup_watch", t0); }`;
+      const idxStart = originalSrc.indexOf(step4cBlockStart);
+      const idxEnd = originalSrc.indexOf(step4cBlockEnd, idxStart);
+
+      let mutatedSrc = originalSrc;
+      if (idxStart !== -1 && idxEnd !== -1) {
+        mutatedSrc = originalSrc.slice(0, idxStart) +
+          `    // MUTATED — step 4c removed\n` +
+          originalSrc.slice(idxEnd + step4cBlockEnd.length);
+      }
+
+      if (mutatedSrc === originalSrc) {
+        fail("DS-M1 (.bak): mutation target not found in deployRunner.ts — cannot apply");
+      } else {
+        const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+        const killPort4099 = () => {
+          try {
+            execSync(
+              `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+              ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+              { shell: "/bin/bash" },
+            );
+          } catch {}
+        };
+
+        const startServer = () => {
+          const child = spawn(
+            "npx",
+            ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+            {
+              cwd: path.resolve(__dirname, ".."),
+              env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+              stdio: "ignore",
+              detached: true,
+            },
+          );
+          child.unref();
+        };
+
+        try {
+          fs.writeFileSync(bakPath, originalSrc);
+          fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+
+          const { rows: dsm1OrgRows } = await pool.query<{ id: string }>(
+            "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_dsm1','DSM1 Org','dsm1-org') RETURNING id",
+          );
+          const dsm1OrgId = dsm1OrgRows[0].id;
+          const { fullKey: dsm1Key, keyPrefix: dsm1KP, keyHash: dsm1KH } = generateApiKey();
+          await pool.query(
+            `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+             VALUES ($1,'dsm1-key',$2,$3,'{read,deploy,manage}')`,
+            [dsm1OrgId, dsm1KP, dsm1KH],
+          );
+
+          await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+
+          // Set the crash mock — but with the mutation, step 4c is gone so it has no effect
+          await request("POST", "/test/set-next-startup-result", {
+            body: { outcome: "app_crashed", firstCrashLine: "sh: next: not found", appStartupLogs: [] },
+          });
+
+          const dsm1Zip = await buildZip({
+            "package.json": JSON.stringify({ name: "dsm1-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+            "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+          });
+          const dsm1Form = new FormData();
+          dsm1Form.append("code", dsm1Zip, { filename: "app.zip", contentType: "application/zip" });
+          dsm1Form.append("app_name", "dsm1-app");
+          const dsm1Intake = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(dsm1Key), formData: dsm1Form,
+          });
+          const { deployment_id: dsm1DepId } = dsm1Intake.body as Record<string, string>;
+          const dsm1Poll = await pollDeployment(dsm1DepId, dsm1Key, 15000);
+
+          dsm1Poll.status === "success"
+            ? ok('DS-M1 (.bak): step 4c removed → app_crashed mock ignored → deployment=success → "DS-1: status=failed" FAILS — mutation killed')
+            : fail("DS-M1 (.bak): mutation did not take effect", `status=${dsm1Poll.status} stage=${dsm1Poll.failure_stage}`);
+
+          await pool.query("DELETE FROM orgs WHERE id=$1", [dsm1OrgId]);
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          fs.writeFileSync(deployRunnerPath, originalSrc);
+          fs.unlinkSync(bakPath);
+          startServer();
+          await waitForServer(60);
+          // Restore global high limit after server restart
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        }
       }
     }
   }

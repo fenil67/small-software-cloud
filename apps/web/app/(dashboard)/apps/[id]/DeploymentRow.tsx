@@ -97,6 +97,25 @@ export function DeploymentRow({ appId, deployment: d, isLatest }: Props) {
               </pre>
             </details>
           )}
+          {d.app_startup_logs && d.app_startup_logs.length > 0 && (
+            <details style={{ margin: "6px 0 0" }}>
+              <summary style={{ fontSize: "12px", color: "var(--fg-3)", cursor: "pointer" }}>
+                App output
+              </summary>
+              <pre
+                style={{
+                  margin: "6px 0 0",
+                  fontSize: "12px",
+                  color: "var(--fg-2)",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  fontFamily: "var(--font-mono, monospace)",
+                }}
+              >
+                {d.app_startup_logs.join("\n")}
+              </pre>
+            </details>
+          )}
         </div>
       )}
 

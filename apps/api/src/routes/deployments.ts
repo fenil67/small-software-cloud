@@ -39,6 +39,7 @@ deploymentsRouter.get("/:id", requireScope("read"), asyncHandler(async (req: Req
     `SELECT
        d.id, d.app_id, d.status, d.version, d.started_at, d.finished_at,
        d.fly_machine_id, d.failure_stage, d.failure_message,
+       d.error_code, d.app_startup_logs,
        a.name AS app_name, a.subdomain, a.fly_app_id, a.org_id
      FROM deployments d
      JOIN apps a ON a.id = d.app_id
@@ -63,6 +64,8 @@ deploymentsRouter.get("/:id", requireScope("read"), asyncHandler(async (req: Req
     fly_machine_id: row.fly_machine_id ?? null,
     failure_stage: row.failure_stage ?? null,
     failure_message: row.failure_message ?? null,
+    error_code: row.error_code ?? null,
+    app_startup_logs: row.app_startup_logs ?? null,
     url: normalizeAppUrl(row.subdomain),
     stream_url: `/v1/deployments/${id}/stream`,
   });

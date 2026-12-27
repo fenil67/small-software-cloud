@@ -4,18 +4,18 @@
   "workspaces": 1,
   "workspaces_with_teammates": 1,
   "apps": {
-    "total": 61,
-    "live": 50,
+    "total": 68,
+    "live": 57,
     "suspended": 11
   },
   "deploys_today": {
-    "total": 23,
-    "failed": 10
+    "total": 39,
+    "failed": 14
   },
   "visits_today": 1,
   "refused_today": 0,
   "watchdog": {
-    "apps_checked": 23,
+    "apps_checked": 30,
     "last_checked_at": "2026-01-01T00:00:00.000Z"
   },
   "discord_configured": true,
@@ -88,8 +88,8 @@
     },
     {
       "date": "2000-01-14",
-      "succeeded": 13,
-      "failed": 10
+      "succeeded": 25,
+      "failed": 14
     }
   ],
   "open_alerts": [

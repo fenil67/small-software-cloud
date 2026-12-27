@@ -252,6 +252,39 @@ export async function upsertEgressPolicy(appName: string, body: EgressPolicyBody
 export interface FlyMachine {
   id: string;
   state?: string;
+  config?: {
+    /** Docker image reference for this machine. Source: https://fly.io/docs/machines/api/machines-resource/#list-machines */
+    image?: string;
+  };
+}
+
+/**
+ * A single event from a Fly machine's event history.
+ * Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
+ * Fields: type ("exit", "start", "stop", …), status ("success", "failed", …),
+ * timestamp in Unix milliseconds.
+ */
+export interface FlyMachineEvent {
+  id: string;
+  type: string;
+  status: string;
+  timestamp: number; // Unix ms
+}
+
+/**
+ * Returns the event history for a single Fly machine.
+ * GET /v1/apps/{app_name}/machines/{machine_id}/events
+ * Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
+ */
+export async function getMachineEvents(
+  appName: string,
+  machineId: string,
+): Promise<FlyMachineEvent[]> {
+  const client = makeClient();
+  const { data } = await client.get<FlyMachineEvent[]>(
+    `/apps/${appName}/machines/${machineId}/events`,
+  );
+  return Array.isArray(data) ? data : [];
 }
 
 /** Returns the list of machines for a Fly app. */

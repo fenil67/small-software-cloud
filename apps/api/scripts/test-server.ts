@@ -43,6 +43,7 @@ process.env.FLY_API_BASE = `http://localhost:${_testPort}`;
 process.env.API_PUBLIC_URL = `http://localhost:${_testPort}`;
 process.env.WEB_URL = `http://localhost:${_testPort}`;
 process.env.SSC_VERIFY_BASE_URL = `http://localhost:${_testPort}`;
+process.env.SSC_APP_HEALTH_BASE_URL = `http://localhost:${_testPort}`;
 // Keep verification fast in tests (1 s timeout, 100 ms poll)
 process.env.SSC_VERIFY_TIMEOUT_MS = "1000";
 // Fake Discord webhook — SSC_TEST=1 allows http://localhost; alerts.ts uses this URL.
@@ -121,6 +122,11 @@ function writeFlyctlScript(exitCode: number, stdoutCmd?: string, hangMode = fals
   const hangSection = hangMode
     ? `echo $$ > ${_flyctlPidFile}\nsleep 999\nexit 1\n`
     : "";
+  // On success (exit 0), emit an image: line so imageCapture is populated and
+  // promoteOrClearPendingByImage can compare it against the _listMachinesResult stub.
+  const imageLineSection = exitCode === 0 && !hangMode
+    ? `echo "==> Building image with Docker"\necho "image: registry.fly.io/test-app:deployment-test-deploy-ref"\n`
+    : "";
   const script = `#!/bin/sh
 echo "$@" > ${_flyctlArgvFile}
 printf '%s\\n' "$*" >> ${_flyctlArgvLog}
@@ -128,7 +134,7 @@ if [ "$1" = "secrets" ]; then
   cat > ${_flyctlStdinFile}
   exit 0
 fi
-${hangSection}${stdoutCmd ? stdoutCmd + "\n" : ""}exit ${exitCode}
+${hangSection}${imageLineSection}${stdoutCmd ? stdoutCmd + "\n" : ""}exit ${exitCode}
 `;
   fs.writeFileSync(_fakeFlyctlBin, script, { mode: 0o755 });
 }
@@ -337,9 +343,11 @@ let _destroyFailuresRemaining = 0;
 let _flyErrorMode = false;
 let _egressFailMode = false;
 let _egressDeleteFailMode = false;
-let _listMachinesResult: Array<{ id: string; state?: string }> = [{ id: "test-machine-1" }];
+let _listMachinesResult: Array<{ id: string; state?: string; config?: { image?: string } }> = [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }];
 // AF5: when true, destroyMachine always throws — used to test destroy_error:true
 let _destroyMachineFailMode = false;
+// When true, listMachines throws an error — used by PC-5 to test both-tokens-valid path.
+let _listMachinesError = false;
 
 flyModule.createFlyApp = async (name: string, orgSlug: string, network: string) => {
   _flyCallLog.push({ fn: "createFlyApp", arg: name, body: { app_name: name, org_slug: orgSlug, network } });
@@ -367,6 +375,7 @@ flyModule.deleteEgressPolicy = async (appName: string, policyId: string) => {
 };
 flyModule.listMachines = async (appName: string) => {
   _flyCallLog.push({ fn: "listMachines", arg: appName });
+  if (_listMachinesError) throw new Error("listMachines error (test)");
   return [..._listMachinesResult];
 };
 flyModule.destroyMachine = async (appName: string, machineId: string) => {
@@ -390,6 +399,21 @@ flyModule.unsetFlySecret = async (appName: string, name: string) => {
 // container at deploy time (set by /test/set-app-container-secrets).
 // Default: empty — machine was deployed before any env vars were added.
 let _mockAppContainerSecrets: Array<{ env_var: string; name: string }> = [];
+
+// Machine events stub — controlled by /test/set-machine-events.
+// In SSC_TEST=1, watchAppStartup uses _nextTestStartupResult mock and never calls getMachineEvents,
+// but the stub is wired up for unit-level tests that exercise production logic paths.
+let _mockMachineEvents: Array<{ id: string; type: string; status: string; timestamp: number }> = [];
+
+// App health stub — controlled by /test/set-app-health-mode.
+// When _disableTestStartupMock is true, watchAppStartup hits SSC_APP_HEALTH_BASE_URL
+// (this test server) and uses this mode to determine the response.
+let _appHealthMode: "up" | "down" = "up";
+
+flyModule.getMachineEvents = async (appName: string, machineId: string) => {
+  _flyCallLog.push({ fn: "getMachineEvents", arg: appName, body: { machineId } });
+  return [..._mockMachineEvents];
+};
 
 flyModule.getMachine = async (appName: string, machineId: string) => {
   _flyCallLog.push({ fn: "getMachine", arg: appName, body: { machineId } });
@@ -516,7 +540,8 @@ const { runEmailOutboxSender } = require("../src/lib/email/outbox") as typeof im
 // Use MemorySender so tests can drain sent emails; no real HTTP calls to Resend.
 const _memorySender = new MemorySender();
 setEmailSender(_memorySender);
-const { issueProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+const { issueProxyTokenForFirstDeploy, resolveProxyToken } = require("../src/lib/proxyCredentials") as typeof import("../src/lib/proxyCredentials");
+const { _setDisableTestStartupMock } = require("../src/services/deployRunner") as typeof import("../src/services/deployRunner");
 // Parse PLATFORM_ADMIN_CLERK_IDS now that the env var is set.
 // With no-import-time-parsing design, this is the single place that fills _adminIds.
 _validateAdmin();
@@ -752,17 +777,49 @@ app.get("/test/is-pid-alive/:pid", (req, res) => {
   }
 });
 
-// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs?, stallSilenceMs? }
-// Sets deploy timeout env vars at runtime so DT/SR tests can use short values
+// POST /test/set-deploy-timeouts { buildMs?, hardCapMs?, verifyMs?, stallSilenceMs?, startupWatchMs? }
+// Sets deploy timeout env vars at runtime so DT/SR/DS-W tests can use short values
 // without restarting the server.  Resets are the caller's responsibility.
 app.post("/test/set-deploy-timeouts", (req, res) => {
-  const { buildMs, hardCapMs, verifyMs, stallSilenceMs } = req.body as {
-    buildMs?: number; hardCapMs?: number; verifyMs?: number; stallSilenceMs?: number;
+  const { buildMs, hardCapMs, verifyMs, stallSilenceMs, startupWatchMs } = req.body as {
+    buildMs?: number; hardCapMs?: number; verifyMs?: number; stallSilenceMs?: number; startupWatchMs?: number;
   };
   if (typeof buildMs === "number") process.env.DEPLOY_BUILD_TIMEOUT_MS = String(buildMs);
   if (typeof hardCapMs === "number") process.env.DEPLOY_HARD_CAP_MS = String(hardCapMs);
   if (typeof verifyMs === "number") process.env.SSC_VERIFY_TIMEOUT_MS = String(verifyMs);
   if (typeof stallSilenceMs === "number") process.env.DEPLOY_STALL_SILENCE_MS = String(stallSilenceMs);
+  if (typeof startupWatchMs === "number") process.env.SSC_APP_STARTUP_WATCH_MS = String(startupWatchMs);
+  res.json({ ok: true });
+});
+
+// POST /test/set-next-startup-result { outcome, firstCrashLine?, appStartupLogs? }
+// Sets the result that watchAppStartup() returns for the next real-deploy call.
+// Passing outcome="healthy" (or omitting) resets to the default (healthy immediately).
+app.post("/test/set-next-startup-result", (req, res) => {
+  const { outcome, firstCrashLine, appStartupLogs } = req.body as {
+    outcome: string;
+    firstCrashLine?: string;
+    appStartupLogs?: string[];
+  };
+  if (outcome === "healthy" || outcome === undefined) {
+    deployRunnerModule._setNextTestStartupResult(null);
+  } else {
+    deployRunnerModule._setNextTestStartupResult({
+      outcome: outcome as "app_crashed" | "app_not_responding",
+      firstCrashLine,
+      appStartupLogs,
+    });
+  }
+  res.json({ ok: true });
+});
+
+// POST /test/set-machine-events { events: [{id, type, status, timestamp}] }
+// Sets the machine events returned by getMachineEvents for the next test.
+app.post("/test/set-machine-events", (req, res) => {
+  const { events } = req.body as {
+    events: Array<{ id: string; type: string; status: string; timestamp: number }>;
+  };
+  _mockMachineEvents = Array.isArray(events) ? events : [];
   res.json({ ok: true });
 });
 
@@ -837,7 +894,7 @@ app.post("/test/set-proxy-token", async (req, res) => {
   const { appId } = req.body as { appId?: string };
   if (!appId) { res.status(400).json({ error: "appId required" }); return; }
   try {
-    const token = await issueProxyToken(appId);
+    const token = await issueProxyTokenForFirstDeploy(appId);
     res.json({ token });
   } catch (err) {
     res.status(500).json({ error: String(err) });
@@ -942,12 +999,20 @@ app.post("/test/set-destroy-machine-fail", (req, res) => {
   res.json({ ok: true, destroyMachineFailMode: _destroyMachineFailMode });
 });
 
-// POST /test/set-machines { machines: [{ id: string }] }
-// Controls the list returned by listMachines (default: [{ id: "test-machine-1" }]).
+// POST /test/set-machines { machines: [{ id: string, state?: string, config?: { image?: string } }] }
+// Controls the list returned by listMachines (default: one machine with the test image).
 app.post("/test/set-machines", (req, res) => {
-  const { machines } = req.body as { machines?: Array<{ id: string }> };
+  const { machines } = req.body as { machines?: Array<{ id: string; state?: string; config?: { image?: string } }> };
   _listMachinesResult = machines ?? [];
   res.json({ ok: true });
+});
+
+// POST /test/set-fly-list-machines-error { error: bool }
+// When true, the listMachines stub throws an error — used by PC-5 to test the
+// "both tokens remain valid on API error" path in promoteOrClearPendingByImage.
+app.post("/test/set-fly-list-machines-error", (req, res) => {
+  _listMachinesError = !!(req.body as { error?: boolean }).error;
+  res.json({ ok: true, listMachinesError: _listMachinesError });
 });
 
 // GET /test/get-flyctl-capture — returns last argv and stdin captured by fake flyctl
@@ -1610,10 +1675,14 @@ app.post("/test/set-workspace-limits", (req, res) => {
   } else {
     process.env.MAX_DEPLOYS_PER_WORKSPACE_PER_DAY = String(maxDeploysPerDay);
   }
-  if (unlimitedOrgId === null || unlimitedOrgId === undefined) {
-    delete process.env.UNLIMITED_WORKSPACE_IDS;
-  } else {
-    process.env.UNLIMITED_WORKSPACE_IDS = unlimitedOrgId;
+  // Only update UNLIMITED_WORKSPACE_IDS when the key is explicitly provided.
+  // undefined means "leave as-is"; null means "clear".
+  if (Object.prototype.hasOwnProperty.call(req.body, "unlimitedOrgId")) {
+    if (unlimitedOrgId === null) {
+      delete process.env.UNLIMITED_WORKSPACE_IDS;
+    } else if (unlimitedOrgId !== undefined) {
+      process.env.UNLIMITED_WORKSPACE_IDS = unlimitedOrgId;
+    }
   }
   res.json({ ok: true });
 });
@@ -2318,6 +2387,39 @@ app.get("/", (req, res, next) => {
   }
   // success — old-proxy style: WEB_URL/access?app=…
   res.set("x-ssc-proxy", "1").redirect(302, `${webUrl}/access?app=${_FAKE_APP_UUID}`);
+});
+
+// GET /__ssc/app-health — stub for watchAppStartup real-logic tests (DS-W).
+// When _disableTestStartupMock=true, watchAppStartup probes this URL via SSC_APP_HEALTH_BASE_URL.
+app.get("/__ssc/app-health", (_req, res) => {
+  if (_appHealthMode === "down") {
+    res.status(503).json({ app: "down" });
+  } else {
+    res.status(200).json({ app: "up" });
+  }
+});
+
+// POST /test/set-app-health-mode { mode: "up" | "down" }
+app.post("/test/set-app-health-mode", (req, res) => {
+  _appHealthMode = (req.body as { mode?: string }).mode === "down" ? "down" : "up";
+  res.json({ ok: true, mode: _appHealthMode });
+});
+
+// POST /test/set-disable-startup-mock { disable: boolean }
+// When disable=true, watchAppStartup runs real logic against Fly stubs instead of the mock.
+app.post("/test/set-disable-startup-mock", (req, res) => {
+  const disable = Boolean((req.body as { disable?: boolean }).disable);
+  _setDisableTestStartupMock(disable);
+  res.json({ ok: true, disable });
+});
+
+// POST /test/resolve-proxy-token { token: string }
+// Returns the app_id for the token (checks both current and grace-period previous hash).
+app.post("/test/resolve-proxy-token", async (req, res) => {
+  const { token } = req.body as { token?: string };
+  if (!token) { res.status(400).json({ error: "token required" }); return; }
+  const appId = await resolveProxyToken(token);
+  res.json({ app_id: appId });
 });
 
 // ── Fake app probe routes ─────────────────────────────────────────────────────

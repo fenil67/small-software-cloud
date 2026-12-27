@@ -37,6 +37,8 @@ export interface Deployment {
   finished_at: string | null;
   failure_stage: string | null;
   failure_message: string | null;
+  error_code: string | null;
+  app_startup_logs: string[] | null;
 }
 
 export interface ApiKey {

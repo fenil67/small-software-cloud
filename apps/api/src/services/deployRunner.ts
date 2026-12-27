@@ -8,7 +8,7 @@ import { promisify } from "util";
 import unzipper from "unzipper";
 import { pool } from "../db";
 import { eventBus } from "../lib/eventBus";
-import { createFlyApp, destroyFlyApp, checkFlyAppExists, upsertEgressPolicy, EGRESS_POLICY_BODY, LEGACY_EGRESS_POLICY_BODY, listMachines, destroyMachine } from "./flyClient";
+import { createFlyApp, destroyFlyApp, checkFlyAppExists, upsertEgressPolicy, EGRESS_POLICY_BODY, LEGACY_EGRESS_POLICY_BODY, listMachines, destroyMachine, getMachineEvents } from "./flyClient";
 import { isNetworkIsolated } from "../lib/egressIsolation";
 import { networkForOrg } from "../lib/flyNetwork";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
@@ -17,7 +17,7 @@ import { gitEnv, flyctlEnv } from "../lib/childEnv";
 import { parseGithubUrl, buildCloneArgs, checkDirSize, GithubUrlError } from "../lib/githubUrl";
 import { detectAppType } from "./appDetector";
 import { generateDeployFiles, sniffExposePort } from "./dockerfileGen";
-import { issueProxyToken } from "../lib/proxyCredentials";
+import { issueProxyTokenForFirstDeploy, issueProxyTokenForRedeploy, promotePendingToken, clearPendingToken } from "../lib/proxyCredentials";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { saveBuildLog } from "../lib/buildLogs";
 import { recordAlert } from "../lib/alerts";
@@ -147,7 +147,12 @@ interface RunDeployArgs {
 }
 
 class DeployError extends Error {
-  constructor(public stage: string, public userMessage: string) {
+  constructor(
+    public stage: string,
+    public userMessage: string,
+    public errorCode?: string,
+    public appStartupLogs?: string[],
+  ) {
     super(userMessage);
   }
 }
@@ -163,6 +168,8 @@ async function updateDeploymentStatus(
     fly_machine_id?: string;
     failure_stage?: string;
     failure_message?: string;
+    error_code?: string;
+    app_startup_logs?: string[];
     finished?: boolean;
   } = {},
 ): Promise<void> {
@@ -175,6 +182,8 @@ async function updateDeploymentStatus(
   if (extra.fly_machine_id) { sets.push(`fly_machine_id = $${i++}`); vals.push(extra.fly_machine_id); }
   if (extra.failure_stage) { sets.push(`failure_stage = $${i++}`); vals.push(extra.failure_stage); }
   if (extra.failure_message) { sets.push(`failure_message = $${i++}`); vals.push(extra.failure_message); }
+  if (extra.error_code) { sets.push(`error_code = $${i++}`); vals.push(extra.error_code); }
+  if (extra.app_startup_logs) { sets.push(`app_startup_logs = $${i++}`); vals.push(extra.app_startup_logs); }
   if (extra.finished) { sets.push(`finished_at = now()`); }
   await pool.query(`UPDATE deployments SET ${sets.join(", ")} WHERE id = $1`, vals);
 }
@@ -513,6 +522,209 @@ function collectFlyctlLines(
   });
 }
 
+// ─── App startup watcher ──────────────────────────────────────────────────────
+// After flyctl deploy + proxy verify succeed, watch for 60 s:
+//   Crash signal:  Fly Machines API events for the NEW machine (≥2 "exit" events
+//                  since deploy started) → app_crashed.  Old machines are ignored.
+//   Up signal:     GET /__ssc/app-health through the Fly app URL.  2 consecutive
+//                  "up" responses with no new exits → healthy (early success).
+//   Fallback:      If app-health returns 404 (old proxy image), skip up-signal and
+//                  only report crashes, never return app_not_responding.
+// In SSC_TEST=1, the mock bypasses all network calls so existing tests are unaffected.
+
+interface StartupOutcome {
+  outcome: "healthy" | "app_crashed" | "app_not_responding";
+  firstCrashLine?: string;   // most recent meaningful app-source line (for app_crashed)
+  appStartupLogs?: string[]; // last 20 app-source lines (included in failure), scrubbed
+}
+
+// Exported for test infrastructure; default null = use healthy immediately in SSC_TEST=1.
+let _nextTestStartupResult: StartupOutcome | null = null;
+export function _setNextTestStartupResult(r: StartupOutcome | null): void {
+  _nextTestStartupResult = r;
+}
+
+// When true, SSC_TEST=1 guard is bypassed and watchAppStartup runs real logic.
+// Used by DS-W tests that test real Fly stub polling.
+let _disableTestStartupMock = false;
+export function _setDisableTestStartupMock(v: boolean): void {
+  _disableTestStartupMock = v;
+}
+
+function getAppStartupWatchMs(): number {
+  const v = parseInt(process.env.SSC_APP_STARTUP_WATCH_MS ?? "", 10);
+  return Number.isFinite(v) && v > 0 ? v : 60_000;
+}
+const APP_STARTUP_POLL_MS = process.env.SSC_TEST === "1" ? 100 : 2_000;
+
+/**
+ * Fetches the most recent app-source log lines since startedAt and scrubs secrets.
+ * Returns { appLine: last meaningful app line, appLogs: last 20 lines } for crash messages.
+ * Never throws — returns empty on DB error.
+ */
+async function fetchCrashDetails(
+  appId: string,
+  startedAt: Date,
+): Promise<{ appLine: string | undefined; appLogs: string[] }> {
+  try {
+    const { rows } = await pool.query<{ line: string }>(
+      `SELECT line
+       FROM app_runtime_logs
+       WHERE app_id = $1 AND ts >= $2 AND source = 'app'
+       ORDER BY ts DESC, id DESC
+       LIMIT 20`,
+      [appId, startedAt],
+    );
+    // Most-recent first from the query; scrub secrets on each line before returning.
+    const lines = rows.map((r) => scrubSecrets(r.line));
+    return { appLine: lines[0], appLogs: lines };
+  } catch {
+    return { appLine: undefined, appLogs: [] };
+  }
+}
+
+/**
+ * Probes GET https://{appName}.fly.dev/__ssc/app-health with the proxy bearer token.
+ * Returns the HTTP status code (200=up, 503=down, 404=old proxy, 0=connection error).
+ * Times out after 5 s. Never throws.
+ */
+function probeAppHealth(appHealthUrl: string, token: string): Promise<number> {
+  return new Promise<number>((resolve) => {
+    let parsed: URL;
+    try { parsed = new URL(appHealthUrl); }
+    catch { resolve(0); return; }
+
+    const isHttps = parsed.protocol === "https:";
+    const lib: typeof import("https") = isHttps
+      ? (require("https") as typeof import("https")) // nosemgrep: javascript.lang.security.detect-non-literal-require
+      : (require("http") as typeof import("https"));  // nosemgrep: javascript.lang.security.detect-non-literal-require
+    const port = parsed.port
+      ? parseInt(parsed.port, 10)
+      : (isHttps ? 443 : 80);
+
+    const req = lib.request(
+      {
+        hostname: parsed.hostname,
+        port,
+        path: parsed.pathname,
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.setTimeout(5000, () => { req.destroy(); resolve(0); });
+    req.on("error", () => resolve(0));
+    req.end();
+  });
+}
+
+async function watchAppStartup(
+  appId: string,
+  appName: string,
+  proxyToken: string,
+  startedAt: Date,
+): Promise<StartupOutcome> {
+  // In test mode: use the mock result if set, otherwise return healthy immediately.
+  // _disableTestStartupMock bypasses this for DS-W tests that exercise real logic.
+  if (process.env.SSC_TEST === "1" && !_disableTestStartupMock) {
+    if (_nextTestStartupResult !== null) {
+      const r = _nextTestStartupResult;
+      _nextTestStartupResult = null;
+      return r;
+    }
+    return { outcome: "healthy" };
+  }
+
+  // Fetch machine IDs for crash detection (non-fatal if unavailable).
+  let machineIds: string[] = [];
+  try {
+    const ms = await listMachines(appName);
+    machineIds = ms.map(m => m.id);
+  } catch { /* non-fatal — getExitCount returns 0 for empty machineIds */ }
+
+  const appHealthUrl = (process.env.SSC_TEST === "1" && process.env.SSC_APP_HEALTH_BASE_URL)
+    ? `${process.env.SSC_APP_HEALTH_BASE_URL}/__ssc/app-health`
+    : `https://${appName}.fly.dev/__ssc/app-health`;
+  const startedAtMs = startedAt.getTime();
+  const deadline = Date.now() + getAppStartupWatchMs();
+
+  // proxyIsOld=true if app-health returns 404 (old proxy image lacking the endpoint).
+  // In fallback mode we still report crashes but never return app_not_responding.
+  let proxyIsOld = false;
+  let consecutiveUp = 0;
+
+  // Helper: query machine events for exits since deploy start, using the new-process
+  // start event as the anchor.  Counts all exits after the first new-process start.
+  const getExitCount = async (): Promise<number> => {
+    if (machineIds.length === 0) return 0;
+    let total = 0;
+    try {
+      for (const mid of machineIds) {
+        const events = await getMachineEvents(appName, mid);
+        // Find the first 'start' event at or after startedAtMs — this is the new
+        // process for this deploy (after any update/stop of the old one).
+        // Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
+        // event types: "launch", "start", "stop", "exit", "restart", "destroyed", "update"
+        // "exit" = process exited unexpectedly; "stop" = received stop signal (graceful shutdown)
+        const firstNewStart = events
+          .filter(e => e.type === "start" && e.timestamp >= startedAtMs)
+          .reduce<number | null>((min, e) => (min === null || e.timestamp < min ? e.timestamp : min), null);
+        if (firstNewStart === null) continue; // new process hasn't started yet
+        // Count all exits after the first new-process start (each exit is a crash).
+        total += events.filter(e => e.type === "exit" && e.timestamp > firstNewStart).length;
+      }
+    } catch {
+      return 0;
+    }
+    return total;
+  };
+
+  while (Date.now() < deadline) {
+    // 1. Check new machine for exits (crash signal).
+    const exitCount = await getExitCount();
+    if (exitCount >= 2) {
+      const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
+      return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
+    }
+
+    // 2. Poll app-health (up signal) — skip if proxy is old.
+    if (!proxyIsOld) {
+      const status = await probeAppHealth(appHealthUrl, proxyToken);
+      if (status === 404) {
+        proxyIsOld = true; // old proxy — skip health checks, never return not_responding
+        consecutiveUp = 0;
+      } else if (status === 200) {
+        consecutiveUp++;
+        if (consecutiveUp >= 2) {
+          return { outcome: "healthy" }; // 2 consecutive up + no crashes = done
+        }
+      } else {
+        consecutiveUp = 0; // down or timeout — reset streak
+      }
+    }
+
+    await new Promise<void>((r) => setTimeout(r, APP_STARTUP_POLL_MS));
+  }
+
+  // Deadline reached — final crash check.
+  const finalExits = await getExitCount();
+  if (finalExits >= 2) {
+    const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
+    return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
+  }
+
+  // Old proxy → healthy (can't distinguish up from silent without health check).
+  if (proxyIsOld) {
+    return { outcome: "healthy" };
+  }
+
+  const { appLogs: notRespondingLogs } = await fetchCrashDetails(appId, startedAt);
+  return { outcome: "app_not_responding", appStartupLogs: notRespondingLogs };
+}
+
 /**
  * Best-effort diagnostics after a machine-start timeout.
  * Runs `flyctl machine list` + `flyctl logs`, logs a compact summary to the
@@ -584,6 +796,7 @@ export async function runFlyctlDeploy(
   buildArgs: { name: string; value: string }[] = [],
   appId = "",
   flyTomlPath = path.join(dir, "fly.toml"),
+  imageCapture: { ref: string | null } = { ref: null },
 ): Promise<void> {
   const depotArg = flyDepotArg();
   log(deploymentId, `Deploying to Fly app: ${appName} (builder: ${depotArg === "--depot=true" ? "depot" : "classic"})`);
@@ -695,6 +908,12 @@ export async function runFlyctlDeploy(
           } else if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
             buildOutputStarted = true;
           }
+          // Capture the deployed image ref (e.g. registry.fly.io/app:deployment-<uuid>)
+          // so promoteOrClearPendingByImage can compare it against running machines.
+          if (imageCapture.ref === null) {
+            const imgMatch = scrubbed.match(/^image:\s+(.+)/i);
+            if (imgMatch) imageCapture.ref = imgMatch[1].trim();
+          }
         }
         lastOutputAt = Date.now();
       };
@@ -769,6 +988,103 @@ export async function runFlyctlDeploy(
   );
 }
 
+/**
+ * After flyctl completes (success or failure), inspect which image the running
+ * machines have and decide whether to promote the pending token to live or clear it.
+ *
+ * Rules:
+ *   - No image ref captured (build failed before push) → clear pending; live unchanged.
+ *   - Fly API error → leave both tokens valid; never drop the live one on uncertainty.
+ *   - No machines running → build failed before machine creation; clear pending.
+ *   - All machines on new image → promote pending to live.
+ *   - All machines still on old image → clear pending; live unchanged.
+ *   - Mixed / missing image info → leave both valid.
+ */
+/**
+ * Extracts the deployment tag from a Fly image reference.
+ *
+ * Fly flyctl prints (and machines store) references in the form:
+ *   registry.fly.io/<app>:deployment-<uuid>[@sha256:<digest>]
+ *
+ * We extract only the ":deployment-<token>" portion so that an "@sha256:..."
+ * digest suffix or a different registry host cannot cause a false mismatch.
+ *
+ * Returns null when the image string is absent or has no recognisable
+ * ":deployment-" tag — callers treat null as "unparseable → leave both valid".
+ */
+export function extractDeploymentTag(image: string | undefined | null): string | null {
+  if (!image) return null;
+  // Strip any digest suffix first so it doesn't confuse the tag extraction.
+  const withoutDigest = image.split("@")[0];
+  // The tag is everything after the last ":".
+  const colonIdx = withoutDigest.lastIndexOf(":");
+  if (colonIdx === -1) return null;
+  const tag = withoutDigest.slice(colonIdx + 1);
+  return tag.startsWith("deployment-") ? tag : null;
+}
+
+async function promoteOrClearPendingByImage(
+  appId: string,
+  appName: string,
+  builtImageRef: string | null,
+  isRedeploy: boolean,
+): Promise<void> {
+  // For first deploys and recreates, issueProxyTokenForFirstDeploy sets token_hash
+  // directly with pending_token_hash = NULL.  There is nothing to promote or clear.
+  if (!isRedeploy) return;
+
+  if (!builtImageRef) {
+    // No image ref captured (build failed before push) — clear pending so the
+    // in-flight token doesn't linger, but the live token is untouched.
+    await clearPendingToken(appId);
+    console.log("[deploy] token-promotion: cleared (no image ref captured)");
+    return;
+  }
+
+  const builtTag = extractDeploymentTag(builtImageRef);
+  if (!builtTag) {
+    // Cannot parse our own image ref — leave both valid rather than risk a lockout.
+    console.log("[deploy] token-promotion: left-both (unparseable built image ref)");
+    return;
+  }
+
+  let machines: import("./flyClient").FlyMachine[];
+  try {
+    machines = await listMachines(appName);
+  } catch (err) {
+    // API error — leave both tokens valid, never drop the live one on uncertainty.
+    console.log(`[deploy] token-promotion: left-both (listMachines error: ${safeErr(err)})`);
+    return;
+  }
+  if (machines.length === 0) {
+    // No machines running — clear pending (deploy failed before machine creation).
+    await clearPendingToken(appId);
+    console.log("[deploy] token-promotion: cleared (no machines)");
+    return;
+  }
+
+  const machineTags = machines.map(m => extractDeploymentTag(m.config?.image));
+
+  // Promote only when ALL machines have the same deployment tag as this build.
+  if (machineTags.every(t => t === builtTag)) {
+    await promotePendingToken(appId);
+    console.log(`[deploy] token-promotion: promoted (${machines.length} machine(s) running ${builtTag})`);
+    return;
+  }
+
+  // Clear pending only when ALL machines have a parseable tag that is clearly
+  // different from ours (i.e. still on the old image).  Any unparseable or
+  // missing tag means we cannot be certain — leave both valid.
+  if (machineTags.every(t => t !== null && t !== builtTag)) {
+    await clearPendingToken(appId);
+    console.log(`[deploy] token-promotion: cleared (${machines.length} machine(s) still on old image)`);
+    return;
+  }
+
+  // Mixed or unparseable — leave both tokens valid.
+  console.log(`[deploy] token-promotion: left-both (mixed or unparseable machine images, count=${machines.length})`);
+}
+
 export async function runDeploy(args: RunDeployArgs): Promise<void> {
   const { deploymentId, appId, zipBuffer, githubUrl, actorUserId, actorKeyId } = args;
 
@@ -783,6 +1099,12 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
   let workDir: string | null = null;
   let flyTomlPath: string | null = null;
   let orgId: string | null = args.orgId ?? null; // captured in Step 3 for orphan recording
+  // Plaintext proxy token captured during Step 3 credential rotation; passed to watchAppStartup
+  // so it can probe /__ssc/app-health without reading secrets from the DB (which stores hash only).
+  let proxyToken: string | null = null;
+  // True when redeploying an existing Fly app — issueProxyTokenForRedeploy sets pending_token_hash
+  // and promoteOrClearPendingByImage needs to run.  False for first deploys and recreates.
+  let _isRedeploy = false;
 
   // Collect log events for build log persistence.
   const _buildLogLines: string[] = [];
@@ -822,6 +1144,8 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     await updateDeploymentStatus(deploymentId, "failed", {
       failure_stage: err.stage,
       failure_message: err.userMessage,
+      error_code: err.errorCode,
+      app_startup_logs: err.appStartupLogs,
       finished: true,
     });
     // Best-effort: record deploy.failed
@@ -968,12 +1292,13 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
           stepLog(deploymentId, "egress_policy", t0); }
 
-        // Proxy token — always reissue on recreate
+        // Proxy token — always reissue on recreate; capture plaintext for watchAppStartup
         { const t0 = Date.now(); stepLog(deploymentId, "proxy_credentials");
           log(deploymentId, "Setting proxy credentials…");
-          const recreateToken = await issueProxyToken(appId);
+          const recreateToken = await issueProxyTokenForFirstDeploy(appId);
           try { await setProxySecret(appName, recreateToken); }
           catch (err) { stepLog(deploymentId, "proxy_credentials", t0); if (err instanceof DeployError) throw err; throw new DeployError("provision", "Failed to set proxy credentials. Please try again."); }
+          proxyToken = recreateToken;
           stepLog(deploymentId, "proxy_credentials", t0); }
       } else {
         // Existing redeploy — full body only if app was created after network-isolation cutoff;
@@ -985,19 +1310,15 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           try { await upsertEgressPolicy(appName, egressBody); }
           catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
           stepLog(deploymentId, "egress_policy", t0); }
-        // Ensure proxy credentials exist (issue if missing)
-        const { rows: credRows } = await pool.query<{ app_id: string }>(
-          "SELECT app_id FROM proxy_credentials WHERE app_id = $1",
-          [appId],
-        );
-        if (credRows.length === 0) {
-          const t0 = Date.now(); stepLog(deploymentId, "proxy_credentials");
-          log(deploymentId, "Setting proxy credentials…");
-          const redeployToken = await issueProxyToken(appId);
+        // Stage a new proxy token for redeploy; promoted to live once the new image is confirmed.
+        { const t0 = Date.now(); stepLog(deploymentId, "proxy_credentials");
+          log(deploymentId, "Staging proxy credentials for redeploy…");
+          const redeployToken = await issueProxyTokenForRedeploy(appId);
           try { await setProxySecret(appName, redeployToken); }
           catch (err) { stepLog(deploymentId, "proxy_credentials", t0); if (err instanceof DeployError) throw err; throw new DeployError("provision", "Failed to set proxy credentials. Please try again."); }
-          stepLog(deploymentId, "proxy_credentials", t0);
-        }
+          proxyToken = redeployToken;
+          _isRedeploy = true;
+          stepLog(deploymentId, "proxy_credentials", t0); }
       }
     } else {
       appName = generateFlyAppName();
@@ -1024,12 +1345,13 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
         catch (err) { stepLog(deploymentId, "egress_policy", t0); throw new DeployError("provision", "Failed to configure network policy. Please try again."); }
         stepLog(deploymentId, "egress_policy", t0); }
 
-      // Proxy token — always issue on first deploy
+      // Proxy token — always issue on first deploy; capture plaintext for watchAppStartup
       { const t0 = Date.now(); stepLog(deploymentId, "proxy_credentials");
         log(deploymentId, "Setting proxy credentials…");
-        const firstToken = await issueProxyToken(appId);
+        const firstToken = await issueProxyTokenForFirstDeploy(appId);
         try { await setProxySecret(appName, firstToken); }
         catch (err) { stepLog(deploymentId, "proxy_credentials", t0); if (err instanceof DeployError) throw err; throw new DeployError("provision", "Failed to set proxy credentials. Please try again."); }
+        proxyToken = firstToken;
         stepLog(deploymentId, "proxy_credentials", t0); }
     }
     flyAppName = appName;
@@ -1087,11 +1409,22 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     // Step 4: deploy
     await updateDeploymentStatus(deploymentId, "deploying");
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
+    // Capture time before flyctl starts so the startup watcher ignores pre-deploy logs.
+    const watchStartedAt = new Date();
 
+    const _imageCapture: { ref: string | null } = { ref: null };
+    let _flyctlErr: Error | null = null;
     { const t0 = Date.now(); stepLog(deploymentId, "flyctl_deploy");
-      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId, flyTomlPath); }
-      catch (err) { stepLog(deploymentId, "flyctl_deploy", t0); throw err; }
+      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId, flyTomlPath, _imageCapture); }
+      catch (err) { _flyctlErr = err as Error; }
       stepLog(deploymentId, "flyctl_deploy", t0); }
+
+    // Step 4a-post: promote or clear pending token based on which image is running.
+    // Runs after flyctl regardless of success/failure — the machine image is authoritative.
+    await promoteOrClearPendingByImage(appId, appName, _imageCapture.ref, _isRedeploy).catch(e =>
+      console.error("[deploy] token promotion error:", safeErr(e))
+    );
+    if (_flyctlErr) throw _flyctlErr;
 
     // Step 4b: verify the access proxy is up
     { const t0 = Date.now(); stepLog(deploymentId, "proxy_verify");
@@ -1110,6 +1443,37 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
         );
       }
       stepLog(deploymentId, "proxy_verify", t0); }
+
+    // Step 4c: watch for app startup crash (60 s window)
+    { const t0 = Date.now(); stepLog(deploymentId, "app_startup_watch");
+      log(deploymentId, "Checking your app starts (up to 60s)…");
+      const startupOutcome = await watchAppStartup(appId, appName, proxyToken ?? "", watchStartedAt);
+      if (startupOutcome.outcome === "app_crashed") {
+        stepLog(deploymentId, "app_startup_watch", t0);
+        // firstCrashLine is already scrubbed by fetchCrashDetails; still slice to 200 chars.
+        const crashDetail = startupOutcome.firstCrashLine
+          ? `\n${startupOutcome.firstCrashLine.slice(0, 200)}`
+          : "";
+        // Fire a Discord alert (deduped by crash_loop+appId within 6h so watchdog won't double-alert).
+        void recordAlert("crash_loop", appId, { message: (startupOutcome.firstCrashLine ?? "app crashed on startup").slice(0, 120) });
+        throw new DeployError(
+          "app_startup",
+          `Your app crashed on startup.${crashDetail}`,
+          "app_crashed",
+          startupOutcome.appStartupLogs,
+        );
+      }
+      if (startupOutcome.outcome === "app_not_responding") {
+        stepLog(deploymentId, "app_startup_watch", t0);
+        void recordAlert("crash_loop", appId, { message: "app did not respond after deploy" });
+        throw new DeployError(
+          "app_startup",
+          "Your app did not respond after starting. Check that it listens on port 8080.",
+          "app_not_responding",
+          startupOutcome.appStartupLogs,
+        );
+      }
+      stepLog(deploymentId, "app_startup_watch", t0); }
 
     // Step 5: success
     // Guard: if abort fired during an earlier await (e.g. runFlyctlDeploy),
