@@ -690,6 +690,8 @@ const failedDep = {
   finished_at: "2026-01-01T00:01:00Z",
   failure_stage: "build",
   failure_message: null as string | null,
+  error_code: null as string | null,
+  app_startup_logs: null as string[] | null,
 };
 
 describe("DeploymentRow – failure_message XSS (Security 2c)", () => {

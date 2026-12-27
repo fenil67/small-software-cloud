@@ -6,6 +6,8 @@
     "started_at": "2026-01-01T00:00:00.000Z",
     "finished_at": "2026-01-01T00:00:00.000Z",
     "failure_stage": null,
-    "failure_message": null
+    "failure_message": null,
+    "error_code": null,
+    "app_startup_logs": null
   }
 ]

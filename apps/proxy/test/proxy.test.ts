@@ -1906,6 +1906,69 @@ describe('WebSocket tunnel correctness', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 17. App health endpoint (/__ssc/app-health)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('app-health endpoint', () => {
+  it('AH-1: GET /__ssc/app-health with valid token + app up → 200 {"app":"up"}', async () => {
+    // The main proxy is configured with APP_PORT pointing to fakeApp which is running.
+    const res = await httpRequest({
+      url: `${proxyUrl}/__ssc/app-health`,
+      headers: { Authorization: `Bearer ${PROXY_TOKEN}` },
+    });
+    assert.equal(res.status, 200, `AH-1: expected 200, got ${res.status}`);
+    const json = JSON.parse(res.body) as Record<string, unknown>;
+    assert.equal(json['app'], 'up', 'AH-1: body.app should be "up"');
+  });
+
+  it('AH-2: GET /__ssc/app-health with valid token + app down → 503 {"app":"down"}', async () => {
+    // Start a fresh proxy pointing at a port with no server.
+    const deadPort = await getFreePort();
+    const downListenPort = await getFreePort();
+    const downProxy = await startProxy({ ...makeEnv(), APP_PORT: String(deadPort), LISTEN_PORT: String(downListenPort) });
+    try {
+      const res = await httpRequest({
+        url: `http://127.0.0.1:${downProxy.port}/__ssc/app-health`,
+        headers: { Authorization: `Bearer ${PROXY_TOKEN}` },
+      });
+      assert.equal(res.status, 503, `AH-2: expected 503, got ${res.status}`);
+      const json = JSON.parse(res.body) as Record<string, unknown>;
+      assert.equal(json['app'], 'down', 'AH-2: body.app should be "down"');
+    } finally {
+      await downProxy.stop();
+    }
+  });
+
+  it('AH-3: GET /__ssc/app-health without valid token → 404 HTML (endpoint hidden, not JSON)', async () => {
+    const res = await httpRequest({
+      url: `${proxyUrl}/__ssc/app-health`,
+      // No Authorization header
+    });
+    assert.equal(res.status, 404, `AH-3: expected 404 without token, got ${res.status}`);
+    // Response must be HTML, not JSON — revealing a JSON error shape leaks that the endpoint exists
+    const ct = res.headers['content-type'] ?? '';
+    assert.ok(!ct.includes('application/json'), `AH-3: response must not be JSON, got content-type: ${ct}`);
+    assert.ok(res.body.includes('<h1>'), `AH-3: response body should be HTML, got: ${res.body.slice(0, 100)}`);
+  });
+
+  it('AH-4: GET /__ssc/app-health does not forward the request to the customer app', async () => {
+    // Record the app server's last request path before calling app-health.
+    // The probe hits / (HEAD), but the CLIENT request to /__ssc/app-health must
+    // never arrive at the app — the proxy handles it entirely internally.
+    // We confirm by checking the proxy's response type (JSON from proxy, not from app).
+    const res = await httpRequest({
+      url: `${proxyUrl}/__ssc/app-health`,
+      headers: { Authorization: `Bearer ${PROXY_TOKEN}` },
+    });
+    // Response must be proxy-generated JSON, not anything the fakeApp would emit.
+    assert.equal(res.headers['content-type'], 'application/json', 'AH-4: response must be JSON from proxy');
+    assert.ok(res.body.includes('"app"'), 'AH-4: response must contain "app" key from proxy');
+    // The fakeApp does not set x-ssc-proxy; absence confirms this is the proxy's own response.
+    assert.ok(!res.headers['x-forwarded-for'], 'AH-4: proxy must not forward x-forwarded-for on its own response');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 16. Security headers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1934,6 +1997,24 @@ describe('security headers', () => {
     // The proxy must NOT inject X-Frame-Options or X-Content-Type-Options into customer responses
     assert.ok(!res.headers['x-frame-options'], 'proxy must not add X-Frame-Options to customer responses');
     assert.ok(!res.headers['x-content-type-options'], 'proxy must not add X-Content-Type-Options to customer responses');
+  });
+
+  it('SEC-CSP-1: verify page has no inline style="" attributes (nonce applies only to <style> elements)', async () => {
+    // Fire a login POST to get to the verify page so we can check its HTML.
+    fakeApi.reset();
+    const { state, cookie } = await getStatePair();
+    const body = `email=alice%40example.com&state=${encodeURIComponent(state)}&return=%2F`;
+    const res = await httpRequest({
+      method: 'POST', url: `${proxyUrl}/__ssc/login`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `__ssc_state=${cookie}` },
+      body,
+    });
+    // Should redirect to verify page or render it directly
+    const verifyHtml = res.status === 302
+      ? (await httpRequest({ url: `${proxyUrl}${res.headers.location ?? '/__ssc/login'}` })).body
+      : res.body;
+    // The verify page must not contain style="..." attribute (blocked by CSP style-src nonce)
+    assert.ok(!verifyHtml.includes(' style="'), `SEC-CSP-1: verify page must not contain inline style="" attributes; found: ${(verifyHtml.match(/ style="[^"]*"/g) ?? []).join(', ')}`);
   });
 
   it('SEC-3: request with both Transfer-Encoding: chunked and Content-Length is handled safely (no hang, TE wins)', async () => {

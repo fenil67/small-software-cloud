@@ -30,6 +30,8 @@ export interface Deployment {
   fly_machine_id: string | null;
   failure_stage: string | null;
   failure_message: string | null;
+  error_code: string | null;
+  app_startup_logs: string[] | null;
   url: string | null;
   stream_url: string;
 }
@@ -43,6 +45,8 @@ export interface DeploymentSummary {
   finished_at: string | null;
   failure_stage: string | null;
   failure_message: string | null;
+  error_code: string | null;
+  app_startup_logs: string[] | null;
 }
 
 /** Build log returned by GET /v1/apps/:id/deployments/:deploymentId/logs. */

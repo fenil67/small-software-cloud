@@ -343,6 +343,8 @@ function renderVerifyPage(
     .msg-success{margin:12px 0 4px;padding:10px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;font-size:13px;color:#166534}
     .msg-hint{font-size:13px;margin:8px 0 0;color:#555}
     .msg-hint a{color:#0d0d0d}
+    .resend-form{margin-top:16px}
+    .resend-hint-hidden{display:none}
   </style>
 </head>
 <body>
@@ -358,13 +360,13 @@ function renderVerifyPage(
   </form>
   ${opts?.successMsg ? `<div class="msg-success">${escHtml(opts.successMsg)}</div>` : ''}
   ${opts?.errorMsg ? `<div class="msg-error">${escHtml(opts.errorMsg)}</div>` : ''}
-  <form method="POST" action="/__ssc/resend" style="margin-top:16px">
+  <form method="POST" action="/__ssc/resend" class="resend-form">
     <input type="hidden" name="email" value="${eEmail}">
     <input type="hidden" name="return" value="${eReturn}">
     <input type="hidden" name="csrf" value="${eCsrf}">
     <button type="submit" id="resend-btn" class="btn btn-outline">Send a new code</button>
   </form>
-  <p id="resend-hint" class="msg-hint" style="display:none">Wait <span id="resend-countdown">30</span>s before requesting another code.</p>
+  <p id="resend-hint" class="msg-hint resend-hint-hidden">Wait <span id="resend-countdown">30</span>s before requesting another code.</p>
   ${(opts?.countdownSecs ?? 0) > 0 ? `<script${nonceAttr}>
 (function(){
   var secs=${opts!.countdownSecs!};
@@ -455,6 +457,68 @@ function handleUnauth(req: http.IncomingMessage, res: http.ServerResponse): void
 function handleHealth(res: http.ServerResponse): void {
   res.writeHead(200, proxyHeaders({ 'Content-Type': 'text/plain' }));
   res.end('ok');
+}
+
+/**
+ * GET /__ssc/app-health
+ *
+ * Internal health check: probes whether the customer app on localhost:APP_PORT
+ * is responding to HTTP (any status code = started, connection refused = not started).
+ *
+ * Authentication: requires the same SSC_PROXY_TOKEN bearer credential used by
+ * the API for all proxy-to-API and API-to-proxy calls.  Without the correct
+ * credential the endpoint returns 404 (doesn't reveal it exists).
+ *
+ * Returns: 200 {"app":"up"} | 503 {"app":"down"}
+ * Never forwards the request to the app. No app body or headers are returned.
+ */
+function handleAppHealth(req: http.IncomingMessage, res: http.ServerResponse): void {
+  // Validate credential: Authorization: Bearer <SSC_PROXY_TOKEN>
+  const auth = req.headers['authorization'] ?? '';
+  const prefix = 'Bearer ';
+  const provided = auth.startsWith(prefix) ? auth.slice(prefix.length) : '';
+
+  let tokenMatch = false;
+  try {
+    const a = Buffer.from(provided);
+    const b = Buffer.from(config.PROXY_TOKEN);
+    tokenMatch = a.length === b.length && timingSafeEqual(a, b);
+  } catch {
+    tokenMatch = false;
+  }
+
+  // 404 — doesn't reveal the endpoint exists to unauthenticated callers
+  if (!tokenMatch) {
+    sendHtml(res, 404, '<h1>404 Not Found</h1>');
+    return;
+  }
+
+  // Probe localhost:APP_PORT — any HTTP response means the app is up.
+  let responded = false;
+  const respond = (status: number, body: { app: 'up' | 'down' }): void => {
+    if (responded) return;
+    responded = true;
+    sendJson(res, status, body);
+  };
+
+  const probeReq = http.request(
+    { hostname: '127.0.0.1', port: config.APP_PORT, path: '/', method: 'HEAD' },
+    (probeRes) => {
+      probeRes.resume(); // drain and discard app body
+      respond(200, { app: 'up' });
+    },
+  );
+
+  probeReq.setTimeout(2000, () => {
+    probeReq.destroy();
+    respond(503, { app: 'down' });
+  });
+
+  probeReq.on('error', () => {
+    respond(503, { app: 'down' });
+  });
+
+  probeReq.end();
 }
 
 async function handleCallback(
@@ -1223,6 +1287,11 @@ async function handleRequest(
     }
     if (pathname === '/__ssc/resend' && method === 'POST') {
       await handleResendPost(req, res);
+      accessLog(method, rawUrl, res.statusCode, start);
+      return;
+    }
+    if (pathname === '/__ssc/app-health') {
+      handleAppHealth(req, res);
       accessLog(method, rawUrl, res.statusCode, start);
       return;
     }

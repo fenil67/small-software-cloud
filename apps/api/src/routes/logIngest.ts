@@ -77,6 +77,16 @@ const PLATFORM_PATTERNS: RegExp[] = [
   /^api_proxy:.*\[fly api proxy\] listening/i,
 ];
 
+/**
+ * Returns true when a stripped (ANSI-removed) platform line signals an app process exit.
+ * Used by the deploy startup watcher to detect crash loops.
+ */
+export function isExitLine(stripped: string): boolean {
+  const trimmed = stripped.trim();
+  return /^app container exited with code \d+/i.test(trimmed) ||
+    /^restart count is \d+\/\d+/i.test(trimmed);
+}
+
 /** Classify a log line as 'app' or 'platform'. */
 export function classifySource(provider: string | null, strippedMsg: string): "app" | "platform" {
   if (provider !== null && provider !== "app") return "platform";

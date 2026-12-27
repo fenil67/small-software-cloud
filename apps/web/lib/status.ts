@@ -43,6 +43,7 @@ const FAILURE_STAGE_COPY: Record<string, string> = {
   fly_app: "Failed to create cloud app",
   build: "Build failed",
   deploy: "Deployment failed",
+  app_startup: "App failed to start",
 };
 
 export function deploymentFailureTitle(stage: string | null): string {
