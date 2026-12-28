@@ -93,6 +93,7 @@ import { intakeRouter } from "../src/routes/intake";
 import { authRouter } from "../src/routes/auth";
 import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapOldRuntimeLogs, reapRuntimeLogsBySize, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
 import { setShuttingDownForTest, activeDeployCount, runGracefulShutdown, pruneFinishedDeploys, registerDeploy, unregisterDeploy } from "../src/lib/shutdown";
+import { purgeDeletedApps, stopDeletedApps } from "../src/lib/softDelete";
 import { runReconcile, ClerkOrgCheck } from "../src/lib/reconcile";
 import { eventBus } from "../src/lib/eventBus";
 import { pool } from "../src/db";
@@ -106,6 +107,7 @@ import { requestIdMiddleware, errorHandlerMiddleware } from "../src/middleware/e
 const _fakeFlyctlDir = fs.mkdtempSync(path.join(os.tmpdir(), "ssc-test-flyctl-"));
 const _fakeFlyctlBin = path.join(_fakeFlyctlDir, "flyctl");
 const _flyctlArgvFile = path.join(_fakeFlyctlDir, "flyctl-argv");
+const _flyctlConfigFile = path.join(_fakeFlyctlDir, "flyctl-config");
 const _flyctlStdinFile = path.join(_fakeFlyctlDir, "flyctl-stdin");
 // Full calls log — APPENDED on every invocation so argv from every call is visible,
 // not just the last one.  One line per invocation (space-joined args).
@@ -134,6 +136,8 @@ if [ "$1" = "secrets" ]; then
   cat > ${_flyctlStdinFile}
   exit 0
 fi
+prev=
+for a in "$@"; do [ "$prev" = "--config" ] && cp "$a" ${_flyctlConfigFile}; prev="$a"; done
 ${hangSection}${imageLineSection}${stdoutCmd ? stdoutCmd + "\n" : ""}exit ${exitCode}
 `;
   fs.writeFileSync(_fakeFlyctlBin, script, { mode: 0o755 });
@@ -337,17 +341,35 @@ interface FlyCall { fn: string; arg: string; body?: Record<string, unknown>; met
 const _flyCallLog: FlyCall[] = [];
 
 let _checkExistsResult = true;
+let _checkExistsError = false;
 // Per-app missing set: fly_app_ids that checkFlyAppExists should return false for.
 const _missingFlyAppIds = new Set<string>();
 let _destroyFailuresRemaining = 0;
 let _flyErrorMode = false;
 let _egressFailMode = false;
 let _egressDeleteFailMode = false;
-let _listMachinesResult: Array<{ id: string; state?: string; config?: { image?: string } }> = [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }];
+let _listMachinesResult: Array<{ id: string; state?: string; region?: string; config?: { image?: string; mounts?: unknown[] } }> = [{ id: "test-machine-1", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } }];
 // AF5: when true, destroyMachine always throws — used to test destroy_error:true
 let _destroyMachineFailMode = false;
 // When true, listMachines throws an error — used by PC-5 to test both-tokens-valid path.
 let _listMachinesError = false;
+// How many listMachines calls still succeed before the error starts.
+let _listMachinesErrorSkip = 0;
+
+// Section N: Axios-shaped 401 to exercise safeErr credential stripping
+function flyAuthError(method: string, urlPath: string): Error {
+  const auth = `Bearer ${process.env.FLY_API_TOKEN}`;
+  return Object.assign(new Error("Request failed with status code 401"), {
+    isAxiosError: true,
+    config: {
+      method,
+      url: "https://api.machines.dev/v1" + urlPath,
+      headers: { Authorization: auth, "Content-Type": "application/json" },
+    },
+    request: { _header: `${method.toUpperCase()} /v1${urlPath} HTTP/1.1\nAuthorization: ${auth}\n` },
+    response: { status: 401, data: { error: "unauthorized" } },
+  });
+}
 
 flyModule.createFlyApp = async (name: string, orgSlug: string, network: string) => {
   _flyCallLog.push({ fn: "createFlyApp", arg: name, body: { app_name: name, org_slug: orgSlug, network } });
@@ -355,6 +377,7 @@ flyModule.createFlyApp = async (name: string, orgSlug: string, network: string) 
 flyModule.allocateFlyIp = async () => "1.2.3.4";
 flyModule.checkFlyAppExists = async (name: string): Promise<boolean> => {
   _flyCallLog.push({ fn: "checkFlyAppExists", arg: name });
+  if (_checkExistsError) throw new Error("Fly API unavailable (test)");
   if (_missingFlyAppIds.has(name)) return false;
   return _checkExistsResult;
 };
@@ -375,7 +398,8 @@ flyModule.deleteEgressPolicy = async (appName: string, policyId: string) => {
 };
 flyModule.listMachines = async (appName: string) => {
   _flyCallLog.push({ fn: "listMachines", arg: appName });
-  if (_listMachinesError) throw new Error("listMachines error (test)");
+  if (_flyErrorMode) throw flyAuthError("get", `/apps/${appName}/machines`);
+  if (_listMachinesError && _listMachinesErrorSkip-- <= 0) throw new Error("listMachines error (test)");
   return [..._listMachinesResult];
 };
 flyModule.destroyMachine = async (appName: string, machineId: string) => {
@@ -453,21 +477,7 @@ flyModule.destroyFlyApp = async (appName: string) => {
   _flyCallLog.push({ fn: "destroyFlyApp", arg: appName });
 
   if (_flyErrorMode) {
-    // Section N: Axios-shaped 401 to exercise safeErr credential stripping
-    const err = Object.assign(new Error("Request failed with status code 401"), {
-      isAxiosError: true,
-      config: {
-        method: "delete",
-        url: "https://api.machines.dev/v1/apps/" + appName,
-        headers: {
-          Authorization: `Bearer ${process.env.FLY_API_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-      },
-      request: { _header: `DELETE /v1/apps/${appName} HTTP/1.1\nAuthorization: Bearer ${process.env.FLY_API_TOKEN}\n` },
-      response: { status: 401, data: { error: "unauthorized" } },
-    });
-    throw err;
+    throw flyAuthError("delete", `/apps/${appName}`);
   }
 
   if (_destroyFailuresRemaining === -1) {
@@ -912,8 +922,9 @@ app.post("/test/set-fly-destroy-failures", (req, res) => {
 // POST /test/set-fly-check-exists { result: bool }
 // Controls what checkFlyAppExists returns (default: true).
 app.post("/test/set-fly-check-exists", (req, res) => {
-  const { result } = req.body as { result?: boolean };
+  const { result, error } = req.body as { result?: boolean; error?: boolean };
   _checkExistsResult = result !== false;
+  _checkExistsError = error === true;
   res.json({ ok: true, checkExistsResult: _checkExistsResult });
 });
 
@@ -941,7 +952,7 @@ app.post("/test/set-fly-token", (req, res) => {
 });
 
 // POST /test/set-fly-error { enabled: true|false }
-// When enabled, destroyFlyApp throws a raw Axios error with credentials in config.
+// When enabled, destroyFlyApp and listMachines throw a raw Axios error with credentials in config.
 // Used by Section N to verify safeErr strips credentials before they reach the log.
 app.post("/test/set-fly-error", (req, res) => {
   _flyErrorMode = !!(req.body as { enabled?: boolean }).enabled;
@@ -1002,7 +1013,7 @@ app.post("/test/set-destroy-machine-fail", (req, res) => {
 // POST /test/set-machines { machines: [{ id: string, state?: string, config?: { image?: string } }] }
 // Controls the list returned by listMachines (default: one machine with the test image).
 app.post("/test/set-machines", (req, res) => {
-  const { machines } = req.body as { machines?: Array<{ id: string; state?: string; config?: { image?: string } }> };
+  const { machines } = req.body as { machines?: typeof _listMachinesResult };
   _listMachinesResult = machines ?? [];
   res.json({ ok: true });
 });
@@ -1011,7 +1022,9 @@ app.post("/test/set-machines", (req, res) => {
 // When true, the listMachines stub throws an error — used by PC-5 to test the
 // "both tokens remain valid on API error" path in promoteOrClearPendingByImage.
 app.post("/test/set-fly-list-machines-error", (req, res) => {
-  _listMachinesError = !!(req.body as { error?: boolean }).error;
+  const { error, skip } = req.body as { error?: boolean; skip?: number };
+  _listMachinesError = !!error;
+  _listMachinesErrorSkip = skip ?? 0;
   res.json({ ok: true, listMachinesError: _listMachinesError });
 });
 
@@ -1019,13 +1032,15 @@ app.post("/test/set-fly-list-machines-error", (req, res) => {
 app.get("/test/get-flyctl-capture", (_req, res) => {
   const argv = fs.existsSync(_flyctlArgvFile) ? fs.readFileSync(_flyctlArgvFile, "utf8").trim() : "";
   const stdin = fs.existsSync(_flyctlStdinFile) ? fs.readFileSync(_flyctlStdinFile, "utf8") : "";
-  res.json({ argv, stdin });
+  const config = fs.existsSync(_flyctlConfigFile) ? fs.readFileSync(_flyctlConfigFile, "utf8") : "";
+  res.json({ argv, stdin, config });
 });
 
 // POST /test/clear-flyctl-capture — clears all capture files including the full calls log
 app.post("/test/clear-flyctl-capture", (_req, res) => {
   try { fs.unlinkSync(_flyctlArgvFile); } catch { /* ok */ }
   try { fs.unlinkSync(_flyctlStdinFile); } catch { /* ok */ }
+  try { fs.unlinkSync(_flyctlConfigFile); } catch { /* ok */ }
   try { fs.unlinkSync(_flyctlArgvLog); } catch { /* ok */ }
   res.json({ ok: true });
 });
@@ -1082,7 +1097,9 @@ app.post("/test/gen-fly-toml", async (req, res) => {
     if (kind === "python") {
       fs.writeFileSync(path.join(tmpDir, "requirements.txt"), "flask\n");
     }
-    // For "dockerfile", generateDeployFiles only writes fly.toml — no Dockerfile needed.
+    if (kind === "dockerfile") {
+      fs.writeFileSync(path.join(tmpDir, "Dockerfile"), 'FROM node:20-alpine\nCMD ["node","index.js"]\n');
+    }
     if (packageJson !== undefined) {
       fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify(packageJson), "utf8");
     }
@@ -1232,6 +1249,46 @@ app.post("/apps/:appName/machines/:machineId", (req, res) => {
 // ── Fly Network Policy HTTP stubs ─────────────────────────────────────────────
 // Used by the apply-egress-policy ops script (runs in a separate process and
 // calls the real flyClient HTTP layer with FLY_API_BASE=http://localhost:PORT).
+// ── Fly routes for volumes and machine start/stop ─────────────────────────────
+// The flyClient functions for these are NOT stubbed: the real ones call this
+// server, so a wrong method or path fails. restore-deleted-app.ts, which runs as
+// its own process, also uses the app and machine-list routes.
+const _volumes = new Map<string, Array<{ id: string; name: string; state: string; region: string; size_gb: number; attached_machine_id: string | null }>>();
+let _stopMachineFailMode = false;
+app.get("/apps/:appName", (req, res) => {
+  const { appName } = req.params as { appName: string };
+  if (_missingFlyAppIds.has(appName)) { res.status(404).json({ error: "not found" }); return; }
+  res.json({ name: appName });
+});
+app.get("/apps/:appName/machines", (_req, res) => { res.json(_listMachinesResult); });
+app.post("/apps/:appName/machines/:machineId/:action", (req, res) => {
+  const { appName, machineId, action } = req.params as { appName: string; machineId: string; action: string };
+  if (!["cordon", "uncordon", "stop", "start"].includes(action)) { res.status(404).json({ error: "not found" }); return; }
+  _flyCallLog.push({ fn: `${action}Machine`, arg: appName, body: { machineId } });
+  if (action === "stop" && _stopMachineFailMode) { res.status(500).json({ error: "stop failed (test)" }); return; }
+  res.json({ ok: true });
+});
+app.get("/apps/:appName/volumes", (req, res) => {
+  res.json(_volumes.get((req.params as { appName: string }).appName) ?? []);
+});
+app.post("/apps/:appName/volumes", (req, res) => {
+  const { appName } = req.params as { appName: string };
+  const body = req.body as { name: string; region: string; size_gb: number };
+  _flyCallLog.push({ fn: "createVolume", arg: appName, body });
+  const list = _volumes.get(appName) ?? [];
+  const volume = { id: `vol_${appName}_${list.length + 1}`, name: body.name, state: "created", region: body.region, size_gb: body.size_gb, attached_machine_id: null };
+  _volumes.set(appName, [...list, volume]);
+  res.json(volume);
+});
+app.post("/test/set-stop-machine-fail", (req, res) => {
+  _stopMachineFailMode = (req.body as { fail?: boolean }).fail === true;
+  res.json({ ok: true });
+});
+// POST /test/run-deleted-app-reaper — one pass of stopDeletedApps + purgeDeletedApps
+app.post("/test/run-deleted-app-reaper", async (_req, res) => {
+  res.json({ stopped: await stopDeletedApps(), purged: await purgeDeletedApps() });
+});
+
 app.get("/apps/:appName/network_policies", (_req, res) => {
   res.json([..._listEgressPoliciesResult]);
 });

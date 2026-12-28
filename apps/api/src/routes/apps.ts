@@ -2,7 +2,8 @@ import { Router, Request, Response } from "express";
 import { requireAuth } from "../middleware/requireAuth";
 import { requireScope } from "../middleware/requireScope";
 import { pool } from "../db";
-import { destroyFlyApp } from "../services/flyClient";
+import { killDeployProcess } from "../services/deployRunner";
+import { DELETED_APP_KEEP_DAYS, stopDeletedApp } from "../lib/softDelete";
 import { asyncHandler } from "../lib/asyncHandler";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
 import { ensureOrg } from "../lib/clerkSync";
@@ -39,6 +40,7 @@ appsRouter.get("/", requireScope("read"), asyncHandler(async (req: Request, res:
        a.fly_app_id, a.subdomain, a.created_at,
        a.suspended_at IS NOT NULL AS suspended,
        a.status,
+       a.volume_id IS NOT NULL AS has_storage,
        (SELECT d.status FROM deployments d
         WHERE d.app_id = a.id
         ORDER BY d.created_at DESC LIMIT 1) AS latest_deployment_status,
@@ -63,6 +65,7 @@ appsRouter.get("/:id", requireScope("read"), asyncHandler(async (req: Request, r
        a.fly_app_id, a.subdomain, a.created_at,
        a.suspended_at IS NOT NULL AS suspended,
        a.status,
+       a.volume_id IS NOT NULL AS has_storage,
        (SELECT d.status FROM deployments d
         WHERE d.app_id = a.id
         ORDER BY d.created_at DESC LIMIT 1) AS latest_deployment_status,
@@ -143,7 +146,8 @@ appsRouter.get("/:id/deployments/:deploymentId/logs", requireScope("read"), asyn
 }));
 
 // DELETE /v1/apps/:id
-// Destroys the Fly app, marks DB record deleted (soft-delete via deleted_at)
+// Soft delete: the app goes offline and loses all access now, and its name and
+// app slot are free. The Fly app and volume stay for 7 days (lib/softDelete.ts).
 appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Request, res: Response) => {
   const sscAuth = req.sscAuth!;
 
@@ -165,15 +169,6 @@ appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Reque
   const { fly_app_id } = rows[0];
   const appId = rows[0].id;
 
-  // Destroy on Fly.io (fire-and-forget if it fails)
-  if (fly_app_id) {
-    try {
-      await destroyFlyApp(fly_app_id);
-    } catch (err) {
-      console.error(`[apps] failed to destroy Fly app ${fly_app_id}:`, safeErr(err));
-    }
-  }
-
   // Resolve actor user ID
   let actorUserId: string | null = null;
   let actorEmail: string | null = null;
@@ -193,9 +188,14 @@ appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Reque
   try {
     await client.query("BEGIN");
     await client.query(
-      "UPDATE apps SET deleted_at = now() WHERE id = $1",
+      "UPDATE apps SET deleted_at = now(), machines_stopped_at = NULL WHERE id = $1",
       [appId],
     );
+    await client.query("DELETE FROM app_access WHERE app_id = $1", [appId]);
+    await client.query("DELETE FROM pending_access WHERE app_id = $1", [appId]);
+    await client.query("DELETE FROM proxy_codes WHERE app_id = $1", [appId]);
+    await client.query("DELETE FROM email_otps WHERE app_id = $1", [appId]);
+    await client.query("DELETE FROM email_outbox WHERE app_id = $1 AND status IN ('queued', 'sending')", [appId]);
     await recordActivityInTx(client, {
       eventType: ActivityEventType.APP_DELETED,
       actorType: sscAuth.type === "clerk" ? "user" : "api_key",
@@ -214,7 +214,16 @@ appsRouter.delete("/:id", requireScope("manage"), asyncHandler(async (req: Reque
     client.release();
   }
 
-  res.status(200).json({ deleted: true });
+  // Stop a deploy that is still running, then the machines. If Fly fails here the
+  // reaper retries; until then the proxy already refuses everyone.
+  const { rows: running } = await pool.query<{ id: string }>(
+    "SELECT id FROM deployments WHERE app_id = $1 AND status IN ('queued', 'building', 'deploying')",
+    [appId],
+  );
+  for (const d of running) killDeployProcess(d.id);
+  if (fly_app_id) await stopDeletedApp(appId, fly_app_id);
+
+  res.status(200).json({ deleted: true, data_kept_days: DELETED_APP_KEEP_DAYS });
 }));
 
 // ─── Runtime logs ────────────────────────────────────────────────────────────

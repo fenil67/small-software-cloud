@@ -12,6 +12,8 @@ export interface App {
   suspended: boolean;
   status: "pending" | "building" | "running" | "stopped" | "failed" | "sleeping";
   latest_deployment_status: DeployStatus | "cancelled" | null;
+  /** True when the app has its 1 GB of storage at /data. */
+  has_storage?: boolean;
 }
 
 export type DeployStatus =

@@ -18,7 +18,7 @@ It runs on your computer over stdio. You need Node.js 20 or newer and a Utir API
 | `env_list` | List environment variable names, never secret values | any |
 | `env_unset` | Remove an environment variable | `manage` |
 | `env_apply` | Restart the app so variable changes take effect | `manage` |
-| `delete_app` | Permanently delete an app (needs its exact name) | `manage` |
+| `delete_app` | Delete an app (needs its exact name). Its data is kept for 7 days; contact support to restore it | `manage` |
 
 `env_list` shows a value only for variables with a public prefix (`VITE_`, `REACT_APP_`, `NEXT_PUBLIC_`, `PUBLIC_`), and only if your key may see it. Those values are built into your app, so anyone who opens the app can read them.
 
@@ -33,6 +33,12 @@ npx @utir/ssc env apply APP      # restarts the app with the new value
 ```
 
 Or use the app's page in the [dashboard](https://app.utir.dev).
+
+## Storage
+
+Every app that runs a server gets 1 GB of storage at `/data`, and the `DATA_DIR` environment variable points to it. Files saved there are kept when you deploy again. If your project has a top-level `data/` folder, it is kept on that storage too: new files from your project are copied in, but files already there are never overwritten. (A `data/` folder that contains code is left as it is.)
+
+Static sites have no storage.
 
 ## Setup
 

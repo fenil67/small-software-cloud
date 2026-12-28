@@ -293,7 +293,8 @@ DETECT FAILURES (failure_stage="detect"):
   server.registerTool(
     "delete_app",
     {
-      description: `Permanently deletes an app and its Fly.io resources. This cannot be undone.
+      description: `Deletes an app. It goes offline right away and everyone loses access.
+Its data is kept for 7 days; in that time the user can contact support to restore it.
 
 Only call this when the user has explicitly asked to delete this specific app.
 Pass the app's exact current name as confirm_name; the call is refused if it does not match.`,
@@ -352,7 +353,7 @@ Pass the app's exact current name as confirm_name; the call is refused if it doe
       }
 
       return {
-        content: [{ type: "text" as const, text: `Deleted ${app.name}.` }],
+        content: [{ type: "text" as const, text: `Deleted ${app.name}. Its data is kept for 7 days; contact support to restore it.` }],
         isError: false,
       };
     },

@@ -84,7 +84,7 @@ program
 // ─── destroy ──────────────────────────────────────────────────────────────────
 program
   .command("destroy <app-id>")
-  .description("Permanently delete an app (requires name confirmation)")
+  .description("Delete an app (requires name confirmation; data is kept for 7 days)")
   .option("--confirm <name>", "App name to confirm deletion (skips interactive prompt)")
   .action(async (appId: string, flags: { confirm?: string }) => {
     await destroy(appId, flags);

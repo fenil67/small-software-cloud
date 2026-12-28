@@ -8,7 +8,10 @@
  *   not destroy after all its inline retries.  A 404 from Fly counts as
  *   success (app already gone) and removes the row.
  *
- * Both functions run on API boot and every 5 minutes thereafter.
+ * stopDeletedApps / purgeDeletedApps (softDelete.ts) — keep deleted apps offline,
+ *   then destroy their Fly app and volume after 7 days.
+ *
+ * All of them run on API boot and every 5 minutes thereafter.
  */
 import { pool } from "../db";
 import { safeErr } from "./safeErr";
@@ -16,6 +19,7 @@ import { destroyFlyApp } from "../services/flyClient";
 import { killDeployProcess } from "../services/deployRunner";
 import { runProbeRound, runMetricsRound, runCrashLoopRound } from "./watchdog";
 import { checkOrgMembership } from "./clerkSync";
+import { purgeDeletedApps, stopDeletedApp, stopDeletedApps } from "./softDelete";
 import { runEmailOutboxSender } from "./email/outbox";
 
 const TIMEOUT_MINUTES = 15;
@@ -133,8 +137,8 @@ export async function reapOrphanedFlyApps(): Promise<number> {
 }
 
 /**
- * Marks in-progress deployments of soft-deleted apps as failed and cleans up
- * their Fly apps if any remain.
+ * Marks in-progress deployments of soft-deleted apps as failed and stops any
+ * machine they started.
  *
  * When a user deletes an app while a deploy is running, the deploy runner
  * eventually fails but the deployment record may stay stuck in an in-progress
@@ -143,10 +147,10 @@ export async function reapOrphanedFlyApps(): Promise<number> {
 export async function reapDeploymentsOfDeletedApps(): Promise<number> {
   const { rows } = await pool.query<{
     id: string;
+    app_id: string;
     fly_app_id: string | null;
-    org_id: string;
   }>(
-    `SELECT d.id, a.fly_app_id, a.org_id
+    `SELECT d.id, d.app_id, a.fly_app_id
      FROM deployments d
      JOIN apps a ON a.id = d.app_id
      WHERE d.status IN ('queued', 'building', 'deploying')
@@ -155,7 +159,7 @@ export async function reapDeploymentsOfDeletedApps(): Promise<number> {
   if (rows.length === 0) return 0;
 
   let count = 0;
-  for (const { id, fly_app_id, org_id } of rows) {
+  for (const { id, app_id, fly_app_id } of rows) {
     const { rowCount } = await pool.query(
       `UPDATE deployments
        SET status          = 'failed',
@@ -172,25 +176,11 @@ export async function reapDeploymentsOfDeletedApps(): Promise<number> {
     // Kill any flyctl child process still registered for this deployment.
     killDeployProcess(id);
 
-    // Best-effort: destroy the Fly app if it still exists.
+    // The deploy may have started a machine after the delete. Stop it again; the
+    // Fly app itself stays until purgeDeletedApps, with the app's data.
     if (fly_app_id) {
-      try {
-        await destroyFlyApp(fly_app_id);
-        console.log(`[reaper] destroyed Fly app for deleted app: ${fly_app_id}`);
-      } catch (err) {
-        console.error(
-          `[reaper] failed to destroy Fly app ${fly_app_id} for deleted app:`,
-          safeErr(err),
-        );
-        await pool.query(
-          `INSERT INTO orphaned_fly_apps (fly_app_name, org_id, last_error)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (fly_app_name) DO UPDATE
-             SET org_id     = COALESCE(EXCLUDED.org_id, orphaned_fly_apps.org_id),
-                 last_error = EXCLUDED.last_error`,
-          [fly_app_id, org_id, String(safeErr(err))],
-        ).catch(() => {});
-      }
+      await pool.query("UPDATE apps SET machines_stopped_at = NULL WHERE id = $1", [app_id]);
+      await stopDeletedApp(app_id, fly_app_id);
     }
   }
   if (count > 0) {
@@ -371,6 +361,12 @@ export function startReaper(): void {
   reapDeploymentsOfDeletedApps().catch((err) =>
     console.error("[reaper] deleted-apps boot run failed:", safeErr(err)),
   );
+  stopDeletedApps().catch((err) =>
+    console.error("[reaper] stop-deleted boot run failed:", safeErr(err)),
+  );
+  purgeDeletedApps().catch((err) =>
+    console.error("[reaper] purge-deleted boot run failed:", safeErr(err)),
+  );
   setInterval(() => {
     reapStalledDeployments().catch((err) =>
       console.error("[reaper] interval run failed:", safeErr(err)),
@@ -392,6 +388,12 @@ export function startReaper(): void {
     );
     reapDeploymentsOfDeletedApps().catch((err) =>
       console.error("[reaper] deleted-apps interval run failed:", safeErr(err)),
+    );
+    stopDeletedApps().catch((err) =>
+      console.error("[reaper] stop-deleted interval run failed:", safeErr(err)),
+    );
+    purgeDeletedApps().catch((err) =>
+      console.error("[reaper] purge-deleted interval run failed:", safeErr(err)),
     );
   }, INTERVAL_MS);
 

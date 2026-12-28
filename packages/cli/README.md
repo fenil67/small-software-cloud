@@ -32,9 +32,15 @@ ssc unshare <app-id> user@example.com
 # List who has access
 ssc access <app-id>
 
-# Permanently delete an app
+# Delete an app (its data is kept for 7 days; contact support to restore it)
 ssc destroy <app-id>
 ```
+
+## Storage
+
+Every app that runs a server gets 1 GB of storage at `/data`, and the `DATA_DIR` environment variable points to it. Files saved there are kept when you deploy again. If your project has a top-level `data/` folder, it is kept on that storage too: new files from your project are copied in, but files already there are never overwritten. (A `data/` folder that contains code is left as it is.)
+
+Static sites have no storage.
 
 ## Configuration
 
