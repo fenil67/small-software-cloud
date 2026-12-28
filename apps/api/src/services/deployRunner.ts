@@ -17,6 +17,8 @@ import { gitEnv, flyctlEnv } from "../lib/childEnv";
 import { parseGithubUrl, buildCloneArgs, checkDirSize, GithubUrlError } from "../lib/githubUrl";
 import { detectAppType } from "./appDetector";
 import { generateDeployFiles, sniffExposePort } from "./dockerfileGen";
+import { DATA_PATH, appNeedsVolume, ensureAppVolume } from "./appStorage";
+import { stopDeletedApp } from "../lib/softDelete";
 import { issueProxyTokenForFirstDeploy, issueProxyTokenForRedeploy, promotePendingToken, clearPendingToken } from "../lib/proxyCredentials";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { saveBuildLog } from "../lib/buildLogs";
@@ -207,6 +209,12 @@ async function getApp(appId: string): Promise<{
   );
   if (!rows[0]) throw new DeployError("internal", "App record not found.");
   return rows[0];
+}
+
+/** Stops the deploy when the app was deleted meanwhile, so it does not come back online. */
+async function assertNotDeleted(appId: string): Promise<void> {
+  const { rows } = await pool.query("SELECT 1 FROM apps WHERE id = $1 AND deleted_at IS NOT NULL", [appId]);
+  if (rows[0]) throw new DeployError("app_deleted", "The app was deleted.");
 }
 
 // ─── Destroy with retry + orphan recording ────────────────────────────────────
@@ -1319,6 +1327,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     }
 
     // Step 3: ensure Fly app exists
+    await assertNotDeleted(appId);
     const app = await getApp(appId);
     orgId = app.org_id; // needed by destroyWithRetry inside fail()
 
@@ -1337,8 +1346,10 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       try {
         flyAppFound = await checkFlyAppExists(appName);
       } catch {
-        // If the existence check itself errors, assume missing and recreate.
-        flyAppFound = false;
+        // Only a 404 means the app is gone (checkFlyAppExists returns false).
+        // Recreating on any other error would leave the app's volume, and its
+        // data, behind on the old Fly app.
+        throw new DeployError("provision", "Could not reach Fly.io. Please deploy again.");
       }
       if (!flyAppFound) {
         const newName = generateFlyAppName();
@@ -1430,6 +1441,21 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     }
     flyAppName = appName;
 
+    // Step 3a: the app's volume. Reused when it exists; created before flyctl runs.
+    let volume: { id: string; region: string; created: boolean } | null = null;
+    if (appNeedsVolume(appType.kind)) {
+      const t0 = Date.now(); stepLog(deploymentId, "volume");
+      try {
+        volume = await ensureAppVolume(appName);
+      } catch (err) {
+        console.error(`[deploy] volume setup failed for ${appName}:`, safeErr(err));
+        throw new DeployError("provision", "Failed to set up storage for your app. Please try again.");
+      } finally {
+        stepLog(deploymentId, "volume", t0);
+      }
+      log(deploymentId, volume.created ? `Created 1 GB of storage at ${DATA_PATH}` : `Using the app's storage at ${DATA_PATH}`);
+    }
+
     // Step 3b: generate Dockerfile + fly.toml (lockfile-aware for Node)
     let buildArgsForDeploy: { name: string; value: string }[] = [];
     { const t0 = Date.now(); stepLog(deploymentId, "generate_files");
@@ -1469,8 +1495,9 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
           }
         }
 
-        const { nodeVersionLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy, app.name, flyTomlPath);
+        const { nodeVersionLog, storageLog } = await generateDeployFiles(workDir, appName, appType, appId, undefined, appSecretNames, buildArgsForDeploy, app.name, flyTomlPath, volume?.region);
         if (nodeVersionLog) log(deploymentId, nodeVersionLog);
+        if (storageLog) log(deploymentId, storageLog);
       } catch (err) {
         stepLog(deploymentId, "generate_files", t0);
         throw new DeployError(
@@ -1481,6 +1508,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       stepLog(deploymentId, "generate_files", t0); }
 
     // Step 4: deploy
+    await assertNotDeleted(appId);
     await updateDeploymentStatus(deploymentId, "deploying");
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
     // Capture time before flyctl starts so the startup watcher ignores pre-deploy logs.
@@ -1499,6 +1527,15 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       console.error("[deploy] token promotion error:", safeErr(e))
     );
     if (_flyctlErr) throw _flyctlErr;
+    // NULL for static sites. A volume from an earlier server version of the app
+    // stays on Fly unattached, and the next server deploy picks it up again.
+    await pool.query("UPDATE apps SET volume_id = $1 WHERE id = $2", [volume?.id ?? null, appId]);
+    try {
+      await assertNotDeleted(appId);
+    } catch (err) {
+      await stopDeletedApp(appId, appName); // flyctl may have started a machine after the delete
+      throw err;
+    }
 
     // Step 4b: verify the access proxy is up
     { const t0 = Date.now(); stepLog(deploymentId, "proxy_verify");

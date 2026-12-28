@@ -12,9 +12,10 @@ export async function destroy(appId: string, flags: { confirm?: string }): Promi
     process.exit(1);
   }
 
-  const appUrl = app.subdomain ? `https://${app.subdomain}` : "no URL";
+  const appUrl = app.subdomain ? `https://${app.subdomain.replace(/^https?:\/\//, "")}` : "no URL";
   console.log(
-    `About to permanently delete ${app.name} (${appUrl}). This cannot be undone.`,
+    `About to delete ${app.name} (${appUrl}). It goes offline right away and everyone loses access.\n` +
+      "Its data is kept for 7 days. To restore it in that time, contact support.",
   );
 
   // Determine confirmed name
@@ -54,5 +55,5 @@ export async function destroy(appId: string, flags: { confirm?: string }): Promi
     process.exit(1);
   }
 
-  console.log(`Deleted ${app.name}.`);
+  console.log(`Deleted ${app.name}. Its data is kept for 7 days; contact support to restore it.`);
 }

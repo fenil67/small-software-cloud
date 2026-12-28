@@ -252,7 +252,9 @@ export async function upsertEgressPolicy(appName: string, body: EgressPolicyBody
 export interface FlyMachine {
   id: string;
   state?: string;
+  region?: string;
   config?: {
+    mounts?: Array<{ volume?: string; name?: string; path?: string }>;
     /** Docker image reference for this machine. Source: https://fly.io/docs/machines/api/machines-resource/#list-machines */
     image?: string;
   };
@@ -298,6 +300,61 @@ export async function listMachines(appName: string): Promise<FlyMachine[]> {
 export async function destroyMachine(appName: string, machineId: string): Promise<void> {
   const client = makeClient();
   await client.delete(`/apps/${appName}/machines/${machineId}?force=true`);
+}
+
+/**
+ * Cordon: the Fly Proxy stops sending requests to the machine, so
+ * auto_start_machines cannot wake it. Uncordon reverses it.
+ * POST /v1/apps/{app}/machines/{id}/cordon | /uncordon
+ * Source: https://docs.fly.io/machines/api/machines-resource
+ */
+export async function cordonMachine(appName: string, machineId: string): Promise<void> {
+  await makeClient().post(`/apps/${appName}/machines/${machineId}/cordon`);
+}
+
+export async function uncordonMachine(appName: string, machineId: string): Promise<void> {
+  await makeClient().post(`/apps/${appName}/machines/${machineId}/uncordon`);
+}
+
+/** POST /v1/apps/{app}/machines/{id}/stop */
+export async function stopMachine(appName: string, machineId: string): Promise<void> {
+  await makeClient().post(`/apps/${appName}/machines/${machineId}/stop`, {});
+}
+
+/** POST /v1/apps/{app}/machines/{id}/start */
+export async function startMachine(appName: string, machineId: string): Promise<void> {
+  await makeClient().post(`/apps/${appName}/machines/${machineId}/start`);
+}
+
+// ── Volumes ───────────────────────────────────────────────────────────────────
+// Source: https://docs.fly.io/machines/api/volumes-resource
+
+export interface FlyVolume {
+  id: string;
+  name: string;
+  state: string;
+  region: string;
+  size_gb?: number;
+  attached_machine_id?: string | null;
+}
+
+/** GET /v1/apps/{app}/volumes */
+export async function listVolumes(appName: string): Promise<FlyVolume[]> {
+  const { data } = await makeClient().get<FlyVolume[]>(`/apps/${appName}/volumes`);
+  return Array.isArray(data) ? data : [];
+}
+
+/**
+ * POST /v1/apps/{app}/volumes. Snapshot fields are left out on purpose: Fly's
+ * defaults (daily, kept 5 days) apply. `compute` makes Fly pick a host that has
+ * room for the machine that will use the volume.
+ */
+export async function createVolume(
+  appName: string,
+  body: { name: string; region: string; size_gb: number; compute: { cpu_kind: string; cpus: number; memory_mb: number } },
+): Promise<FlyVolume> {
+  const { data } = await makeClient().post<FlyVolume>(`/apps/${appName}/volumes`, body);
+  return data;
 }
 
 /**
@@ -368,8 +425,12 @@ export function buildUpdatedConfig(
   }
   const updatedContainers = machineConfig.containers.map((c): FlyContainer => {
     if (c.name !== "app") return c; // proxy and anything else: untouched
+    // A DATA_DIR the user set themselves wins over the platform's.
+    const env = { ...c.env };
+    if (envVarNames.includes("DATA_DIR")) delete env.DATA_DIR;
     return {
       ...c,
+      ...(c.env ? { env } : {}),
       secrets: envVarNames.map((n): FlyContainerSecret => ({ env_var: n, name: n })),
     };
   });

@@ -10,6 +10,7 @@ import { EnvSection } from "./EnvSection";
 import { resolveAppStatus } from "../../../../lib/status";
 import { AppStatusBadge } from "../../../../components/dashboard/AppStatusBadge";
 import { AppDetailClient } from "./AppDetailClient";
+import { AppStorage } from "../../../../components/dashboard/AppStorage";
 import { CopyButton } from "../../../../components/dashboard/CopyButton";
 import { DeploymentRow } from "./DeploymentRow";
 import { LogsSection } from "./LogsSection";
@@ -111,6 +112,7 @@ export default async function AppDetailPage({ params }: PageProps) {
               <CopyButton value={appUrl} label="Copy app URL" />
             </div>
           )}
+          <AppStorage hasStorage={app.has_storage} />
         </div>
 
         {appUrl && (
@@ -211,7 +213,7 @@ export default async function AppDetailPage({ params }: PageProps) {
                 Delete app
               </h2>
               <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--fg-3)", lineHeight: "18px" }}>
-                This permanently destroys the app and all its deployments.
+                This takes the app offline right away and removes everyone&apos;s access. Its data is kept for 7 days; contact support to restore it.
               </p>
               <AppDetailClient
                 appId={app.id}

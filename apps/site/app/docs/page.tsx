@@ -66,7 +66,25 @@ ssc env unset <app-id> VAR_NAME  # remove a variable`}</code></pre>
 
           <h4 className="text-sm font-semibold text-fg mt-6 mb-1">Other</h4>
           <pre><code>{`ssc status  <deployment-id>  # deployment status (JSON)
-ssc destroy <app-id>         # permanently delete an app`}</code></pre>
+ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code></pre>
+        </section>
+
+        {/* ── Storage ── */}
+        <section id="storage" className="mb-16">
+          <h2>Storage</h2>
+          <p>
+            Every app that runs a server gets 1 GB of storage at{" "}
+            <code>/data</code>, and the <code>DATA_DIR</code> environment
+            variable points to it. Files saved there are kept when you deploy
+            again. If your project has a top-level <code>data/</code> folder, it
+            is kept on that storage too: new files from your project are copied
+            in, but files already there are never overwritten. (A{" "}
+            <code>data/</code> folder that contains code is left as it is.)
+          </p>
+          <p>
+            Static sites have no storage. When you delete an app, its data is
+            kept for 7 days; contact support to restore it.
+          </p>
         </section>
 
         {/* ── MCP ── */}
@@ -152,7 +170,7 @@ ssc destroy <app-id>         # permanently delete an app`}</code></pre>
           <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
             <code>delete_app</code>
           </h4>
-          <p>Permanently deletes an app and all its hosted resources; requires confirming the app name.</p>
+          <p>Deletes an app; requires confirming the app name. It goes offline right away, and its data is kept for 7 days.</p>
           <div className="overflow-x-auto">
             <table>
               <thead>

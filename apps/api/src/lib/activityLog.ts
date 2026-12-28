@@ -25,6 +25,7 @@ export const ActivityEventType = {
 
   APP_CREATED:              "app.created",
   APP_DELETED:              "app.deleted",
+  APP_RESTORED:             "app.restored",
   APP_SUSPENDED:            "app.suspended",
   APP_UNSUSPENDED:          "app.unsuspended",
   APP_VISIT:                "app.visit",

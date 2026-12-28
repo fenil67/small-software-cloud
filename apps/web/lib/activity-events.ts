@@ -90,6 +90,7 @@ export const EVENT_META: Record<string, EventMeta> = {
   'watchdog.alert':          { chip: 'Watchdog', label: 'Watchdog',    labelColor: '--orange', labelWeight: 500, sentence: e => `Watchdog alert: ${typeof e.metadata.kind === 'string' ? e.metadata.kind : 'unknown'}` },
   'app.created':             { chip: 'Admin',    label: 'Admin',       sentence: e => `${actor(e)} created app ${appName(e)}` },
   'app.deleted':             { chip: 'Admin',    label: 'Admin',       sentence: e => `${actor(e)} deleted app ${appName(e)}` },
+  'app.restored':            { chip: 'Admin',    label: 'Admin',       sentence: e => `Support restored app ${appName(e)}` },
   'admin.activity_searched': { chip: 'Admin',    label: 'Admin',       sentence: e => `${actor(e)} searched activity` },
   'admin.activity_exported': { chip: 'Admin',    label: 'Admin',       sentence: e => `${actor(e)} exported the activity log` },
   'admin.person_erased':     { chip: 'Admin',    label: 'Admin',       sentence: e => `${actor(e)} erased a person` },
@@ -120,7 +121,7 @@ export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
   'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted', 'workspace_invite.sent', 'workspace_invite.accepted', 'workspace_invite.declined', 'workspace_invite.revoked', 'workspace_invite.expired'],
   'API keys': ['key.created', 'key.revoked', 'key.auth_failed'],
   'Watchdog': ['app.suspended', 'app.unsuspended', 'watchdog.alert'],
-  'Admin':    ['app.created', 'app.deleted', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset'],
+  'Admin':    ['app.created', 'app.deleted', 'app.restored', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset'],
   'Workspace': ['workspace.deleted'],
 };
 

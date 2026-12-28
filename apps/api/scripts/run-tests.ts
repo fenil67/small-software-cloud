@@ -34,6 +34,7 @@ import os from "os";
 import FormData from "form-data";
 import yazl from "yazl";
 import { runMcpToolsTests } from "./mcp-tools-tests";
+import { runStorageTests } from "./storage-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -2401,19 +2402,19 @@ async function main(): Promise<void> {
     // Drain any logs accumulated so far
     await request("GET", "/test/drain-logs");
 
-    // Enable fly-error mode: destroyFlyApp throws a raw Axios error with
+    // Enable fly-error mode: listMachines throws a raw Axios error with
     // Authorization header in config — the worst-case shape.
     const setErr = await request("POST", "/test/set-fly-error", { body: { enabled: true } });
     console.log(`  POST /test/set-fly-error → ${setErr.status}  body=${JSON.stringify(setErr.body)}`);
 
-    // Create an app with a fly_app_id so the DELETE path hits destroyFlyApp
+    // Create an app with a fly_app_id so the DELETE path calls Fly
     const { rows: appRows } = await pool.query<{ id: string }>(
       "INSERT INTO apps (org_id, owner_id, name, slug, source_type, fly_app_id) VALUES ($1,$2,'fly-err-test','fly-err-test','zip','ssc-fly-err-test') RETURNING id",
       [orgAId, userId],
     );
     const errAppId = appRows[0].id;
 
-    // DELETE the app — apps.ts:destroyFlyApp will throw, catch block logs safeErr(err)
+    // DELETE the app — softDelete.ts:listMachines will throw, catch block logs safeErr(err)
     const delResp = await request("DELETE", `/v1/apps/${errAppId}`, {
       headers: authHeaders(keyA),
     });
@@ -7126,9 +7127,10 @@ async function main(): Promise<void> {
       // listMachines; the call only happens inside watchAppStartup when real logic runs
       // (_disableTestStartupMock=true).  On verify failure, listMachines IS called (Step 4b).
       const verifyLog = ae3Log.filter((c) => c.fn === "listMachines");
-      verifyLog.length === 0
-        ? ok("AE3: listMachines NOT called on successful deploy in test-mock mode (correct)")
-        : fail("AE3: listMachines should not be called when verify succeeds in mock mode");
+      // The one call is the volume setup (ensureAppVolume), before flyctl.
+      verifyLog.length === 1
+        ? ok("AE3: listMachines called once (volume setup), not after a successful verify")
+        : fail("AE3: expected exactly one listMachines call", String(verifyLog.length));
 
       await request("POST", "/test/set-real-deploy", { body: { enabled: false } });
     }
@@ -7466,9 +7468,9 @@ async function main(): Promise<void> {
         const pc5aCapture = (await request("GET", "/test/get-flyctl-capture")).body as { stdin: string };
         const pc5T1 = extractToken(pc5aCapture.stdin);
 
-        // Redeploy with listMachines throwing → both tokens stay valid
+        // Redeploy with listMachines throwing after volume setup → both tokens stay valid
         await request("POST", "/test/set-fly-check-exists", { body: { result: true } });
-        await request("POST", "/test/set-fly-list-machines-error", { body: { error: true } });
+        await request("POST", "/test/set-fly-list-machines-error", { body: { error: true, skip: 1 } });
         await request("POST", "/test/clear-flyctl-capture");
         const pc5b = await aeIntake({ app_id: pc5a.app_id });
         const pc5bPoll = await pollDeployment(pc5b.deployment_id, aeKey, 15000);
@@ -10463,14 +10465,11 @@ async function main(): Promise<void> {
         ? ok("AH1: app.deleted_at is set in DB")
         : fail("AH1: deleted_at should be set after destroy");
 
-      // Verify Fly destroy was called
-      const flyLog1 = await request("GET", "/test/fly-call-log");
-      const flyLog1Calls = ((flyLog1.body as { calls?: Array<{ fn: string; arg: string }> }).calls) ?? [];
-      Array.isArray(flyLog1Calls)
-        ? (flyLog1Calls.find((c) => c.fn === "destroyFlyApp" && c.arg === "fly-ah1-app")
-            ? ok("AH1: destroyFlyApp called with correct fly app id")
-            : fail("AH1: destroyFlyApp should have been called", JSON.stringify(flyLog1.body)))
-        : fail("AH1: fly call log malformed", JSON.stringify(flyLog1.body));
+      // Soft delete: the machine is stopped, the Fly app and its data stay
+      const ah1Fly = ((await request("GET", "/test/fly-call-log")).body as { calls: Array<{ fn: string; arg: string }> }).calls;
+      ah1Fly.some((c) => c.fn === "stopMachine" && c.arg === "fly-ah1-app") && !ah1Fly.some((c) => c.fn === "destroyFlyApp")
+        ? ok("AH1: machine stopped, Fly app not destroyed")
+        : fail("AH1: expected stopMachine and no destroyFlyApp", JSON.stringify(ah1Fly));
     }
 
     // ── AH2: CLI --confirm with wrong name → exit 1, app NOT deleted ─────────
@@ -13374,6 +13373,11 @@ async function main(): Promise<void> {
   await runMcpToolsTests({ pool, baseUrl: BASE_URL, ok, fail, withCliNodePath });
 
   // ════════════════════════════════════════════════════════════════════════════
+  section("ST: persistent storage + 7-day soft delete");
+  // ════════════════════════════════════════════════════════════════════════════
+  await runStorageTests({ pool, ok, fail, request, buildZip, pollDeployment });
+
+  // ════════════════════════════════════════════════════════════════════════════
   section("AL: Dashboard endpoints — apps status fields + deployments list + delete security");
   // ════════════════════════════════════════════════════════════════════════════
   {
@@ -14180,17 +14184,17 @@ async function main(): Promise<void> {
           fail(`AR-T1: failed to insert event type "${evType}"`, String(e));
         }
       }
-      insertedCount === 49
-        ? ok("AR-T1: all 49 event types inserted into activity_events")
-        : fail(`AR-T1: expected 49 insertable event types, got ${insertedCount}`);
+      insertedCount === 50
+        ? ok("AR-T1: all 50 event types inserted into activity_events")
+        : fail(`AR-T1: expected 50 insertable event types, got ${insertedCount}`);
 
       const { rows: countRows } = await pool.query<{ n: string }>(
         "SELECT COUNT(*) AS n FROM activity_events",
       );
       const n = parseInt(countRows[0].n, 10);
-      n === 49
-        ? ok("AR-T1: activity_events has exactly 49 rows after seeding")
-        : fail(`AR-T1: expected 49 rows, got ${n}`);
+      n === 50
+        ? ok("AR-T1: activity_events has exactly 50 rows after seeding")
+        : fail(`AR-T1: expected 50 rows, got ${n}`);
     }
 
     // ── T2: Secrets never stored in any activity_events column ────────────────
@@ -15338,7 +15342,7 @@ async function main(): Promise<void> {
                                      "member.removed", "member.left", "user.account_deleted"],                                             seed: "user.signed_in" },
         { chip: "API keys",  types: ["key.created", "key.revoked", "key.auth_failed"],                                                    seed: "key.created" },
         { chip: "Watchdog",  types: ["app.suspended", "app.unsuspended", "watchdog.alert"],                                               seed: "app.suspended" },
-        { chip: "Admin",     types: ["app.created", "app.deleted", "admin.activity_exported", "admin.person_erased", "env.set", "env.unset"], seed: "app.created" },
+        { chip: "Admin",     types: ["app.created", "app.deleted", "app.restored", "admin.activity_exported", "admin.person_erased", "env.set", "env.unset"], seed: "app.created" },
         { chip: "Workspace", types: ["workspace.deleted"],                                                                                 seed: "workspace.deleted" },
       ] as const;
 

@@ -175,7 +175,7 @@ beforeEach(() => {
 
 // ── Test data ─────────────────────────────────────────────────────────────────
 
-import type { App, ApiKey, ApiKeyCreated } from "../../../lib/api-types";
+import type { App, ApiKey, ApiKeyCreated, ActivityEvent } from "../../../lib/api-types";
 
 const liveApp: App = {
   id: "app-1", name: "My Live App", slug: "my-live-app",
@@ -200,6 +200,8 @@ const baseKey: ApiKey = {
 // ═════════════════════════════════════════════════════════════════════════════
 
 import { AppsTable } from "../AppsTable";
+import { AppStorage } from "../AppStorage";
+import { getEventMeta } from "../../../lib/activity-events";
 
 describe("AppsTable – empty state", () => {
   it("shows 'No apps yet.' when list is empty", () => {
@@ -2466,4 +2468,21 @@ describe("LogsSection", () => {
     // Platform row from history also rendered
     await waitFor(() => expect(screen.queryByText("VMM shutdown")).not.toBeNull(), { timeout: 2000 });
   });
+});
+
+describe("AppStorage", () => {
+  it("shows the storage line for an app with a volume", () => {
+    render(<AppStorage hasStorage />);
+    expect(screen.getByText("Storage: 1 GB at /data")).toBeInTheDocument();
+  });
+
+  it("shows nothing for a static site or an app without a volume yet", () => {
+    const { container } = render(<><AppStorage hasStorage={false} /><AppStorage /></>);
+    expect(container).toBeEmptyDOMElement();
+  });
+});
+
+it("app.restored has a readable activity label", () => {
+  const e = { event_type: "app.restored", app_name: "Board", metadata: {} } as unknown as ActivityEvent;
+  expect(getEventMeta("app.restored").sentence(e)).toBe("Support restored app Board");
 });

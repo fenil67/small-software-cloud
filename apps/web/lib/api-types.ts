@@ -27,6 +27,8 @@ export interface App {
   status: AppStatus;
   latest_deployment_status: DeployStatus | null;
   last_deployed_at: string | null;
+  /** True when the app has its 1 GB of storage at /data. */
+  has_storage?: boolean;
 }
 
 export interface Deployment {
