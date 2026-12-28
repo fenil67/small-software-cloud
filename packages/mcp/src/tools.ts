@@ -35,7 +35,6 @@ export function untrustedBlock(label: string, lines: string[]): string[] {
 // API error codes that arrive without a message, in plain words.
 const PLAIN_ERRORS: Record<string, string> = {
   app_not_found: "App not found. Call list_apps to see the available apps.",
-  app_not_deployed: "This app has not been deployed yet, so there is nothing to restart.",
   app_suspended: "This app is suspended, so its environment variables cannot be changed.",
   env_var_not_found: "This app has no variable with that name. Call env_list to see the names.",
   reserved_name: "That name is reserved by Utir (PORT, SSC_* and FLY_*).",

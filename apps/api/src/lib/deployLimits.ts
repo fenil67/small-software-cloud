@@ -105,6 +105,7 @@ export async function checkAppCount(
   // Count apps that are active (deleted_at IS NULL) AND either have no deployments
   // OR have at least one deployment that is not 'failed'. Apps whose every deployment
   // has failed do not occupy a slot — the user should be able to retry freely.
+  // Unless we kept its Fly app (it was built but did not start).
   const { rows } = await client.query<{ count: string }>(
     `SELECT COUNT(*) AS count FROM apps
      WHERE org_id = $1
@@ -112,6 +113,8 @@ export async function checkAppCount(
        AND (
          NOT EXISTS (SELECT 1 FROM deployments WHERE app_id = apps.id)
          OR EXISTS  (SELECT 1 FROM deployments WHERE app_id = apps.id AND status != 'failed')
+         OR (fly_app_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM deployments WHERE app_id = apps.id AND failure_stage = 'app_startup'))
        )`,
     [orgId],
   );

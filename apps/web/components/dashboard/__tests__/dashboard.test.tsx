@@ -130,6 +130,8 @@ vi.mock("../../../lib/api", () => ({
   isDeploymentArray: vi.fn(() => true),
   isApp: vi.fn(() => true),
   isAppAccessResponse: vi.fn(() => true),
+  isAppEnvVarArray: vi.fn(() => true),
+  isPendingEnvResponse: vi.fn((v: unknown) => v !== null),
 }));
 
 const mockSetEnvVar    = vi.fn();
@@ -1799,6 +1801,8 @@ describe("DashboardShell org-switch (Fix 2)", () => {
 // ═════════════════════════════════════════════════════════════════════════════
 
 import { EnvSection } from "../../../app/(dashboard)/apps/[id]/EnvSection";
+import { EnvPendingBanner } from "../EnvPendingBanner";
+import AppDetailPage from "../../../app/(dashboard)/apps/[id]/page";
 import type { AppEnvVar } from "../../../lib/api-types";
 
 describe("EnvSection", () => {
@@ -1947,27 +1951,47 @@ describe("EnvSection", () => {
     await waitFor(() => expect(screen.queryByText("OLD_VAR")).toBeNull());
   });
 
-  it("shows pending apply banner after set/delete", async () => {
+  it("refreshes the page after a save and after a removal, so pending changes show", async () => {
+    mockRouterRefresh.mockReset();
     mockSetEnvVar.mockResolvedValueOnce({});
-    render(<EnvSection appId={appId} initialVars={[]} isAdmin isSuspended={false} />);
+    mockUnsetEnvVar.mockResolvedValueOnce({});
+    render(<EnvSection appId={appId} initialVars={[makeVar("OLD_VAR")]} isAdmin isSuspended={false} />);
     fireEvent.click(screen.getByRole("button", { name: /add variable/i }));
     fireEvent.change(document.querySelector("input[placeholder='VARIABLE_NAME']") as HTMLInputElement, { target: { value: "X_VAR" } });
     fireEvent.change(document.querySelector("input[type='password']") as HTMLInputElement, { target: { value: "v" } });
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
-    await waitFor(() => expect(screen.getByText(/changes apply on next deploy/i)).toBeDefined());
+    await waitFor(() => expect(mockRouterRefresh).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole("button", { name: /remove/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    await waitFor(() => expect(mockRouterRefresh).toHaveBeenCalledTimes(2));
+    expect(mockApplyEnvVars).not.toHaveBeenCalled();
   });
 
-  it("Restart now calls applyEnvVars", async () => {
-    mockSetEnvVar.mockResolvedValueOnce({});
-    mockApplyEnvVars.mockResolvedValueOnce({ restarted: 1 });
-    render(<EnvSection appId={appId} initialVars={[]} isAdmin isSuspended={false} />);
+  it("app without a Fly app: set and remove show the message, and nothing changes", async () => {
+    const message = "This app isn't running on Utir yet. Deploy it once, then set its variables.";
+    mockRouterRefresh.mockReset();
+    mockSetEnvVar.mockResolvedValueOnce({ error: "app_not_deployed" });
+    mockUnsetEnvVar.mockResolvedValueOnce({ error: "app_not_deployed" });
+    render(<EnvSection appId={appId} initialVars={[makeVar("OLD_VAR")]} isAdmin isSuspended={false} />);
+    fireEvent.click(screen.getByRole("button", { name: /remove/i }));
+    fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByText("OLD_VAR")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /add variable/i }));
-    fireEvent.change(document.querySelector("input[placeholder='VARIABLE_NAME']") as HTMLInputElement, { target: { value: "Y_VAR" } });
+    expect(screen.queryByText(message)).toBeNull();
+    fireEvent.change(document.querySelector("input[placeholder='VARIABLE_NAME']") as HTMLInputElement, { target: { value: "NEW_VAR" } });
     fireEvent.change(document.querySelector("input[type='password']") as HTMLInputElement, { target: { value: "v" } });
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
-    await waitFor(() => screen.getByText(/restart now/i));
-    fireEvent.click(screen.getByRole("button", { name: /restart now/i }));
-    await waitFor(() => expect(mockApplyEnvVars).toHaveBeenCalledWith(appId));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.queryByText("NEW_VAR")).toBeNull();
+    expect(mockRouterRefresh).not.toHaveBeenCalled();
+  });
+
+  it("marks only pending variables in the list", () => {
+    render(<EnvSection appId={appId} initialVars={[makeVar("LIVE_VAR"), makeVar("NEW_VAR")]} pendingNames={["NEW_VAR"]} isAdmin isSuspended={false} />);
+    expect(screen.getAllByText("pending")).toHaveLength(1);
+    expect(screen.getByText("NEW_VAR").textContent).toContain("pending");
+    expect(screen.getByText("LIVE_VAR").textContent).toBe("LIVE_VAR");
   });
 
   it("suspended app shows read-only notice for admin", () => {
@@ -1983,6 +2007,137 @@ describe("EnvSection", () => {
     // No Add variable button
     expect(screen.queryByRole("button", { name: /add variable/i })).toBeNull();
   });
+});
+
+// ── EnvPendingBanner ──────────────────────────────────────────────────────────
+
+describe("EnvPendingBanner", () => {
+  const two = [{ name: "API_KEY", removed: false }, { name: "OLD_KEY", removed: true }];
+  const applyButton = () => screen.getByRole("button", { name: "Apply now (restarts the app)" });
+
+  beforeEach(() => {
+    mockApplyEnvVars.mockReset();
+    mockRouterRefresh.mockReset();
+  });
+
+  it("shows nothing when nothing is pending", () => {
+    const { container } = render(<EnvPendingBanner appId="a1" pending={[]} canApply />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows the names, the restart note and the button", () => {
+    render(<EnvPendingBanner appId="a1" pending={two} canApply />);
+    expect(screen.getByText("Changes not live yet")).toBeInTheDocument();
+    expect(screen.getByText("API_KEY, OLD_KEY (removed)")).toBeInTheDocument();
+    expect(screen.getByText(/restarts the app\. It is unavailable/)).toBeInTheDocument();
+    expect(applyButton()).toBeEnabled();
+    expect(screen.queryByText(/in the browser/)).toBeNull();
+  });
+
+  it("one click applies once: disabled while applying, then gone after the refresh", async () => {
+    let finish!: (r: { updated: number }) => void;
+    mockApplyEnvVars.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    const { rerender, container } = render(<EnvPendingBanner appId="a1" pending={two} canApply />);
+    fireEvent.click(applyButton());
+    const busy = await screen.findByRole("button", { name: "Applying…" });
+    expect(busy).toBeDisabled();
+    fireEvent.click(busy);
+    expect(mockApplyEnvVars).toHaveBeenCalledTimes(1);
+    expect(mockApplyEnvVars).toHaveBeenCalledWith("a1");
+    expect(mockRouterRefresh).not.toHaveBeenCalled();
+    await act(async () => { finish({ updated: 1 }); });
+    expect(mockRouterRefresh).toHaveBeenCalledTimes(1);
+    rerender(<EnvPendingBanner appId="a1" pending={[]} canApply />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it.each([
+    [{ error: "fly_error" }, /could not restart the app\. your changes are still saved/i],
+    [{ error: "some_raw_code" }, /could not apply the changes/i],
+  ])("failure %j shows a plain message and keeps the banner", async (result, text) => {
+    mockApplyEnvVars.mockResolvedValueOnce(result);
+    render(<EnvPendingBanner appId="a1" pending={two} canApply />);
+    fireEvent.click(applyButton());
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(text);
+    expect(alert.textContent).not.toContain(result.error);
+    expect(applyButton()).toBeEnabled();
+    expect(mockRouterRefresh).not.toHaveBeenCalled();
+  });
+
+  it("a request that never reaches the server shows an error too", async () => {
+    mockApplyEnvVars.mockRejectedValueOnce(new Error("network"));
+    render(<EnvPendingBanner appId="a1" pending={two} canApply />);
+    fireEvent.click(applyButton());
+    expect((await screen.findByRole("alert")).textContent).toMatch(/could not apply/i);
+  });
+
+  it("nothing running: says the next deploy makes the changes live", async () => {
+    mockApplyEnvVars.mockResolvedValueOnce({ updated: 0 });
+    render(<EnvPendingBanner appId="a1" pending={two} canApply />);
+    fireEvent.click(applyButton());
+    expect(await screen.findByText(/nothing running to restart/i)).toBeInTheDocument();
+  });
+
+  it("someone who can't apply sees the names but no button", () => {
+    render(<EnvPendingBanner appId="a1" pending={two} canApply={false} />);
+    expect(screen.getByText(/API_KEY/)).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("tells that a browser variable needs a new deploy", () => {
+    render(<EnvPendingBanner appId="a1" pending={[{ name: "VITE_URL", removed: false }]} canApply />);
+    expect(screen.getByText(/uses VITE_URL in the browser, deploy it again/)).toBeInTheDocument();
+  });
+});
+
+describe("App page – pending env changes come from the API", () => {
+  const renderPage = async (orgRole: string, pending: unknown) => {
+    mockServerAuth.mockResolvedValueOnce({ orgRole, getToken: async () => "t" });
+    mockApiFetch.mockImplementation((path: string) => {
+      if (path === "/v1/apps/a1") return Promise.resolve({ id: "a1", name: "Board", suspended: false, status: "running", latest_deployment_status: "success", subdomain: null });
+      if (path === "/v1/apps/a1/access") return Promise.resolve({ users: [], pending: [] });
+      if (path === "/v1/apps/a1/env") return Promise.resolve([{ name: "FROM_CLI", updated_at: new Date().toISOString(), updated_by_email: null }]);
+      if (path === "/v1/apps/a1/env/pending") return pending ? Promise.resolve(pending) : Promise.reject(new Error("down"));
+      return Promise.resolve([]);
+    });
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    render(await AppDetailPage({ params: Promise.resolve({ id: "a1" }) }));
+  };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("a change made elsewhere (CLI) shows the banner and the tag; an admin can apply", async () => {
+    await renderPage("org:admin", { pending: [{ name: "FROM_CLI", removed: false }] });
+    expect(screen.getByText("Changes not live yet")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /apply now/i })).toBeInTheDocument();
+    expect(screen.getByText("pending")).toBeInTheDocument();
+  });
+
+  it("a member sees the banner without the button", async () => {
+    await renderPage("org:member", { pending: [{ name: "FROM_CLI", removed: false }] });
+    expect(screen.getByText("Changes not live yet")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /apply now/i })).toBeNull();
+  });
+
+  it("the page still loads when the pending request fails", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await renderPage("org:admin", null);
+    expect(screen.getByText("Environment variables")).toBeInTheDocument();
+    expect(screen.queryByText("Changes not live yet")).toBeNull();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("/env/pending"));
+    log.mockRestore();
+  });
+});
+
+it("isPendingEnvResponse checks the shape", async () => {
+  const { isPendingEnvResponse } = await vi.importActual<typeof import("../../../lib/api")>("../../../lib/api");
+  expect(isPendingEnvResponse({ pending: [{ name: "A", removed: false }] })).toBe(true);
+  for (const bad of [null, [], {}, { pending: [{ name: "A" }] }, { pending: [null] }]) expect(isPendingEnvResponse(bad)).toBe(false);
+});
+
+it("env.applied has a readable activity label", () => {
+  const e = { event_type: "env.applied", actor_type: "user", actor_email: "ann@test.local", app_name: "Board", metadata: {} } as unknown as ActivityEvent;
+  expect(getEventMeta("env.applied").sentence(e)).toBe("ann@test.local applied environment changes on Board");
 });
 
 // ── LogsSection ───────────────────────────────────────────────────────────────

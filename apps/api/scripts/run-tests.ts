@@ -35,6 +35,8 @@ import FormData from "form-data";
 import yazl from "yazl";
 import { runMcpToolsTests } from "./mcp-tools-tests";
 import { runStorageTests } from "./storage-tests";
+import { runEnvPendingTests } from "./env-pending-tests";
+import { runKeptAppTests } from "./kept-app-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -11758,7 +11760,8 @@ async function main(): Promise<void> {
     // ── AJ4d: app with fly_app_id set + only failed deployments → 409 ────────
     // Covers the case where destroying the Fly app after a failed deploy itself
     // fails: the app record keeps a non-null fly_app_id but all deployments are
-    // 'failed'.  findReuseableApp must NOT match it (fly_app_id IS NULL guard).
+    // 'failed'.  findReuseableApp must NOT match it: that Fly app is waiting to be
+    // destroyed.  (An app that failed at app_startup keeps its Fly app: section KA.)
     {
       const { rows: aj4dOrgRows } = await pool.query<{ id: string }>(
         "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_aj4d','AJ4d Org','aj4d-org') RETURNING id",
@@ -13378,6 +13381,14 @@ async function main(): Promise<void> {
   await runStorageTests({ pool, ok, fail, request, buildZip, pollDeployment });
 
   // ════════════════════════════════════════════════════════════════════════════
+  section("EP: environment changes that are not live yet (pending + apply)");
+  // ════════════════════════════════════════════════════════════════════════════
+  await runEnvPendingTests({ pool, ok, fail, request, buildZip, pollDeployment, withCliNodePath });
+
+  section("KA: first deploy that did not start keeps its Fly app");
+  await runKeptAppTests({ pool, ok, fail, request, buildZip, pollDeployment, withCliNodePath });
+
+  // ════════════════════════════════════════════════════════════════════════════
   section("AL: Dashboard endpoints — apps status fields + deployments list + delete security");
   // ════════════════════════════════════════════════════════════════════════════
   {
@@ -14184,17 +14195,17 @@ async function main(): Promise<void> {
           fail(`AR-T1: failed to insert event type "${evType}"`, String(e));
         }
       }
-      insertedCount === 50
-        ? ok("AR-T1: all 50 event types inserted into activity_events")
-        : fail(`AR-T1: expected 50 insertable event types, got ${insertedCount}`);
+      insertedCount === 51
+        ? ok("AR-T1: all 51 event types inserted into activity_events")
+        : fail(`AR-T1: expected 51 insertable event types, got ${insertedCount}`);
 
       const { rows: countRows } = await pool.query<{ n: string }>(
         "SELECT COUNT(*) AS n FROM activity_events",
       );
       const n = parseInt(countRows[0].n, 10);
-      n === 50
-        ? ok("AR-T1: activity_events has exactly 50 rows after seeding")
-        : fail(`AR-T1: expected 50 rows, got ${n}`);
+      n === 51
+        ? ok("AR-T1: activity_events has exactly 51 rows after seeding")
+        : fail(`AR-T1: expected 51 rows, got ${n}`);
     }
 
     // ── T2: Secrets never stored in any activity_events column ────────────────
@@ -15342,7 +15353,7 @@ async function main(): Promise<void> {
                                      "member.removed", "member.left", "user.account_deleted"],                                             seed: "user.signed_in" },
         { chip: "API keys",  types: ["key.created", "key.revoked", "key.auth_failed"],                                                    seed: "key.created" },
         { chip: "Watchdog",  types: ["app.suspended", "app.unsuspended", "watchdog.alert"],                                               seed: "app.suspended" },
-        { chip: "Admin",     types: ["app.created", "app.deleted", "app.restored", "admin.activity_exported", "admin.person_erased", "env.set", "env.unset"], seed: "app.created" },
+        { chip: "Admin",     types: ["app.created", "app.deleted", "app.restored", "admin.activity_exported", "admin.person_erased", "env.set", "env.unset", "env.applied"], seed: "app.created" },
         { chip: "Workspace", types: ["workspace.deleted"],                                                                                 seed: "workspace.deleted" },
       ] as const;
 
@@ -20003,25 +20014,24 @@ async function main(): Promise<void> {
       await pool.query("DELETE FROM app_env_vars WHERE app_id = $1", [envAppId]);
     }
 
-    // ── ENV-15: app without fly_app_id — still stored, Fly call skipped ───────
+    // ── ENV-15: app without fly_app_id → 409, nothing stored, no Fly call ─────
     {
       await request("POST", "/test/reset-fly-call-log", {});
       const r = await request("PUT", `/v1/apps/${envAppNoFlyId}/env`, {
         headers: envManageHeaders,
         body: { name: "SOME_VAR", value: "somevalue" },
       });
-      r.status === 200
-        ? ok("ENV-15: PUT on un-deployed app → 200")
-        : fail("ENV-15: expected 200 for un-deployed app", String(r.status));
+      r.status === 409 && (r.body as { error?: string }).error === "app_not_deployed"
+        ? ok("ENV-15: PUT on un-deployed app → 409 app_not_deployed")
+        : fail("ENV-15: expected 409 app_not_deployed", `${r.status} ${JSON.stringify(r.body)}`);
       const calls = ((await request("GET", "/test/fly-call-log", {})).body as { calls?: { fn: string }[] }).calls ?? [];
       !calls.some((c) => c.fn === "setFlySecret")
         ? ok("ENV-15: setFlySecret NOT called when no fly_app_id")
         : fail("ENV-15: setFlySecret called without fly_app_id", JSON.stringify(calls));
       const rList = await request("GET", `/v1/apps/${envAppNoFlyId}/env`, { headers: envReadHeaders });
-      (rList.body as { name: string }[]).some((row) => row.name === "SOME_VAR")
-        ? ok("ENV-15: var stored even without fly_app_id")
-        : fail("ENV-15: var not stored", JSON.stringify(rList.body));
-      await pool.query("DELETE FROM app_env_vars WHERE app_id = $1", [envAppNoFlyId]);
+      (rList.body as unknown[]).length === 0
+        ? ok("ENV-15: nothing stored without fly_app_id")
+        : fail("ENV-15: var stored", JSON.stringify(rList.body));
     }
 
     // ── ENV-16: Clerk member (not admin) → 403 on PUT (ENV-M3 killer) ────────
@@ -29155,7 +29165,7 @@ async function main(): Promise<void> {
         dsw4Full.error_code === "app_crashed"
           ? ok("DS-W4: error_code=app_crashed from in-container restart evidence")
           : fail("DS-W4: error_code should be app_crashed", String(dsw4Full.error_code));
-        dsw4Poll.failure_message === "Your app crashed on startup: boom: intentional crash"
+        dsw4Poll.failure_message?.split("\n")[0] === "Your app crashed on startup: boom: intentional crash"
           ? ok("DS-W4: failure_message has the plain app line, no repeat count")
           : fail("DS-W4: failure_message should be the plain app line", dsw4Poll.failure_message ?? "");
         JSON.stringify(dsw4Full.app_startup_logs) === JSON.stringify(["boom: intentional crash (repeated 2 times)"])

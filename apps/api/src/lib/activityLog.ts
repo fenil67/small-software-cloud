@@ -68,6 +68,7 @@ export const ActivityEventType = {
 
   ENV_SET:                  "env.set",
   ENV_UNSET:                "env.unset",
+  ENV_APPLIED:              "env.applied",
 
   EMAIL_OTP_REQUESTED:      "email.otp_requested",
   EMAIL_OTP_SIGNED_IN:      "email.otp_signed_in",

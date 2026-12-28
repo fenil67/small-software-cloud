@@ -271,6 +271,12 @@ export interface BuildLog {
   created_at: string;
 }
 
+/** An env var change that is saved but not live yet. Never carries a value. */
+export interface PendingEnvChange {
+  name: string;
+  removed: boolean;
+}
+
 export interface AppEnvVar {
   name: string;
   updated_at: string;

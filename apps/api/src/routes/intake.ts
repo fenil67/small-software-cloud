@@ -90,8 +90,10 @@ function randomSuffix(): string {
 }
 
 /**
- * Finds an app eligible for retry: same slug, not deleted/suspended, no Fly app,
- * and EVERY deployment has status='failed' (at least one must exist).
+ * Finds an app eligible for retry: same slug, not deleted/suspended, and EVERY
+ * deployment has status='failed' (at least one must exist). It may only have a Fly
+ * app when we kept it on purpose, because the app was built but did not start. Any
+ * other leftover Fly app is waiting to be destroyed, so it must not be reused.
  * This excludes apps still in progress (queued/building/deploying).
  */
 async function findReuseableApp(orgId: string, slug: string): Promise<string | null> {
@@ -101,7 +103,9 @@ async function findReuseableApp(orgId: string, slug: string): Promise<string | n
        AND slug = $2
        AND deleted_at IS NULL
        AND suspended_at IS NULL
-       AND fly_app_id IS NULL
+       AND (fly_app_id IS NULL OR EXISTS (
+         SELECT 1 FROM deployments WHERE app_id = apps.id AND failure_stage = 'app_startup'
+       ))
        AND EXISTS (
          SELECT 1 FROM deployments WHERE app_id = apps.id
        )

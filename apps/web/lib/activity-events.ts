@@ -102,6 +102,7 @@ export const EVENT_META: Record<string, EventMeta> = {
   'member.left':               { chip: 'People',    label: 'People',      sentence: e => `${actor(e)} left the workspace` },
   'env.set':                   { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} set ${String(e.metadata.name ?? 'a variable')} on ${appName(e)}` },
   'env.unset':                 { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} removed ${String(e.metadata.name ?? 'a variable')} from ${appName(e)}` },
+  'env.applied':               { chip: 'Admin',    label: 'Env var',     sentence: e => `${actor(e)} applied environment changes on ${appName(e)}` },
   'user.account_deleted':      { chip: 'People',   label: 'People',      sentence: e => `${actor(e)} deleted their account` },
   'email.otp_requested':           { chip: 'Visits',   label: 'Email code',    sentence: e => `Sign-in code requested for ${appName(e)} (${String(e.metadata.email ?? 'unknown')})` },
   'email.otp_signed_in':           { chip: 'Visits',   label: 'Email sign-in', sentence: e => `${String(e.metadata.email ?? 'someone')} signed in to ${appName(e)} via email code` },
@@ -121,7 +122,7 @@ export const CHIP_EVENT_TYPES: Record<EventChip, string[]> = {
   'People':   ['user.signed_in', 'clerk.user_created', 'clerk.user_updated', 'clerk.user_deleted', 'clerk.org_created', 'clerk.org_updated', 'clerk.org_deleted', 'clerk.membership_created', 'clerk.membership_updated', 'clerk.membership_deleted', 'member.invited', 'member.invitation_revoked', 'member.role_changed', 'member.removed', 'member.left', 'user.account_deleted', 'workspace_invite.sent', 'workspace_invite.accepted', 'workspace_invite.declined', 'workspace_invite.revoked', 'workspace_invite.expired'],
   'API keys': ['key.created', 'key.revoked', 'key.auth_failed'],
   'Watchdog': ['app.suspended', 'app.unsuspended', 'watchdog.alert'],
-  'Admin':    ['app.created', 'app.deleted', 'app.restored', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset'],
+  'Admin':    ['app.created', 'app.deleted', 'app.restored', 'admin.activity_exported', 'admin.person_erased', 'env.set', 'env.unset', 'env.applied'],
   'Workspace': ['workspace.deleted'],
 };
 

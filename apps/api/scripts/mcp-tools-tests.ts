@@ -217,16 +217,22 @@ export async function runMcpToolsTests({ pool, baseUrl, ok, fail, withCliNodePat
       check(!ro.isError && ro.text.includes("VITE_MT") && !ro.text.includes("public-mt"),
         "MT-3: read-only key sees names but no public value", ro.text);
     }
+    const pendingCount = async () =>
+      (await pool.query("SELECT 1 FROM app_env_pending WHERE app_id = $1", [appId])).rowCount;
     {
       const r = await mcp.call("env_unset", { app: appId, name: "MT_SECRET" });
       expectCall("MT-2: env_unset", r, [`DELETE /v1/apps/${appId}/env/MT_SECRET`]);
       check(r.text.includes("env_apply"), "MT-2: env_unset result mentions env_apply", r.text);
+      check((await pendingCount()) === 1, "MT-2: env_unset is pending until applied");
     }
     {
       const r = await mcp.call("env_apply", { app: appId });
       expectCall("MT-2: env_apply", r, [`POST /v1/apps/${appId}/env/apply`]);
+      check((await pendingCount()) === 0, "MT-2: env_apply clears pending");
       const none = await mcp.call("env_apply", { app: badUrlApp });
-      check(none.isError && none.text.includes("not been deployed"), "MT-2: env_apply on an undeployed app → plain message", none.text);
+      check(none.isError && none.text.includes("This app isn't running on Utir yet. Deploy it once, then set its variables."), "MT-2: env_apply on an undeployed app → plain message", none.text);
+      const unset = await mcp.call("env_unset", { app: badUrlApp, name: "ANY_VAR" });
+      check(unset.isError && unset.text.includes("This app isn't running on Utir yet. Deploy it once, then set its variables."), "MT-2: env_unset on an undeployed app → plain message", unset.text);
     }
 
     // ── MT-4: scope errors name the scope ─────────────────────────────────────
