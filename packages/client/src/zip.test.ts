@@ -15,8 +15,9 @@
  *  - All paths in the zip use forward slashes
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { zipDirectory } from "./zip";
+import { normalizeAppUrl } from "./appUrl";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -87,4 +88,49 @@ describe("zipDirectory round-trip", () => {
     const appContent = await appEntry!.buffer();
     expect(appContent.toString("utf8")).toBe("module.exports = {}");
   });
+});
+
+describe("zipDirectory without a project marker", () => {
+  let dir: string;
+  const project = (name: string) => {
+    fs.mkdirSync(path.join(dir, name), { recursive: true });
+    fs.writeFileSync(path.join(dir, name, "package.json"), "{}");
+  };
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "ssc-sub-test-")); });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it("suggests the only subfolder that is a project", async () => {
+    project("web");
+    project("node_modules");
+    project(".hidden");
+    fs.mkdirSync(path.join(dir, "notes"));
+    await expect(zipDirectory(dir)).rejects.toThrow(`No project found here. Did you mean: ssc deploy ${dir}/web`);
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      await expect(zipDirectory(".")).rejects.toThrow(/^No project found here\. Did you mean: ssc deploy \.\/web$/);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  it("quotes a name the shell would split", async () => {
+    project("my app");
+    await expect(zipDirectory(dir)).rejects.toThrow(`ssc deploy '${dir}/my app'`);
+  });
+
+  it("does not guess with two projects, or with one two levels down", async () => {
+    project("nested/web");
+    await expect(zipDirectory(dir)).rejects.toThrow(/No project marker found/);
+    project("api");
+    project("web");
+    await expect(zipDirectory(dir)).rejects.toThrow(/No project marker found/);
+  });
+});
+
+it("normalizeAppUrl never doubles https://", () => {
+  for (const v of ["ssc-a.fly.dev", "https://ssc-a.fly.dev", "https://https://ssc-a.fly.dev"]) {
+    expect(normalizeAppUrl(v)).toBe("https://ssc-a.fly.dev");
+  }
+  for (const v of [null, "", "evil.example", "https://evil.example/x.fly.dev"]) expect(normalizeAppUrl(v)).toBeNull();
 });

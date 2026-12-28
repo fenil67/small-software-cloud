@@ -37,6 +37,8 @@ interface AuthResult {
   granterId: string | null;
   /** Internal orgs.id; null if unresolved. */
   orgId: string | null;
+  /** Internal users.id of the app's owner (who created it); null if that user is gone. */
+  ownerId: string | null;
 }
 
 async function authorize(req: Request, res: Response): Promise<AuthResult | null> {
@@ -82,8 +84,8 @@ async function authorize(req: Request, res: Response): Promise<AuthResult | null
     res.status(404).json({ error: "app_not_found" });
     return null;
   }
-  const { rows: appRows } = await pool.query<{ id: string }>(
-    "SELECT id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+  const { rows: appRows } = await pool.query<{ id: string; owner_id: string | null }>(
+    "SELECT id, owner_id FROM apps WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
     [req.params.id, orgId],
   );
   if (!appRows[0]) {
@@ -97,7 +99,7 @@ async function authorize(req: Request, res: Response): Promise<AuthResult | null
     return null;
   }
 
-  return { appId: appRows[0].id, granterId, orgId };
+  return { appId: appRows[0].id, granterId, orgId, ownerId: appRows[0].owner_id };
 }
 
 // ── GET / ─────────────────────────────────────────────────────────────────────
@@ -108,7 +110,17 @@ appAccessRouter.get(
   asyncHandler(async (req: Request, res: Response) => {
     const auth = await authorize(req, res);
     if (!auth) return;
-    const { appId } = auth;
+    const { appId, granterId, ownerId } = auth;
+
+    // is_you = the caller; for an API key, the person who created the key.
+    const { rows: known } = await pool.query<{ id: string; email: string }>(
+      "SELECT id, lower(email) AS email FROM users WHERE id = $1 OR id = $2",
+      [granterId, ownerId],
+    );
+    const isUser = (id: string | null, email: string) =>
+      id !== null && known.some((k) => k.id === id && k.email === email.toLowerCase());
+    const mark = <T extends { email: string }>(row: T) =>
+      ({ ...row, is_owner: isUser(ownerId, row.email), is_you: isUser(granterId, row.email) });
 
     const { rows: users } = await pool.query<{ user_id: string; email: string; granted_at: Date }>(
       `SELECT aa.user_id, u.email, aa.created_at AS granted_at
@@ -125,7 +137,7 @@ appAccessRouter.get(
       [appId],
     );
 
-    res.json({ users, pending });
+    res.json({ users: users.map(mark), pending: pending.map(mark) });
   }),
 );
 
@@ -168,15 +180,12 @@ appAccessRouter.post(
     const appUrlValue = normalizeAppUrl(appSubdomain);
 
     // If appUrl is null (not deployed) we still queue — button is omitted in template.
-    // If appUrl would be invalid (non-https), do not queue.
+    // If appUrl would be invalid (non-https), access is granted but no email is queued.
+    // The status is not "invalid_url": MCP servers up to 0.3.5 read that as "not granted".
     const urlIsValid = appSubdomain === null || (appUrlValue !== null);
-    if (!urlIsValid) {
-      res.status(201).json({ status: "granted", email_status: "invalid_url" });
-      return;
-    }
 
-    const emailEnabled = getEmailSender() !== null;
-    let emailStatus: string = emailEnabled ? "queued" : "disabled";
+    const emailEnabled = getEmailSender() !== null && urlIsValid;
+    let emailStatus: string = !urlIsValid ? "no_valid_app_url" : emailEnabled ? "queued" : "disabled";
 
     const client = await pool.connect();
     try {

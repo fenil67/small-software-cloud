@@ -15,7 +15,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { SscClient, PlatformUpdatingError, NameTakenError } from "@ssc/client";
 import type { DeployEvent, RuntimeLogEntry } from "@ssc/client";
-import { registerAppTools, defang, untrustedBlock } from "./tools";
+import { registerAppTools, defang, splitAdvice, untrustedBlock } from "./tools";
 
 // ─── Per-process deploy rate limit ────────────────────────────────────────────
 // Guards against an agent loop that calls deploy_app in a tight retry loop and
@@ -54,7 +54,7 @@ export function checkRateLimit(): { allowed: boolean; message?: string } {
 
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "ssc", version: "0.3.5" },
+    { name: "ssc", version: "0.3.6" },
     {
       instructions:
         "Use these tools for everything on Utir. If something is not covered by a tool, tell the user to use " +
@@ -261,8 +261,11 @@ DETECT FAILURES (failure_stage="detect"):
         ];
         if (errorCode) lines.push(`error_code: ${errorCode}`);
         // failure_message can quote the app's own output, so it is untrusted too.
+        // Utir's own advice at its end is not.
+        const { message, nextStep } = splitAdvice(failureMessage ?? "unknown", appId);
+        if (nextStep) lines.push(`next_step: ${nextStep}`);
         lines.push("", ...untrustedBlock("DEPLOY OUTPUT", [
-          `failure_message: ${failureMessage ?? "unknown"}`,
+          `failure_message: ${message}`,
           ...(recentLogs.length > 0 ? ["Last log lines:", ...recentLogs.map((l) => `  ${l}`)] : []),
         ]));
         if (startupLogs && startupLogs.length > 0) {
@@ -443,6 +446,7 @@ Returns:
   - status: "queued" | "building" | "deploying" | "success" | "failed"
   - url: the live URL (only present when status is "success")
   - failure_stage, failure_message: why it failed (only present when status is "failed")
+  - next_step: Utir's own advice on how to fix it, when there is any
   - error_code: machine-readable failure code e.g. "app_crashed", "app_not_responding" (when failed)
   - app_startup_logs: last 20 app-source log lines captured during startup (when app_crashed or app_not_responding)
   - started_at, finished_at: ISO timestamps
@@ -460,9 +464,11 @@ Use this to poll a deployment still in progress, or to re-read failure details w
         const deployment = await client.getDeployment(input.deployment_id);
         const { failure_message, app_startup_logs, ...rest } = deployment;
         const lines = [JSON.stringify(rest, null, 2)];
+        const { message, nextStep } = splitAdvice(failure_message ?? "none", deployment.app_id);
+        if (nextStep) lines.push(`next_step: ${nextStep}`);
         if (failure_message || app_startup_logs?.length) {
           lines.push("", ...untrustedBlock("APP OUTPUT", [
-            `failure_message: ${failure_message ?? "none"}`,
+            `failure_message: ${message}`,
             ...(app_startup_logs?.length ? ["app_startup_logs:", ...app_startup_logs] : []),
           ]));
         }

@@ -2,6 +2,7 @@ export { SscClient, PlatformUpdatingError, NameTakenError } from "./client";
 export { InsufficientScopeError } from "./http";
 export { resolveConfig, writeConfigFile } from "./config";
 export { zipDirectory } from "./zip";
+export { normalizeAppUrl } from "./appUrl";
 export type { SscConfig } from "./config";
 export type {
   App,

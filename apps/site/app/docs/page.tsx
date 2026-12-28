@@ -62,7 +62,8 @@ ssc access  <app-id>                   # list who has access`}</code></pre>
           <h4 className="text-sm font-semibold text-fg mt-6 mb-1">Environment variables</h4>
           <pre><code>{`ssc env list  <app-id>           # list variable names (never values)
 ssc env set   <app-id> VAR_NAME  # set a value (prompted securely)
-ssc env unset <app-id> VAR_NAME  # remove a variable`}</code></pre>
+ssc env unset <app-id> VAR_NAME  # remove a variable
+ssc env apply <app-id>           # restart the app so changes take effect`}</code></pre>
 
           <h4 className="text-sm font-semibold text-fg mt-6 mb-1">Other</h4>
           <pre><code>{`ssc status  <deployment-id>  # deployment status (JSON)
@@ -91,177 +92,136 @@ ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code><
         {/* ── MCP ── */}
         <section id="mcp" className="mb-16">
           <h2>MCP server — <code>@utir/ssc-mcp</code></h2>
-
-          <h3>Installation</h3>
-          <pre><code>npm install -g @utir/ssc-mcp</code></pre>
-
-          <h3>Configuration</h3>
           <p>
-            Add the server to your AI agent&apos;s MCP config (Claude Code,
-            Cursor, etc.):
+            It runs on your computer over stdio. You need Node.js 20 or newer
+            and a Utir API key (create one in the dashboard, under API keys).
+          </p>
+
+          <h3>Setup</h3>
+          <p>
+            Add this to your AI app&apos;s MCP config and replace{" "}
+            <code>YOUR_UTIR_API_KEY</code> with your key. Keep the file private
+            and never commit it.
           </p>
           <pre><code>{`{
   "mcpServers": {
-    "ssc": {
+    "utir": {
       "command": "npx",
-      "args": ["@utir/ssc-mcp"],
+      "args": ["-y", "@utir/ssc-mcp"],
       "env": {
-        "SSC_API_KEY": "ssc_...",
+        "SSC_API_KEY": "YOUR_UTIR_API_KEY",
         "SSC_API_URL": "https://api.utir.dev"
       }
     }
   }
 }`}</code></pre>
-          <p>
-            Generate an API key from your workspace settings and paste it as{" "}
-            <code>SSC_API_KEY</code>.
-          </p>
+          <ul>
+            <li>
+              <strong>Claude Desktop:</strong> open Settings → Developer → Edit
+              Config, add it to <code>claude_desktop_config.json</code>, then
+              restart Claude Desktop.
+            </li>
+            <li>
+              <strong>Cursor:</strong> add it to <code>~/.cursor/mcp.json</code>.
+            </li>
+            <li>
+              <strong>Gemini CLI:</strong> add it to{" "}
+              <code>~/.gemini/settings.json</code>.
+            </li>
+            <li>
+              <strong>ChatGPT:</strong> not supported. ChatGPT needs a remote
+              MCP server over HTTPS, and this one is local (stdio).
+            </li>
+          </ul>
 
           <h3>Tools</h3>
-
-          <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
-            <code>deploy_app</code>
-          </h4>
-          <p>Deploy a local directory or a public GitHub repository.</p>
           <div className="overflow-x-auto">
             <table>
               <thead>
                 <tr>
-                  <th>Parameter</th>
-                  <th>Type</th>
-                  <th>Description</th>
+                  <th>Tool</th>
+                  <th>What it does</th>
+                  <th>Key scope</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><code>local_path</code></td>
-                  <td>string?</td>
-                  <td>Absolute path to the local directory to zip and deploy</td>
+                  <td><code>list_apps</code></td>
+                  <td>List apps: name, id, URL and status</td>
+                  <td>any</td>
                 </tr>
                 <tr>
-                  <td><code>github_url</code></td>
-                  <td>string?</td>
-                  <td>Public GitHub HTTPS URL (e.g. https://github.com/owner/repo)</td>
+                  <td><code>deploy_app</code></td>
+                  <td>Deploy a local directory or public GitHub URL and wait for the result</td>
+                  <td><code>deploy</code></td>
                 </tr>
                 <tr>
-                  <td><code>app_id</code></td>
-                  <td>string?</td>
-                  <td>Existing app ID for redeployment — omitting it creates a new app</td>
+                  <td><code>get_deployment_status</code></td>
+                  <td>Show the status of a deployment, and why it failed</td>
+                  <td>any</td>
                 </tr>
                 <tr>
-                  <td><code>app_name</code></td>
-                  <td>string?</td>
-                  <td>Human-readable name for a new app</td>
+                  <td><code>get_runtime_logs</code></td>
+                  <td>Show recent log lines from a running app</td>
+                  <td>any</td>
+                </tr>
+                <tr>
+                  <td><code>share_app</code></td>
+                  <td>Give one person access by email (the agent must confirm the email with you first)</td>
+                  <td><code>manage</code></td>
+                </tr>
+                <tr>
+                  <td><code>unshare_app</code></td>
+                  <td>Remove one person&apos;s access by email</td>
+                  <td><code>manage</code></td>
+                </tr>
+                <tr>
+                  <td><code>list_access</code></td>
+                  <td>List who an app is shared with</td>
+                  <td><code>manage</code></td>
+                </tr>
+                <tr>
+                  <td><code>env_list</code></td>
+                  <td>List environment variable names, never secret values</td>
+                  <td>any</td>
+                </tr>
+                <tr>
+                  <td><code>env_unset</code></td>
+                  <td>Remove an environment variable</td>
+                  <td><code>manage</code></td>
+                </tr>
+                <tr>
+                  <td><code>env_apply</code></td>
+                  <td>Restart the app so variable changes take effect</td>
+                  <td><code>manage</code></td>
+                </tr>
+                <tr>
+                  <td><code>delete_app</code></td>
+                  <td>Delete an app (needs its exact name). Its data is kept for 7 days; contact support to restore it</td>
+                  <td><code>manage</code></td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p>
-            One of <code>local_path</code> or <code>github_url</code> is
-            required. <strong>Always save the returned <code>app_id</code> and
-            pass it on every subsequent deploy</strong> — omitting it creates a
-            duplicate app.
-          </p>
           <p>
             Files never uploaded: <code>.env</code>, <code>.env.*</code>,{" "}
             <code>*.key</code>, <code>*.pem</code>, <code>node_modules/</code>,{" "}
             <code>.git/</code>.
           </p>
 
-          <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
-            <code>delete_app</code>
-          </h4>
-          <p>Deletes an app; requires confirming the app name. It goes offline right away, and its data is kept for 7 days.</p>
-          <div className="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Parameter</th>
-                  <th>Type</th>
-                  <th>Description</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>app_id</code></td>
-                  <td>string</td>
-                  <td>The ID of the app to delete</td>
-                </tr>
-                <tr>
-                  <td><code>confirm_name</code></td>
-                  <td>string</td>
-                  <td>The app&apos;s exact current name — must match exactly or the deletion is refused</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
-            <code>get_deployment_status</code>
-          </h4>
-          <p>Poll a deployment by ID.</p>
-          <div className="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Parameter</th>
-                  <th>Type</th>
-                  <th>Description</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>deployment_id</code></td>
-                  <td>string</td>
-                  <td>Deployment ID returned by <code>deploy_app</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <h4 className="text-sm font-semibold text-fg mt-6 mb-1">
-            <code>get_runtime_logs</code>
-          </h4>
-          <p>Fetch recent runtime log lines for an app.</p>
-          <div className="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Parameter</th>
-                  <th>Type</th>
-                  <th>Default</th>
-                  <th>Description</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>app_id</code></td>
-                  <td>string</td>
-                  <td>—</td>
-                  <td>App ID</td>
-                </tr>
-                <tr>
-                  <td><code>lines</code></td>
-                  <td>number?</td>
-                  <td>100</td>
-                  <td>Number of lines to fetch (1–1000)</td>
-                </tr>
-                <tr>
-                  <td><code>include_platform</code></td>
-                  <td>boolean?</td>
-                  <td>false</td>
-                  <td>Include Fly platform messages alongside app output</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <h3>Setting environment variables</h3>
           <p>
-            Log lines are wrapped between{" "}
-            <code>
-              === BEGIN/END UNTRUSTED APP LOG OUTPUT ===
-            </code>{" "}
-            delimiters to prevent prompt injection from app-controlled log
-            content.
+            There is no tool for setting a value, on purpose: anything you type
+            into an AI chat is sent to the AI provider. Never paste a secret
+            into the chat. Set it in your own terminal instead, where{" "}
+            <code>APP</code> is the app id from <code>list_apps</code>:
+          </p>
+          <pre><code>{`npx @utir/ssc login              # once, to save your API key
+npx @utir/ssc env set APP NAME   # asks for the value in a hidden prompt
+npx @utir/ssc env apply APP      # restarts the app with the new value`}</code></pre>
+          <p>
+            Or use the app&apos;s page in the{" "}
+            <a href="https://app.utir.dev">dashboard</a>.
           </p>
         </section>
 
@@ -282,7 +242,9 @@ ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code><
           <ul>
             <li>
               <strong>3 apps per workspace.</strong> Apps whose every deployment
-              has failed do not count toward this limit — you can retry freely.
+              has failed do not count toward this limit, so you can retry freely.
+              One exception: an app that was built but crashed on startup does
+              count until you deploy it successfully or delete it.
             </li>
             <li>
               <strong>30 deploys per day</strong> (rolling 24-hour window) per

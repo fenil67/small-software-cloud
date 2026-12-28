@@ -244,8 +244,13 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
     check(reuse.status === "success" && reuse.appId !== id && reused.slug === "st-app" && reused.fly_app_id !== fly, "the name can be reused, with a new Fly app", reused);
 
     // Restore
+    const goneId = (await pool.query("INSERT INTO apps (org_id, name, slug, source_type, fly_app_id, deleted_at) VALUES ($1,'st-gone','st-gone','zip','ssc-st-gone',now()) RETURNING id", [orgId])).rows[0].id as string;
+    await post("/test/set-fly-app-missing", { flyAppId: "ssc-st-gone", missing: true });
     const list = restore();
     check(list.code === 0 && list.out.includes(id), "restore script without arguments lists the app", list.out);
+    check(!list.out.includes(goneId) && /\d+ more not restorable: their Fly app no longer exists/.test(list.out), "restore list hides an app whose Fly app is gone", list.out);
+    await post("/test/set-fly-app-missing", { flyAppId: "ssc-st-gone", missing: false });
+    await pool.query("DELETE FROM apps WHERE id=$1", [goneId]);
     const taken = restore("--app", id, "--apply");
     check(taken.code === 1 && taken.out.includes("is used by live app") && (await appRow(id)).deleted_at !== null, "restore refuses while a live app has the name", taken.out);
     await request("DELETE", `/v1/apps/${reuse.appId}`, { headers });

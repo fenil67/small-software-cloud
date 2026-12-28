@@ -262,7 +262,7 @@ export class SscClient {
 
   // ─── Sharing ───────────────────────────────────────────────────────────────
 
-  /** Grant access to an app by email. Check email_status: "invalid_url" means nothing was granted. */
+  /** Grant access to an app by email. email_status says whether an invitation email goes out. */
   async shareApp(appId: string, email: string): Promise<ShareResult> {
     const ax = makeAxios(this.config);
     try {

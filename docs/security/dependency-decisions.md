@@ -54,6 +54,25 @@ A `pnpm.overrides` on minimatch to `>=11.0.1` would force a major version jump (
 
 ---
 
+## Audit of 2026-12-28
+
+`pnpm audit` showed 1 high and 1 moderate finding; `npm audit` in `apps/api` showed none.
+
+| | parse5 | semver |
+|---|---|---|
+| Installed | 7.3.0 | 7.8.5 |
+| Advisory | GHSA-wp8c-jm64-5g84 | GHSA-rfgr-cjwv-66j6 |
+| Severity | High | Moderate |
+| Fixed in | 8.1.1 (major) | 7.8.6 (patch) |
+| Used through | `jsdom@26.1.0`, tests only | `next > sharp`, eslint |
+| In production | No | Yes (web) |
+| Decision | Accept for now | Fixed: pnpm override `semver@^7` → `^7.8.6` |
+
+**parse5:** only our own test pages are parsed with it, never outside input. The fix needs jsdom 31 (a major
+upgrade, `parse5 ^8.1.1`), so do that as its own task.
+
+---
+
 ## Revisit trigger
 
 > Upgrade `archiver` to v8 as its own task.

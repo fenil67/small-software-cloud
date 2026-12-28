@@ -9483,9 +9483,9 @@ async function main(): Promise<void> {
       await agReset();
       const { appId: ag5AppId } = await makeDeployedApp("ag5-fly", "ag5-app");
 
-      // CPU above threshold → one cpu_high alert
+      // Fly counts CPU in centiseconds: 95 per second = 0.95 cores, above the 0.8 threshold
       await request("POST", "/test/set-prometheus-data", {
-        body: { cpu: [{ app: "ag5-fly", value: 2.5 }], egress: [] },
+        body: { cpu: [{ app: "ag5-fly", value: 95 }], egress: [] },
       });
       await request("POST", "/test/run-metrics-round");
 
@@ -9496,7 +9496,7 @@ async function main(): Promise<void> {
       cpu1.rows.length === 1
         ? ok("AG5: CPU above threshold → 1 cpu_high alert")
         : fail("AG5: expected 1 cpu_high alert", String(cpu1.rows.length));
-      typeof cpu1.rows[0]?.detail?.value === "number" && (cpu1.rows[0].detail.value as number) > 0
+      cpu1.rows[0]?.detail?.value === 0.95
         ? ok("AG5: cpu_high alert detail contains measured value")
         : fail("AG5: cpu_high detail should contain value", JSON.stringify(cpu1.rows[0]?.detail));
 
@@ -9510,14 +9510,15 @@ async function main(): Promise<void> {
         ? ok("AG5: second cpu round within 6 h → no duplicate alert")
         : fail("AG5: second round should be deduped", cpu2.rows[0].n);
 
-      // Values below threshold → no alert
+      // Below threshold → no alert. 19.8 is a real sample from a 1-CPU machine: it was
+      // reported as 19.8 cores, but it is 0.198.
       await request("POST", "/test/set-prometheus-data", {
         body: { cpu: [{ app: "ag5-fly", value: 0.1 }], egress: [{ app: "ag5-fly", value: 100 }] },
       });
       // Clear existing cpu_high alert so we can test from scratch; use different app
       const { appId: ag5bAppId } = await makeDeployedApp("ag5b-fly", "ag5b-app");
       await request("POST", "/test/set-prometheus-data", {
-        body: { cpu: [{ app: "ag5b-fly", value: 0.1 }], egress: [{ app: "ag5b-fly", value: 100 }] },
+        body: { cpu: [{ app: "ag5b-fly", value: 19.8 }], egress: [{ app: "ag5b-fly", value: 100 }] },
       });
       await request("POST", "/test/run-metrics-round");
       const noAlert = await pool.query<{ n: string }>(
@@ -9525,7 +9526,7 @@ async function main(): Promise<void> {
         [ag5bAppId],
       );
       parseInt(noAlert.rows[0].n) === 0
-        ? ok("AG5: values below threshold → no alert")
+        ? ok("AG5: 19.8 centiseconds/s = 0.198 cores → no alert")
         : fail("AG5: below-threshold values should not produce alert", noAlert.rows[0].n);
 
       // ssc-proxy-image and unknown apps are ignored
@@ -10178,13 +10179,26 @@ async function main(): Promise<void> {
         : fail("AG-CL-1: single exit must not trigger alert", rows[0].n);
     }
 
+    // AG-CL-1b: Fly logs "restart count" next to the exit → still one crash, no alert
+    {
+      await insertExitLine(clAppId, "50 seconds", "restart count is 1/10");
+      await request("POST", "/test/run-crash-loop-round");
+      const { rows } = await pool.query(
+        "SELECT COUNT(*) AS n FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
+        [clAppId],
+      );
+      rows[0].n === "0"
+        ? ok("AG-CL-1b: one exit + its restart line → no crash_loop alert")
+        : fail("AG-CL-1b: one crash must not alert", rows[0].n);
+    }
+
     // AG-CL-2: two exits within 10 min → crash_loop alert fired
     {
       await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
       await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
       await insertAppLine(clAppId, "5 minutes", "Error: sh: next: not found");
       await insertExitLine(clAppId, "4 minutes", "app container exited with code 127");
-      await insertExitLine(clAppId, "2 minutes", "restart count is 1/10");
+      await insertExitLine(clAppId, "2 minutes", "app container exited with code 127");
       await request("POST", "/test/run-crash-loop-round");
       const { rows } = await pool.query<{ n: string; detail: Record<string, unknown> }>(
         "SELECT COUNT(*) AS n, (SELECT detail FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop' LIMIT 1) AS detail FROM watchdog_alerts WHERE app_id = $1 AND kind = 'crash_loop'",
@@ -10221,7 +10235,7 @@ async function main(): Promise<void> {
       await pool.query("DELETE FROM watchdog_alerts WHERE app_id = $1", [clAppId]);
       await pool.query("DELETE FROM app_runtime_logs WHERE app_id = $1", [clAppId]);
       await insertExitLine(clAppId, "3 minutes", "app container exited with code 127");
-      await insertExitLine(clAppId, "1 minute", "restart count is 2/10");
+      await insertExitLine(clAppId, "1 minute", "app container exited with code 127");
       await request("POST", "/test/run-crash-loop-round");
       await request("POST", "/test/run-crash-loop-round");
       const { rows } = await pool.query(
@@ -10241,6 +10255,13 @@ async function main(): Promise<void> {
       classifySource(null, exitMsg) === "platform"
         ? ok("AG-CL-5: 'app container exited with code N' classified as platform")
         : fail("AG-CL-5: exit message must be classified as platform");
+      const storage = ["INFO Resized /mnt/drives/vde to 1073741824 bytes", "/dev/vde: clean, 11/65536 files, 8859/262144 blocks", "/dev/vde: recovering journal"];
+      storage.every((l) => classifySource(null, l) === "platform")
+        ? ok("AG-CL-5: Fly's disk check and resize lines are platform lines")
+        : fail("AG-CL-5: storage lines must be platform", storage.filter((l) => classifySource(null, l) !== "platform").join(" | "));
+      ["INFO Resized image to 200px", "/dev/vde: my own message", "cannot open /dev/vde: clean it"].every((l) => classifySource(null, l) === "app")
+        ? ok("AG-CL-5: similar lines from an app stay app lines")
+        : fail("AG-CL-5: app line hidden as platform");
       classifySource(null, restartMsg) === "platform"
         ? ok("AG-CL-5: 'restart count is N/N' classified as platform")
         : fail("AG-CL-5: restart-count message must be classified as platform");
@@ -10449,11 +10470,15 @@ async function main(): Promise<void> {
     {
       await ahResetFly();
       const { id, name } = await makeAhApp("fly-ah1-app");
+      await pool.query("UPDATE apps SET subdomain='https://https://ssc-ah1.fly.dev' WHERE id=$1", [id]);
 
       const r = await runCli("destroy", id, "--confirm", name);
       r.code === 0
         ? ok("AH1: destroy --confirm <exact name> → exit 0")
         : fail("AH1: destroy should exit 0", `code=${r.code} ${r.stderr}`);
+      r.stdout.includes(`About to delete ${name} (https://ssc-ah1.fly.dev).`)
+        ? ok("AH1: the app URL is printed with https:// once")
+        : fail("AH1: wrong URL in the delete notice", r.stdout.trim());
       r.stdout.includes(`Deleted ${name}.`)
         ? ok(`AH1: stdout contains "Deleted ${name}."`)
         : fail("AH1: missing 'Deleted' message", r.stdout.trim());
@@ -12584,8 +12609,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.5"
-        ? ok("AK2b: CLI pack version is 0.3.5")
+      pack.version === "0.3.6"
+        ? ok("AK2b: CLI pack version is 0.3.6")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -12679,8 +12704,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.5"
-        ? ok("AK4b: MCP pack version is 0.3.5")
+      pack.version === "0.3.6"
+        ? ok("AK4b: MCP pack version is 0.3.6")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -16973,15 +16998,21 @@ async function main(): Promise<void> {
       const r = await request("POST", `/v1/apps/${badUrlAppId}/access`,
         { body: { email: "em-badurl@example.com" },
           headers: { "x-test-clerk-user-id": "clerk_em_user1", "x-test-clerk-org-id": "clerk_em_org1", "x-test-clerk-org-role": "org:admin" } });
-      (r.body as Record<string,unknown>).email_status === "invalid_url"
-        ? ok("EM-M9a: invalid_url returned for non-.fly.dev subdomain (kill: M7)")
-        : fail("EM-M9a: expected invalid_url", String((r.body as Record<string,unknown>).email_status));
+      r.status === 201 && (r.body as Record<string,unknown>).email_status === "no_valid_app_url"
+        ? ok("EM-M9a: no_valid_app_url returned for non-.fly.dev subdomain (kill: M7)")
+        : fail("EM-M9a: expected no_valid_app_url", String((r.body as Record<string,unknown>).email_status));
       const { rows: badUrlRows } = await pool.query(
         "SELECT COUNT(*) AS cnt FROM email_outbox WHERE lower(to_email)='em-badurl@example.com'",
       );
       parseInt(badUrlRows[0].cnt, 10) === 0
         ? ok("EM-M9b: no outbox row for invalid URL (kill: M7 - invalid URL still queued)")
         : fail("EM-M9b: unexpected outbox row for invalid URL", badUrlRows[0].cnt);
+      const { rows: badUrlGrant } = await pool.query(
+        "SELECT 1 FROM pending_access WHERE app_id=$1 AND email='em-badurl@example.com'", [badUrlAppId],
+      );
+      badUrlGrant.length === 1
+        ? ok("EM-M9c: the access itself is saved, as the answer says")
+        : fail("EM-M9c: answer says granted but nothing was saved");
       await pool.query("DELETE FROM apps WHERE id=$1", [badUrlAppId]);
     }
 
@@ -23989,6 +24020,23 @@ async function main(): Promise<void> {
         : fail("RL-12: NDJSON not accepted", JSON.stringify(b12));
 
       await request("POST", "/test/reset-ingest-state");
+    }
+
+    // ── RL-ID: malformed ids → 404, not a database error ─────────────────────
+    {
+      const paths = ["not-a-uuid", "not-a-uuid/runtime-logs", "not-a-uuid/runtime-logs/stream", "not-a-uuid/deployments",
+        "not-a-uuid/deployments/x/logs", "00000000-0000-0000-0000-000000000000/deployments/x/logs"];
+      const bad: string[] = [];
+      for (const p of paths) {
+        const r = await request("GET", `/v1/apps/${p}`, { headers: rlHeadersA });
+        const want = p.startsWith("not") ? "app_not_found" : "deployment_not_found";
+        if (r.status !== 404 || (r.body as { error?: string }).error !== want) bad.push(`${p} → ${r.status} ${JSON.stringify(r.body)}`);
+      }
+      const del = await request("DELETE", "/v1/apps/not-a-uuid", { headers: rlHeadersA });
+      if (del.status !== 404) bad.push(`DELETE → ${del.status}`);
+      bad.length === 0
+        ? ok("RL-ID: malformed app or deployment id → 404 on every app route")
+        : fail("RL-ID: malformed id", bad.join(" | "));
     }
 
     // ── RL-13: unknown fly app → dropped ─────────────────────────────────────

@@ -149,6 +149,7 @@ function AccessRow({
 type NoticeState =
   | { kind: "emailed"; email: string }
   | { kind: "open"; url: string }
+  | { kind: "no_link" }
   | null;
 
 function noticeFromStatus(
@@ -165,6 +166,7 @@ function noticeFromStatus(
   ) {
     return appUrl ? { kind: "open", url: appUrl } : null;
   }
+  if (status === "no_valid_app_url") return { kind: "no_link" };
   return null;
 }
 
@@ -236,6 +238,11 @@ function GrantAccessForm({ appId, appUrl }: { appId: string; appUrl?: string | n
         {notice?.kind === "emailed" && (
           <p style={{ margin: 0, fontSize: "12px", color: "var(--fg-2)" }}>
             We emailed {notice.email} a link.
+          </p>
+        )}
+        {notice?.kind === "no_link" && (
+          <p style={{ margin: 0, fontSize: "12px", color: "var(--fg-2)" }}>
+            They have access, but we sent no email because the app has no working link. Deploy it again.
           </p>
         )}
         {notice?.kind === "open" && (

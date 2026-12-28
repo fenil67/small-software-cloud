@@ -79,17 +79,23 @@ export interface AccessUser {
   user_id: string;
   email: string;
   granted_at: string;
+  /** The person who created the app. */
+  is_owner?: boolean;
+  /** The caller; for an API key, the person who created the key. */
+  is_you?: boolean;
 }
 
 export interface ShareResult {
   status: "granted" | "pending";
-  /** "queued" | "disabled" | "already_has_access" | "rate_limited_*" | "invalid_url" (nothing granted) */
+  /** "queued" | "disabled" | "already_has_access" | "rate_limited_*" | "no_valid_app_url" */
   email_status?: string;
 }
 
 export interface PendingGrant {
   email: string;
   granted_at: string;
+  is_owner?: boolean;
+  is_you?: boolean;
 }
 
 export interface AccessList {

@@ -1,5 +1,5 @@
 import readline from "readline";
-import { SscClient } from "@ssc/client";
+import { SscClient, normalizeAppUrl } from "@ssc/client";
 
 export async function destroy(appId: string, flags: { confirm?: string }): Promise<void> {
   const client = new SscClient();
@@ -12,7 +12,7 @@ export async function destroy(appId: string, flags: { confirm?: string }): Promi
     process.exit(1);
   }
 
-  const appUrl = app.subdomain ? `https://${app.subdomain.replace(/^https?:\/\//, "")}` : "no URL";
+  const appUrl = normalizeAppUrl(app.subdomain) ?? "no URL";
   console.log(
     `About to delete ${app.name} (${appUrl}). It goes offline right away and everyone loses access.\n` +
       "Its data is kept for 7 days. To restore it in that time, contact support.",

@@ -114,6 +114,16 @@ function hasProjectMarker(dir: string): boolean {
   return PROJECT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
 }
 
+/** The one direct subfolder that is a project, or null when there is none or more than one. */
+function onlyProjectSubfolder(dir: string): string | null {
+  const ig = loadIgnoreRules(dir);
+  const found = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !ig.ignores(`${e.name}/`))
+    .filter((e) => hasProjectMarker(path.join(dir, e.name)));
+  return found.length === 1 ? found[0].name : null;
+}
+
 // ─── Main export ──────────────────────────────────────────────────────────────
 
 export async function zipDirectory(dir: string): Promise<Buffer> {
@@ -138,6 +148,13 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
 
   // Safety: require a project marker
   if (!hasProjectMarker(resolvedDir)) {
+    const sub = onlyProjectSubfolder(resolvedDir);
+    if (sub) {
+      const target = path.isAbsolute(dir) ? path.join(dir, sub) : `./${path.join(dir, sub)}`;
+      // Quoted for the shell when the name has a space or other special character.
+      const arg = /^[\w./-]+$/.test(target) ? target : `'${target.replace(/'/g, "'\\''")}'`;
+      throw new Error(`No project found here. Did you mean: ssc deploy ${arg}`);
+    }
     throw new Error(
       `No project marker found in ${resolvedDir}. ` +
         "Expected one of: " +

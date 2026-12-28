@@ -142,13 +142,20 @@ function cachedQuery(key: string, fn: () => Promise<MetricSample[]>): Promise<Me
   });
 }
 
+/**
+ * fly_instance_cpu counts CPU time in centiseconds, not seconds: one fully used
+ * core adds 100 per second. Source: https://fly.io/docs/monitoring/metrics/
+ */
+const CPU_TICKS_PER_SECOND = 100;
+
 /** Returns per-app CPU rate (cores) over the last 30 minutes. */
 export function queryCpuMetrics(): Promise<MetricSample[]> {
-  return cachedQuery("cpu", () =>
-    queryPrometheus(
+  return cachedQuery("cpu", async () => {
+    const samples = await queryPrometheus(
       `sum by (app) (rate(fly_instance_cpu{mode=~"user|system"}[30m]))`,
-    ),
-  );
+    );
+    return samples.map((s) => ({ ...s, value: s.value / CPU_TICKS_PER_SECOND }));
+  });
 }
 
 /** Returns per-app egress bytes/sec rate over the last 30 minutes. */

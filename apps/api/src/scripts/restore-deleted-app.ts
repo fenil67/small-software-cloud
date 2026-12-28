@@ -57,15 +57,26 @@ function describe(r: Row): string {
 }
 
 async function main(): Promise<void> {
+  if (!process.env.FLY_API_TOKEN) throw new Error("FLY_API_TOKEN not set");
   if (APP_IDX === -1) {
-    const rows = await findRestorable();
-    console.log(`${rows.length} app(s) can be restored:`);
-    for (const r of rows) console.log(`  ${describe(r)}`);
+    // Apps deleted before the 7-day keep existed lost their Fly app right away.
+    const ok: string[] = [];
+    let gone = 0;
+    for (const r of await findRestorable()) {
+      try {
+        if (await checkFlyAppExists(r.fly_app_id)) ok.push(describe(r));
+        else gone++;
+      } catch {
+        ok.push(`${describe(r)}  (could not check it on Fly)`);
+      }
+    }
+    console.log(`${ok.length} app(s) can be restored:`);
+    for (const line of ok) console.log(`  ${line}`);
+    if (gone > 0) console.log(`\n${gone} more not restorable: their Fly app no longer exists.`);
     console.log("\nRun again with --app <id> to check one.");
     return;
   }
   if (!APP_ID || !/^[0-9a-f-]{36}$/i.test(APP_ID)) throw new Error("--app needs an app id");
-  if (!process.env.FLY_API_TOKEN) throw new Error("FLY_API_TOKEN not set");
 
   console.log(APPLY ? "Mode: APPLY" : "Mode: DRY RUN (no changes)");
   const [app] = await findRestorable(APP_ID);
