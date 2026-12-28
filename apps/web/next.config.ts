@@ -22,6 +22,7 @@ const cspHeaderName = resolveCspHeaderName(process.env.CSP_MODE);
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  transpilePackages: ["@ssc/analytics"],
   async headers() {
     return [{
       source: "/(.*)",
@@ -30,7 +31,7 @@ const nextConfig: NextConfig = {
         { key: "X-Content-Type-Options", value: "nosniff" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
         { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
-        { key: cspHeaderName, value: buildCsp(clerkInfo) },
+        { key: cspHeaderName, value: buildCsp(clerkInfo, Boolean(process.env.NEXT_PUBLIC_POSTHOG_KEY)) },
       ],
     }];
   },

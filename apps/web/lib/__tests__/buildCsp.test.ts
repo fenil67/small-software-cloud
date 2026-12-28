@@ -107,3 +107,17 @@ describe("buildCsp with null (key absent)", () => {
     expect(parseDirective(csp, "script-src")).toContain("https://*.clerk.accounts.dev");
   });
 });
+
+// ── PostHog ───────────────────────────────────────────────────────────────────
+
+describe("buildCsp and PostHog", () => {
+  it("with a key adds exactly one host, to connect-src only", () => {
+    const [without, withKey] = [buildCsp(liveInfo, false), buildCsp(liveInfo, true)];
+    expect(parseDirective(withKey, "connect-src")).toBe(`${parseDirective(without, "connect-src")} https://us.i.posthog.com`);
+    expect(withKey.replace(" https://us.i.posthog.com", "")).toBe(without);
+  });
+
+  it("without a key does not mention PostHog", () => {
+    expect(buildCsp(liveInfo)).not.toContain("posthog");
+  });
+});

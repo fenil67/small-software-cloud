@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
+import { SignUpLink } from "@/components/CookieConsent";
 
 export const metadata: Metadata = {
   title: "Utir — Live private web apps in one command",
@@ -76,12 +77,12 @@ export default function LandingPage() {
             invited people can access it.
           </p>
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
-            <a
+            <SignUpLink
               href={`${APP_URL}/sign-up`}
               className="px-6 py-3 rounded-lg bg-accent text-accent-fg font-medium text-base hover:opacity-90 transition-opacity"
             >
               Get started
-            </a>
+            </SignUpLink>
             <Link
               href="/docs"
               className="px-6 py-3 rounded-lg border border-line text-fg text-base hover:border-fg-3 transition-colors"
@@ -210,12 +211,12 @@ export default function LandingPage() {
             <p className="text-fg-2 mb-8 max-w-sm mx-auto text-sm">
               Create a workspace and deploy your first app in minutes.
             </p>
-            <a
+            <SignUpLink
               href={`${APP_URL}/sign-up`}
               className="inline-block px-8 py-3 rounded-lg bg-accent text-accent-fg font-medium hover:opacity-90 transition-opacity"
             >
               Get started — it&apos;s free
-            </a>
+            </SignUpLink>
           </div>
         </section>
       </main>

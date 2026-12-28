@@ -117,6 +117,20 @@ jobs:
       - name: Test (web)
         run: pnpm --filter web exec vitest run
 
+      - name: Typecheck and test (packages/analytics, packages/client)
+        run: |
+          pnpm --filter @ssc/analytics typecheck
+          pnpm --filter @ssc/analytics test
+          pnpm --filter @ssc/client typecheck
+          pnpm --filter @ssc/client test
+
+      - name: Typecheck, lint, test and build (site)
+        run: |
+          pnpm --filter site typecheck
+          pnpm --filter site lint
+          pnpm --filter site test
+          pnpm --filter site build
+
       - name: Build (web)
         run: pnpm --filter web build
         env:

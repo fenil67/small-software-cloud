@@ -1217,6 +1217,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
   // True when redeploying an existing Fly app — issueProxyTokenForRedeploy sets pending_token_hash
   // and promoteOrClearPendingByImage needs to run.  False for first deploys and recreates.
   let _isRedeploy = false;
+  let detectedType: string | null = null; // for the activity log; null until detection ran
 
   // Collect log events for build log persistence.
   const _buildLogLines: string[] = [];
@@ -1274,7 +1275,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       appId,
       targetId: deploymentId,
       ip: null,
-      metadata: { stage: err.stage, deployment_id: deploymentId },
+      metadata: { stage: err.stage, deployment_id: deploymentId, app_type: detectedType, error_code: err.errorCode ?? err.stage },
     });
     eventBus.emit(deploymentId, { type: "error", stage: err.stage, message: userMessage });
     eventBus.emit(deploymentId, { type: "status", status: "failed" });
@@ -1342,6 +1343,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     let appType: Awaited<ReturnType<typeof detectAppType>>;
     try {
       appType = await detectAppType(workDir);
+      detectedType = appType.kind;
       log(deploymentId, `Detected: ${appType.kind}`);
     } catch (err) {
       throw new DeployError(
@@ -1647,7 +1649,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       appId,
       targetId: deploymentId,
       ip: null,
-      metadata: { deployment_id: deploymentId },
+      metadata: { deployment_id: deploymentId, app_type: detectedType },
     });
     eventBus.emit(deploymentId, { type: "url", url: appUrl });
     eventBus.emit(deploymentId, { type: "status", status: "success" });

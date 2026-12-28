@@ -194,7 +194,7 @@ webhookRouter.post("/clerk", async (req: Request, res: Response): Promise<void> 
         eventType: ActivityEventType.CLERK_ORG_CREATED,
         actorType: "clerk",
         requestId: svixId,
-        metadata: { clerk_org_id: orgId ?? "" },
+        metadata: { clerk_org_id: orgId ?? "", clerk_user_id: (event.data.created_by as string | undefined) ?? "" },
       });
     } else if (event.type === "organization.updated") {
       const orgId = event.data.id as string | undefined;

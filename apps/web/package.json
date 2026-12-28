@@ -13,6 +13,7 @@
   "dependencies": {
     "@clerk/nextjs": "^7.9.7",
     "@sentry/nextjs": "^11.27.0",
+    "@ssc/analytics": "workspace:*",
     "next": "16.4.5",
     "react": "19.2.8",
     "react-dom": "19.2.8"

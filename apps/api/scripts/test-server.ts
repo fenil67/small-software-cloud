@@ -46,6 +46,9 @@ process.env.SSC_VERIFY_BASE_URL = `http://localhost:${_testPort}`;
 process.env.SSC_APP_HEALTH_BASE_URL = `http://localhost:${_testPort}`;
 // Keep verification fast in tests (1 s timeout, 100 ms poll)
 process.env.SSC_VERIFY_TIMEOUT_MS = "1000";
+// Fake PostHog; analytics stays off until a test sets a key (POST /test/set-posthog)
+process.env.POSTHOG_TEST_HOST = `http://localhost:${_testPort}/fake-posthog`;
+delete process.env.POSTHOG_KEY;
 // Fake Discord webhook — SSC_TEST=1 allows http://localhost; alerts.ts uses this URL.
 process.env.ALERT_DISCORD_WEBHOOK_URL = `http://localhost:${_testPort}/test-discord-webhook`;
 // Fake Fly Prometheus — flyMetrics.ts honours FLY_METRICS_BASE for loopback hosts.
@@ -1554,6 +1557,30 @@ app.post("/test/trigger-shutdown", (req, res) => {
     res.status(500).json({ error: String(err) });
   });
 });
+
+// ── Fake PostHog ──────────────────────────────────────────────────────────────
+// POST /test/set-posthog { key?: string, mode?: "ok" | "error" | "hang" } also clears the calls
+const { flushAnalytics } = require("../src/lib/analytics") as typeof import("../src/lib/analytics");
+let _posthogMode = "ok";
+let _posthogCalls: Array<{ headers: unknown; body: unknown }> = [];
+app.post("/fake-posthog/i/v1/analytics/events", (req, res) => {
+  _posthogCalls.push({ headers: req.headers, body: req.body });
+  if (_posthogMode === "hang") return; // never answers
+  res.status(_posthogMode === "error" ? 500 : 200).json({});
+});
+app.post("/test/set-posthog", (req, res) => {
+  const { key, mode } = req.body as { key?: string; mode?: string };
+  if (key) process.env.POSTHOG_KEY = key;
+  else delete process.env.POSTHOG_KEY;
+  _posthogMode = mode ?? "ok";
+  _posthogCalls = [];
+  res.json({ ok: true });
+});
+app.post("/test/flush-analytics", async (_req, res) => {
+  await flushAnalytics();
+  res.json({ ok: true });
+});
+app.get("/test/posthog-calls", (_req, res) => { res.json({ calls: _posthogCalls }); });
 
 // POST /test/prune-stale-deploys
 // Calls pruneFinishedDeploys() synchronously and returns the count pruned.
