@@ -33,6 +33,7 @@ import fs from "fs";
 import os from "os";
 import FormData from "form-data";
 import yazl from "yazl";
+import { runMcpToolsTests } from "./mcp-tools-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -12581,8 +12582,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.4"
-        ? ok("AK2b: CLI pack version is 0.3.4")
+      pack.version === "0.3.5"
+        ? ok("AK2b: CLI pack version is 0.3.5")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -12676,8 +12677,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.4"
-        ? ok("AK4b: MCP pack version is 0.3.4")
+      pack.version === "0.3.5"
+        ? ok("AK4b: MCP pack version is 0.3.5")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -13366,6 +13367,11 @@ async function main(): Promise<void> {
     // Reset test overrides
     await request("POST", "/test/set-stream-poll-ms", { body: { ms: null } });
   }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  section("MT: MCP tools — list, endpoints, scopes, validation, untrusted output");
+  // ════════════════════════════════════════════════════════════════════════════
+  await runMcpToolsTests({ pool, baseUrl: BASE_URL, ok, fail, withCliNodePath });
 
   // ════════════════════════════════════════════════════════════════════════════
   section("AL: Dashboard endpoints — apps status fields + deployments list + delete security");
