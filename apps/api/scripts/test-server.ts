@@ -431,6 +431,7 @@ let _mockAppContainerSecrets: Array<{ env_var: string; name: string }> = [];
 // In SSC_TEST=1, watchAppStartup uses _nextTestStartupResult mock and never calls getMachineEvents,
 // but the stub is wired up for unit-level tests that exercise production logic paths.
 let _mockMachineEvents: Array<{ id: string; type: string; status: string; timestamp: number }> = [];
+let _machineEventsFail = false;
 
 // App health stub — controlled by /test/set-app-health-mode.
 // When _disableTestStartupMock is true, watchAppStartup hits SSC_APP_HEALTH_BASE_URL
@@ -439,6 +440,7 @@ let _appHealthMode: "up" | "down" = "up";
 
 flyModule.getMachineEvents = async (appName: string, machineId: string) => {
   _flyCallLog.push({ fn: "getMachineEvents", arg: appName, body: { machineId } });
+  if (_machineEventsFail) throw new Error("getMachineEvents failed (test mode)");
   return [..._mockMachineEvents];
 };
 
@@ -758,12 +760,12 @@ exit 0
 // with the given code.  Used by AJ2 to test extractBuildFailureLine in the real
 // deploy path.  Lines are written to a temp file to avoid shell escaping issues.
 app.post("/test/set-flyctl-output", (req, res) => {
-  const { exitCode, outputLines } = req.body as { exitCode?: number; outputLines?: string[] };
+  const { exitCode, outputLines, delaySeconds } = req.body as { exitCode?: number; outputLines?: string[]; delaySeconds?: number };
   const code = typeof exitCode === "number" ? exitCode : 1;
   const lines = Array.isArray(outputLines) ? outputLines : [];
   const outputFile = path.join(_fakeFlyctlDir, "flyctl-output.txt");
   fs.writeFileSync(outputFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
-  writeFlyctlScript(code, `cat ${outputFile}`);
+  writeFlyctlScript(code, `sleep ${Number(delaySeconds) || 0}; cat ${outputFile}`);
   res.json({ ok: true });
 });
 
@@ -826,12 +828,14 @@ app.post("/test/set-next-startup-result", (req, res) => {
   res.json({ ok: true });
 });
 
-// POST /test/set-machine-events { events: [{id, type, status, timestamp}] }
+// POST /test/set-machine-events { events: [{id, type, status, timestamp}], fail?: boolean }
 // Sets the machine events returned by getMachineEvents for the next test.
 app.post("/test/set-machine-events", (req, res) => {
-  const { events } = req.body as {
+  const { events, fail } = req.body as {
     events: Array<{ id: string; type: string; status: string; timestamp: number }>;
+    fail?: boolean;
   };
+  _machineEventsFail = fail === true;
   _mockMachineEvents = Array.isArray(events) ? events : [];
   res.json({ ok: true });
 });

@@ -4,6 +4,7 @@ import React, { useState, useTransition, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import type { ApiKey, ApiKeyCreated } from "../../../lib/api-types";
 import { createKey, revokeKey } from "./actions";
+import { LocalTime } from "../../../components/dashboard/LocalTime";
 
 interface Props {
   keys: ApiKey[];
@@ -672,13 +673,13 @@ function KeysTable({ keys, isAdmin }: { keys: ApiKey[]; isAdmin: boolean }) {
                 </div>
               )}
               <div style={{ ...baseCell, color: "var(--fg-2)" }}>
-                {formatDate(k.created_at)}
+                <LocalTime iso={k.created_at} />
               </div>
               <div style={{ ...baseCell, color: "var(--fg-2)" }}>
                 {isRevoked && k.revoked_at
-                  ? `Revoked ${formatDate(k.revoked_at)}`
+                  ? <>Revoked <LocalTime iso={k.revoked_at} /></>
                   : k.last_used_at
-                  ? formatDate(k.last_used_at)
+                  ? <LocalTime iso={k.last_used_at} />
                   : "—"}
               </div>
               <div style={{ ...baseCell, justifyContent: "flex-end" }}>
@@ -711,8 +712,4 @@ function KeysTable({ keys, isAdmin }: { keys: ApiKey[]; isAdmin: boolean }) {
       </div>
     </div>
   );
-}
-
-function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }

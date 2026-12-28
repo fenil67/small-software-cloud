@@ -3,21 +3,12 @@
 import React, { useState, useRef, useTransition } from "react";
 import { useAuth } from "@clerk/nextjs";
 import type { AdminWorkspace, AdminListResponse } from "../../../../lib/api-types";
+import { LocalTime } from "../../../../components/dashboard/LocalTime";
 import { ErrorCard } from "../../../../components/dashboard/ErrorCard";
 
 interface Props {
   initial: AdminListResponse<AdminWorkspace> | null;
   error: string | null;
-}
-
-function timeAgo(iso: string): string {
-  try {
-    const diff = Date.now() - new Date(iso).getTime();
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
-    return `${Math.floor(diff / 86_400_000)}d ago`;
-  } catch {
-    return iso;
-  }
 }
 
 export function AdminWorkspacesClient({ initial, error }: Props) {
@@ -131,7 +122,7 @@ export function AdminWorkspacesClient({ initial, error }: Props) {
                     {w.app_count}
                   </td>
                   <td style={{ padding: "12px", fontSize: "13px", color: "var(--fg-3)" }}>
-                    {timeAgo(w.created_at)}
+                    <LocalTime iso={w.created_at} format="ago" />
                   </td>
                   <td style={{ padding: "12px" }}>
                     {w.deleted && (

@@ -262,21 +262,23 @@ export interface FlyMachine {
 
 /**
  * A single event from a Fly machine's event history.
- * Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
- * Fields: type ("exit", "start", "stop", …), status ("success", "failed", …),
+ * Source: MachineEvent in https://docs.machines.dev/openapi.json
+ * Fields: type (launch, start, stop, exit, restart, update, …), status (the state the
+ * machine moved to), source ("user" = API request, "flyd" = Fly's host, "proxy"),
  * timestamp in Unix milliseconds.
  */
 export interface FlyMachineEvent {
   id: string;
   type: string;
   status: string;
+  source?: string;
   timestamp: number; // Unix ms
 }
 
 /**
  * Returns the event history for a single Fly machine.
- * GET /v1/apps/{app_name}/machines/{machine_id}/events
- * Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
+ * GET /v1/apps/{app_name}/machines/{machine_id}/events (limit: default 20, max 50)
+ * Source: https://docs.machines.dev/openapi.json
  */
 export async function getMachineEvents(
   appName: string,
@@ -284,7 +286,7 @@ export async function getMachineEvents(
 ): Promise<FlyMachineEvent[]> {
   const client = makeClient();
   const { data } = await client.get<FlyMachineEvent[]>(
-    `/apps/${appName}/machines/${machineId}/events`,
+    `/apps/${appName}/machines/${machineId}/events?limit=50`,
   );
   return Array.isArray(data) ? data : [];
 }

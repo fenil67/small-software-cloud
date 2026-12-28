@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { Deployment } from "../../../../lib/api-types";
 import { deploymentFailureTitle } from "../../../../lib/status";
 import { BuildLogDialog } from "./BuildLogDialog";
+import { LocalTime } from "../../../../components/dashboard/LocalTime";
 
 interface Props {
   appId: string;
@@ -61,7 +62,7 @@ export function DeploymentRow({ appId, deployment: d, isLatest }: Props) {
         )}
         {d.finished_at && (
           <span style={{ fontSize: "12px", color: "var(--fg-3)" }}>
-            {formatRelative(d.finished_at)}
+            <LocalTime iso={d.finished_at} format="ago-or-day" />
           </span>
         )}
       </div>
@@ -171,14 +172,4 @@ function DeployStatusIcon({ status }: { status: string }) {
       <circle cx="4" cy="4" r="3" fill="none" stroke="var(--fg-3)" strokeWidth="1.5" />
     </svg>
   );
-}
-
-function formatRelative(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }

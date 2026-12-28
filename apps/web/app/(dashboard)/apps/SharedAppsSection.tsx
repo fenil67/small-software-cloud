@@ -1,5 +1,6 @@
 import React from "react";
 import type { SharedApp } from "../../../lib/api-types";
+import { LocalTime } from "../../../components/dashboard/LocalTime";
 
 export function SharedAppsSection({ apps }: { apps: SharedApp[] }) {
   if (apps.length === 0) return null;
@@ -102,7 +103,7 @@ export function SharedAppsSection({ apps }: { apps: SharedApp[] }) {
                 {app.status === "pending" ? (
                   <span style={{ color: "var(--fg-3)" }}>Not opened yet</span>
                 ) : app.granted_at ? (
-                  formatDate(app.granted_at)
+                  <LocalTime iso={app.granted_at} />
                 ) : null}
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -136,16 +137,4 @@ export function SharedAppsSection({ apps }: { apps: SharedApp[] }) {
       </div>
     </section>
   );
-}
-
-function formatDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-    });
-  } catch {
-    return iso;
-  }
 }

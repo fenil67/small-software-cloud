@@ -5,6 +5,7 @@ import Link from "next/link";
 import type { App } from "../../lib/api-types";
 import { resolveAppStatus, type ResolvedStatus } from "../../lib/status";
 import { AppStatusBadge } from "./AppStatusBadge";
+import { LocalTime } from "./LocalTime";
 import { appUrl } from "../../lib/app-url";
 
 type FilterKey = "All" | "Live" | "Needs attention";
@@ -401,18 +402,13 @@ function AppRow({ app, resolved }: AppRowProps) {
         <AppStatusBadge status={resolved} />
       </div>
       <div style={{ fontSize: "13px", color: "var(--fg-2)", whiteSpace: "nowrap" }}>
-        {app.last_deployed_at ? formatDate(app.last_deployed_at) : "—"}
+        {app.last_deployed_at ? <LocalTime iso={app.last_deployed_at} /> : "—"}
       </div>
       <div style={{ fontSize: "13px", color: "var(--fg-2)", whiteSpace: "nowrap" }}>
-        {formatDate(app.created_at)}
+        <LocalTime iso={app.created_at} />
       </div>
     </div>
   );
-}
-
-function formatDate(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
 // ── NewAppDialog ──────────────────────────────────────────────────────────────
