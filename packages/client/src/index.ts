@@ -15,6 +15,7 @@ export type {
   AccessUser,
   PendingGrant,
   AccessList,
+  ShareResult,
   AppEnvVar,
   EnvApplyResult,
   RuntimeLogEntry,

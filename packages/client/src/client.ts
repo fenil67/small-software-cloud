@@ -23,6 +23,7 @@ import type {
   DeployOptions,
   DeployEvent,
   AccessList,
+  ShareResult,
   AppEnvVar,
   EnvApplyResult,
   RuntimeLogEntry,
@@ -100,12 +101,25 @@ export class SscClient {
 
   // ─── Apps ─────────────────────────────────────────────────────────────────
 
+  /** List the workspace's apps, newest first. */
+  async listApps(): Promise<App[]> {
+    const ax = makeAxios(this.config);
+    try {
+      const { data } = await ax.get<App[]>("/v1/apps");
+      return data;
+    } catch (err) {
+      throwIfInsufficientScope(err);
+      throw new Error(extractAppError(err));
+    }
+  }
+
   async getApp(appId: string): Promise<App> {
     const ax = makeAxios(this.config);
     try {
       const { data } = await ax.get<App>(`/v1/apps/${appId}`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractAppError(err));
     }
   }
@@ -115,6 +129,7 @@ export class SscClient {
     try {
       await ax.delete(`/v1/apps/${appId}`);
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractAppError(err));
     }
   }
@@ -128,6 +143,7 @@ export class SscClient {
       const { data } = await ax.get<{ org: string }>("/v1/auth/check");
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -163,6 +179,7 @@ export class SscClient {
       );
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throwIfPlatformUpdating(err);
       throwIfNameTaken(err);
       throw new Error(extractErrorMessage(err));
@@ -197,6 +214,7 @@ export class SscClient {
       );
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throwIfPlatformUpdating(err);
       throwIfNameTaken(err);
       throw new Error(extractErrorMessage(err));
@@ -212,6 +230,7 @@ export class SscClient {
       const { data } = await ax.get<DeploymentSummary[]>(`/v1/apps/${appId}/deployments`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -223,6 +242,7 @@ export class SscClient {
       const { data } = await ax.get<BuildLog>(`/v1/apps/${appId}/deployments/${deploymentId}/logs`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
@@ -235,22 +255,24 @@ export class SscClient {
       const { data } = await ax.get<Deployment>(`/v1/deployments/${deploymentId}`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }
 
   // ─── Sharing ───────────────────────────────────────────────────────────────
 
-  /** Grant access to an app by email. Returns {status:"granted"|"pending"}. */
-  async shareApp(appId: string, email: string): Promise<{ status: "granted" | "pending" }> {
+  /** Grant access to an app by email. Check email_status: "invalid_url" means nothing was granted. */
+  async shareApp(appId: string, email: string): Promise<ShareResult> {
     const ax = makeAxios(this.config);
     try {
-      const { data } = await ax.post<{ status: "granted" | "pending" }>(
+      const { data } = await ax.post<ShareResult>(
         `/v1/apps/${appId}/access`,
         { email },
       );
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractSharingError(err));
     }
   }
@@ -261,6 +283,7 @@ export class SscClient {
     try {
       await ax.delete(`/v1/apps/${appId}/access/${encodeURIComponent(email)}`);
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractSharingError(err));
     }
   }
@@ -272,6 +295,7 @@ export class SscClient {
       const { data } = await ax.get<AccessList>(`/v1/apps/${appId}/access`);
       return data;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractSharingError(err));
     }
   }
@@ -346,6 +370,7 @@ export class SscClient {
       );
       return data.logs;
     } catch (err) {
+      throwIfInsufficientScope(err);
       throw new Error(extractErrorMessage(err));
     }
   }

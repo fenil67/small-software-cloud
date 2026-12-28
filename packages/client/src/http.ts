@@ -3,12 +3,14 @@ import type { SscConfig } from "./config";
 
 /**
  * Thrown when the API returns 403 { error: "insufficient_scope", required: "<scope>" }.
- * The CLI and MCP catch this to print an actionable error message that names the
- * missing scope and links to where to create a key with that scope.
+ * The message is ready to show; the CLI env commands catch it to add detail.
  */
 export class InsufficientScopeError extends Error {
   constructor(public readonly requiredScope: string) {
-    super(`insufficient_scope:${requiredScope}`);
+    super(
+      `This API key needs the '${requiredScope}' scope for this. ` +
+      "Create a key with that scope in the Utir dashboard, under API keys.",
+    );
     this.name = "InsufficientScopeError";
   }
 }

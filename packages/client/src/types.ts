@@ -10,6 +10,8 @@ export interface App {
   subdomain: string | null;
   created_at: string;
   suspended: boolean;
+  status: "pending" | "building" | "running" | "stopped" | "failed" | "sleeping";
+  latest_deployment_status: DeployStatus | "cancelled" | null;
 }
 
 export type DeployStatus =
@@ -77,6 +79,12 @@ export interface AccessUser {
   granted_at: string;
 }
 
+export interface ShareResult {
+  status: "granted" | "pending";
+  /** "queued" | "disabled" | "already_has_access" | "rate_limited_*" | "invalid_url" (nothing granted) */
+  email_status?: string;
+}
+
 export interface PendingGrant {
   email: string;
   granted_at: string;
@@ -94,6 +102,8 @@ export interface AppEnvVar {
   updated_at: string;
   updated_by_email: string | null;
   is_public: boolean;
+  /** Only for public-prefixed names, and only when the API lets this caller see it. */
+  public_value?: string;
 }
 
 export interface EnvApplyResult {
