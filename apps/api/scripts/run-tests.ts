@@ -38,6 +38,7 @@ import { runStorageTests } from "./storage-tests";
 import { runEnvPendingTests } from "./env-pending-tests";
 import { runKeptAppTests } from "./kept-app-tests";
 import { runAnalyticsTests } from "./analytics-tests";
+import { runStartupWatchTests } from "./startup-watch-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -13416,6 +13417,9 @@ async function main(): Promise<void> {
 
   section("AN: product analytics from the activity log");
   await runAnalyticsTests({ pool, ok, fail, request, buildZip, pollDeployment });
+
+  section("SW: the startup watch counts only the new version");
+  await runStartupWatchTests({ pool, ok, fail, request, buildZip, pollDeployment });
 
   // ════════════════════════════════════════════════════════════════════════════
   section("AL: Dashboard endpoints — apps status fields + deployments list + delete security");
@@ -29378,14 +29382,12 @@ async function main(): Promise<void> {
       const bakPath = deployRunnerPath + ".bak";
       const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
 
-      // Target: BOTH getInContainerRestartCount calls in watchAppStartup (poll loop and
-      // deadline check). Removing only one leaves the other to catch the crash.
-      const MUTATION_TARGET = "await getInContainerRestartCount(appId, startedAt)";
+      const MUTATION_TARGET = "await getInContainerRestartCount(appId, v)";
       const targetCount = originalSrc.split(MUTATION_TARGET).length - 1;
       const mutatedSrc = originalSrc.split(MUTATION_TARGET).join("0 /* MUTATED */");
 
-      if (targetCount !== 2) {
-        fail("DS-M-IC (.bak): expected 2 mutation targets in deployRunner.ts — cannot apply", `found ${targetCount}`);
+      if (targetCount !== 1) {
+        fail("DS-M-IC (.bak): expected 1 mutation target in deployRunner.ts — cannot apply", `found ${targetCount}`);
       } else {
         const { execSync, spawn } = require("child_process") as typeof import("child_process");
 

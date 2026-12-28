@@ -50,6 +50,11 @@ const PLATFORM_PATTERNS: RegExp[] = [
   /^INFO container exited/i,                        // " INFO container exited exit status: 1"
   /^INFO restart policy/i,                          // " INFO restart policy is 'on failure'"
   /^INFO Scheduling start of app/i,                 // " INFO Scheduling start of app in …"
+  // Machine shutdown, exact text only: an app may print something similar
+  /^INFO Sending SIGKILL to remaining guest processes$/,
+  /^INFO All remaining guest processes reaped$/,
+  /^INFO Starting filesystem shutdown$/,
+  /^INFO Guest filesystem shutdown complete$/,
   /^ERROR pidfd_send_signal failed/i,               // " ERROR pidfd_send_signal failed: No such process (os error 3)"
   // Container lifecycle (exact names only — avoids "app container stopped responding" etc.)
   /^(app|proxy) container (stopped|started|unhealthy|healthy)$/i,

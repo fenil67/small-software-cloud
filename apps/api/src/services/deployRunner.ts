@@ -8,7 +8,7 @@ import { promisify } from "util";
 import unzipper from "unzipper";
 import { pool } from "../db";
 import { eventBus } from "../lib/eventBus";
-import { createFlyApp, destroyFlyApp, checkFlyAppExists, upsertEgressPolicy, EGRESS_POLICY_BODY, LEGACY_EGRESS_POLICY_BODY, listMachines, destroyMachine, getMachineEvents } from "./flyClient";
+import { createFlyApp, destroyFlyApp, checkFlyAppExists, upsertEgressPolicy, EGRESS_POLICY_BODY, LEGACY_EGRESS_POLICY_BODY, listMachines, destroyMachine, getMachineEvents, type FlyMachineEvent } from "./flyClient";
 import { isNetworkIsolated } from "../lib/egressIsolation";
 import { networkForOrg } from "../lib/flyNetwork";
 import { safeErr, scrubSecrets } from "../lib/safeErr";
@@ -495,8 +495,7 @@ export function extractBuildFailureLine(lines: string[]): string | null {
 
 /**
  * Collapses consecutive identical lines into one + "(repeated N times)".
- * Input lines may be in any order (newest-first from fetchCrashDetails, or
- * oldest-first from CLI/MCP display).  Exported for unit testing.
+ * Exported for unit testing.
  */
 export function deduplicateStartupLogs(lines: string[]): string[] {
   if (lines.length === 0) return [];
@@ -584,11 +583,11 @@ function collectFlyctlLines(
 }
 
 // ─── App startup watcher ──────────────────────────────────────────────────────
-// After flyctl deploy + proxy verify succeed, watch for 60 s:
-//   Crash signal:  Fly Machines API events for the NEW machine (≥2 "exit" events
-//                  since deploy started) → app_crashed.  Old machines are ignored.
-//   Up signal:     GET /__ssc/app-health through the Fly app URL.  2 consecutive
-//                  "up" responses with no new exits → healthy (early success).
+// After flyctl deploy + proxy verify succeed, watch the NEW version for 60 s:
+//   Crash signal:  ≥2 machine "exit" events, or ≥2 app container exits in the logs,
+//                  since the new version started (see newVersionStart) → app_crashed.
+//   Up signal:     GET /__ssc/app-health through the Fly app URL. 2 consecutive "up"
+//                  responses → healthy. Wins over crash lines in the logs.
 //   Fallback:      If app-health returns 404 (old proxy image), skip up-signal and
 //                  only report crashes, never return app_not_responding.
 // In SSC_TEST=1, the mock bypasses all network calls so existing tests are unaffected.
@@ -619,35 +618,105 @@ function getAppStartupWatchMs(): number {
 const APP_STARTUP_POLL_MS = process.env.SSC_TEST === "1" ? 100 : 2_000;
 
 /**
- * Fetches the most recent app-source log lines since startedAt and scrubs secrets.
- * Returns { appLine: last meaningful app line, appLogs: last 20 lines } for crash messages.
- * Never throws — returns empty on DB error.
+ * What flyctl did, by our clock: when it said it was updating or had created each
+ * machine, and when the deploy command began and ended.
  */
-async function fetchCrashDetails(
-  appId: string,
-  startedAt: Date,
-): Promise<{ appLine: string | undefined; appLogs: string[] }> {
-  try {
-    const { rows } = await pool.query<{ line: string }>(
-      `SELECT line
-       FROM app_runtime_logs
-       WHERE app_id = $1 AND ts >= $2 AND source = 'app'
-       ORDER BY ts DESC, id DESC
-       LIMIT 20`,
-      [appId, startedAt],
-    );
-    // Most-recent first from the query; scrub then deduplicate before returning.
-    // appLine is the plain line: the "(repeated N times)" suffix belongs only in appLogs.
-    const lines = rows.map((r) => scrubSecrets(r.line));
-    return { appLine: lines[0], appLogs: deduplicateStartupLogs(lines) };
-  } catch {
-    return { appLine: undefined, appLogs: [] };
-  }
+interface FlyctlTimes {
+  begin: number;
+  machines: Map<string, number>;
+  end: number;
 }
 
 /**
- * Counts in-container app restart events since `startedAt` by querying
- * platform-source log lines from app_runtime_logs.
+ * The machine id when flyctl reports that it is replacing or has created a machine:
+ *   "Updating <id> [app]", "Updating machine config for <id>",
+ *   "Created machine <id>", "Machine <id> [app] was created"
+ * Source: internal/command/deploy/{machines_deploymachinesapp,plan}.go, flyctl v0.5.1.
+ * "Updating existing machines in …" and "Machine <id> update finished" do not match.
+ */
+export function machineStartingId(line: string): string | null {
+  const m = line.match(/\b(?:Updating(?: machine config for)?|Created machine) ([0-9a-f]{12,})(?: \[[\w-]+\])?$/) ??
+    line.match(/\bMachine ([0-9a-f]{12,})(?: \[[\w-]+\])? was created$/);
+  return m ? m[1] : null;
+}
+
+/**
+ * When the version from this deploy started on a machine, or null if it has not yet.
+ *
+ * An update keeps the machine id and its event history. It begins with a "launch" or
+ * "update" event from the API ("user"); Fly's host ("flyd") may add its own "update"
+ * event later, so that one is not a beginning. The first "start" after it is ours.
+ * Sorted by time here: the order of the list is not documented.
+ */
+export function newVersionStart(events: FlyMachineEvent[], deployBegan: number): number | null {
+  const began = Math.max(...events
+    .filter((e) => (e.type === "launch" || e.type === "update") && e.source !== "flyd" && e.timestamp >= deployBegan)
+    .map((e) => e.timestamp));
+  const starts = events.filter((e) => e.type === "start" && e.timestamp >= began).map((e) => e.timestamp);
+  return Number.isFinite(began) && starts.length > 0 ? Math.min(...starts) : null;
+}
+
+/** The new version on one machine. id null: the machine list could not be read. */
+interface NewVersion { id: string | null; since: number; fromEvents: boolean }
+
+const BOOT_BEFORE_START_MS = 5_000;
+const BOOT_AFTER_START_MS = 30_000;
+const LATE_LINES_MS = 5_000;
+
+/** Lines of a machine; a line without an instance could be from any machine. */
+const LOG_LINES = "FROM app_runtime_logs WHERE app_id = $1 AND ($2::text IS NULL OR instance IS NULL OR instance = $2)";
+
+/**
+ * The old version's last lines can carry a timestamp just after the anchor. The old
+ * machine is gone once the new one boots, so count from the new machine's own boot
+ * line. Without that line, count from 5 s after the anchor.
+ * Lines that only ARRIVE late need nothing: `ts` is when they were written.
+ */
+async function afterOldLines(appId: string, v: NewVersion): Promise<{ from: Date; bootSeen: boolean }> {
+  const since = new Date(v.since);
+  // The boot line can come just before Fly records the start. Not so for the time
+  // from flyctl, which is before the old machine stops.
+  const from = new Date(v.since - (v.fromEvents ? BOOT_BEFORE_START_MS : 0));
+  const { rows } = await pool.query<{ ts: Date }>(
+    `SELECT ts ${LOG_LINES} AND source = 'platform' AND line ~ '^\\s*INFO Starting pilot' AND ts BETWEEN $3 AND $4
+     ORDER BY ts < $5, abs(extract(epoch FROM ts - $5)) LIMIT 1`,
+    [appId, v.id, from, new Date(v.since + BOOT_AFTER_START_MS), since],
+  );
+  return { from: rows[0]?.ts ?? new Date(v.since + LATE_LINES_MS), bootSeen: rows.length > 0 };
+}
+
+/**
+ * The new version's last 20 app lines, scrubbed, oldest first, and the most recent
+ * one that is not blank. Never throws — returns empty on DB error.
+ */
+async function fetchStartupOutput(
+  appId: string,
+  versions: NewVersion[],
+): Promise<{ appLine: string | undefined; appLogs: string[] }> {
+  const read = async (id: string | null, since: Date) =>
+    (await pool.query<{ line: string }>(
+      `SELECT line ${LOG_LINES} AND source = 'app' AND ts >= $3 ORDER BY ts DESC, id DESC LIMIT 20`,
+      [appId, id, since],
+    )).rows.map((r) => scrubSecrets(r.line));
+  try {
+    for (const v of versions) {
+      const { from, bootSeen } = await afterOldLines(appId, v);
+      let newestFirst = await read(v.id, from);
+      // Nothing after those 5 s: rather show what came right after the start.
+      if (newestFirst.length === 0 && !bootSeen) newestFirst = await read(v.id, new Date(v.since));
+      if (newestFirst.length === 0) continue;
+      // appLine is the plain line: the "(repeated N times)" suffix belongs only in appLogs.
+      return {
+        appLine: newestFirst.find((l) => l.trim())?.trim(),
+        appLogs: deduplicateStartupLogs([...newestFirst].reverse()),
+      };
+    }
+  } catch { /* the output is a help, not a requirement */ }
+  return { appLine: undefined, appLogs: [] };
+}
+
+/**
+ * Counts the new version's in-container restarts from platform log lines.
  *
  * In a multi-container Fly machine (proxy sidecar + app), Fly's init system
  * restarts the app container when it crashes — the machine itself stays alive
@@ -659,16 +728,12 @@ async function fetchCrashDetails(
  *
  * Returns 0 on DB error — non-fatal; callers fall back to app_not_responding.
  */
-async function getInContainerRestartCount(appId: string, startedAt: Date): Promise<number> {
+async function getInContainerRestartCount(appId: string, v: NewVersion): Promise<number> {
   try {
     const { rows } = await pool.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM app_runtime_logs
-       WHERE app_id = $1
-         AND ts >= $2
-         AND source = 'platform'
-         AND line ~* '^app container exited with code [0-9]+'`,
-      [appId, startedAt],
+      `SELECT COUNT(*)::text AS count ${LOG_LINES}
+         AND source = 'platform' AND ts >= $3 AND line ~* '^app container exited with code [0-9]+'`,
+      [appId, v.id, (await afterOldLines(appId, v)).from],
     );
     return parseInt(rows[0]?.count ?? "0", 10);
   } catch {
@@ -718,7 +783,7 @@ async function watchAppStartup(
   appId: string,
   appName: string,
   proxyToken: string,
-  startedAt: Date,
+  flyctl: FlyctlTimes,
 ): Promise<StartupOutcome> {
   // In test mode: use the mock result if set, otherwise return healthy immediately.
   // _disableTestStartupMock bypasses this for DS-W tests that exercise real logic.
@@ -731,17 +796,9 @@ async function watchAppStartup(
     return { outcome: "healthy" };
   }
 
-  // Fetch machine IDs for crash detection (non-fatal if unavailable).
-  let machineIds: string[] = [];
-  try {
-    const ms = await listMachines(appName);
-    machineIds = ms.map(m => m.id);
-  } catch { /* non-fatal — getExitCount returns 0 for empty machineIds */ }
-
   const appHealthUrl = (process.env.SSC_TEST === "1" && process.env.SSC_APP_HEALTH_BASE_URL)
     ? `${process.env.SSC_APP_HEALTH_BASE_URL}/__ssc/app-health`
     : `https://${appName}.fly.dev/__ssc/app-health`;
-  const startedAtMs = startedAt.getTime();
   const deadline = Date.now() + getAppStartupWatchMs();
 
   // proxyIsOld=true if app-health returns 404 (old proxy image lacking the endpoint).
@@ -749,92 +806,70 @@ async function watchAppStartup(
   let proxyIsOld = false;
   let consecutiveUp = 0;
 
-  // Helper: query machine events for exits since deploy start, using the new-process
-  // start event as the anchor.  Counts all exits after the first new-process start.
-  const getExitCount = async (): Promise<number> => {
-    if (machineIds.length === 0) return 0;
-    let total = 0;
-    try {
-      for (const mid of machineIds) {
-        const events = await getMachineEvents(appName, mid);
-        // Find the first 'start' event at or after startedAtMs — this is the new
-        // process for this deploy (after any update/stop of the old one).
-        // Source: https://fly.io/docs/machines/api/machines-resource/#list-events-for-a-machine
-        // event types: "launch", "start", "stop", "exit", "restart", "destroyed", "update"
-        // "exit" = process exited unexpectedly; "stop" = received stop signal (graceful shutdown)
-        const firstNewStart = events
-          .filter(e => e.type === "start" && e.timestamp >= startedAtMs)
-          .reduce<number | null>((min, e) => (min === null || e.timestamp < min ? e.timestamp : min), null);
-        if (firstNewStart === null) continue; // new process hasn't started yet
-        // Count all exits after the first new-process start (each exit is a crash).
-        total += events.filter(e => e.type === "exit" && e.timestamp > firstNewStart).length;
-      }
-    } catch {
-      return 0;
+  let machineIds: string[] = [];
+  const started = new Map<string, number>(); // machine → start of the new version
+
+  // The new version on every machine where it has started, and whether it exited
+  // there at least twice by the machine's own events.
+  const readMachines = async (): Promise<{ versions: NewVersion[]; exitedTwice: boolean }> => {
+    if (machineIds.length === 0) {
+      machineIds = await listMachines(appName).then((ms) => ms.map((m) => m.id), () => []);
     }
-    return total;
+    // Without events: the time flyctl reported, never the start of the build.
+    if (machineIds.length === 0) {
+      return { versions: [{ id: null, since: Math.min(flyctl.end, ...flyctl.machines.values()), fromEvents: false }], exitedTwice: false };
+    }
+    const versions: NewVersion[] = [];
+    let exitedTwice = false;
+    for (const id of machineIds) {
+      try {
+        const events = await getMachineEvents(appName, id);
+        const since = newVersionStart(events, flyctl.begin) ?? started.get(id);
+        if (since === undefined) continue; // not started yet: nothing to count
+        started.set(id, since);
+        versions.push({ id, since, fromEvents: true });
+        if (events.filter((e) => e.type === "exit" && e.timestamp > since).length >= 2) exitedTwice = true;
+      } catch {
+        const since = started.get(id);
+        versions.push({ id, since: since ?? flyctl.machines.get(id) ?? flyctl.end, fromEvents: since !== undefined });
+      }
+    }
+    return { versions, exitedTwice };
   };
 
-  while (Date.now() < deadline) {
-    // 1. Check new machine for exits (crash signal — single-container or machine-level).
-    const exitCount = await getExitCount();
-    if (exitCount >= 2) {
-      const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
-      return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
-    }
+  const restartedTwice = async (versions: NewVersion[]) => {
+    for (const v of versions) if ((await getInContainerRestartCount(appId, v)) >= 2) return true;
+    return false;
+  };
 
-    // 1b. Check in-container restarts — fly-init restarts the app container without
-    //     firing a machine-level exit event (the proxy sidecar keeps the machine alive).
-    const inContainerRestarts = await getInContainerRestartCount(appId, startedAt);
-    if (inContainerRestarts >= 2) {
-      const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
-      return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
-    }
+  const failure = async (outcome: "app_crashed" | "app_not_responding", versions: NewVersion[]): Promise<StartupOutcome> => {
+    const { appLine, appLogs } = await fetchStartupOutput(appId, versions);
+    return { outcome, firstCrashLine: appLine, appStartupLogs: appLogs.length > 0 ? appLogs : undefined };
+  };
 
-    // 2. Poll app-health (up signal) — skip if proxy is old.
-    if (!proxyIsOld) {
+  for (;;) {
+    const last = Date.now() >= deadline; // one final crash check at the deadline
+    const { versions, exitedTwice } = await readMachines();
+    if (exitedTwice) return failure("app_crashed", versions);
+
+    // Poll app-health (up signal) — skip if proxy is old.
+    if (!proxyIsOld && (!last || consecutiveUp === 1)) {
       const status = await probeAppHealth(appHealthUrl, proxyToken);
-      if (status === 404) {
-        proxyIsOld = true; // old proxy — skip health checks, never return not_responding
-        consecutiveUp = 0;
-      } else if (status === 200) {
-        consecutiveUp++;
-        if (consecutiveUp >= 2) {
-          return { outcome: "healthy" }; // 2 consecutive up + no crashes = done
-        }
-      } else {
-        consecutiveUp = 0; // down or timeout — reset streak
-      }
+      if (status === 404) proxyIsOld = true; // old proxy — never return not_responding
+      consecutiveUp = status === 200 ? consecutiveUp + 1 : 0;
+      if (consecutiveUp >= 2) return { outcome: "healthy" };
     }
 
+    // Restarts inside the container, from the logs. While the app answers, look
+    // again first: the lines may still be the old version's.
+    if ((consecutiveUp === 0 || last) && (await restartedTwice(versions))) return failure("app_crashed", versions);
+
+    if (last) {
+      // Old proxy → healthy (can't distinguish up from silent without health check).
+      return proxyIsOld ? { outcome: "healthy" } : failure("app_not_responding", versions);
+    }
     await new Promise<void>((r) => setTimeout(r, APP_STARTUP_POLL_MS));
   }
-
-  // Deadline reached — final crash check (machine-level exits).
-  const finalExits = await getExitCount();
-  if (finalExits >= 2) {
-    const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
-    return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
-  }
-
-  // Also check in-container restarts at deadline.
-  const finalInContainerRestarts = await getInContainerRestartCount(appId, startedAt);
-  if (finalInContainerRestarts >= 2) {
-    const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
-    return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
-  }
-
-  // Old proxy → healthy (can't distinguish up from silent without health check).
-  if (proxyIsOld) {
-    return { outcome: "healthy" };
-  }
-
-  const { appLine: notRespondingAppLine, appLogs: notRespondingLogs } = await fetchCrashDetails(appId, startedAt);
-  return {
-    outcome: "app_not_responding",
-    firstCrashLine: notRespondingAppLine,
-    appStartupLogs: notRespondingLogs.length > 0 ? notRespondingLogs : undefined,
-  };
 }
 
 /**
@@ -909,6 +944,7 @@ export async function runFlyctlDeploy(
   appId = "",
   flyTomlPath = path.join(dir, "fly.toml"),
   imageCapture: { ref: string | null } = { ref: null },
+  machineTimes: Map<string, number> = new Map(),
 ): Promise<void> {
   const depotArg = flyDepotArg();
   log(deploymentId, `Deploying to Fly app: ${appName} (builder: ${depotArg === "--depot=true" ? "depot" : "classic"})`);
@@ -1020,6 +1056,8 @@ export async function runFlyctlDeploy(
           } else if (!buildOutputStarted && isBuildStartLine(scrubbed)) {
             buildOutputStarted = true;
           }
+          const machineId = machineStartingId(scrubbed.replace(/\x1b\[[0-9;]*m/g, "").trim());
+          if (machineId) machineTimes.set(machineId, Date.now());
           // Capture the deployed image ref (e.g. registry.fly.io/app:deployment-<uuid>)
           // so promoteOrClearPendingByImage can compare it against running machines.
           if (imageCapture.ref === null) {
@@ -1547,14 +1585,14 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     await assertNotDeleted(appId);
     await updateDeploymentStatus(deploymentId, "deploying");
     eventBus.emit(deploymentId, { type: "status", status: "deploying" });
-    // Capture time before flyctl starts so the startup watcher ignores pre-deploy logs.
-    const watchStartedAt = new Date();
+    const flyctlTimes: FlyctlTimes = { begin: Date.now(), machines: new Map(), end: 0 };
 
     const _imageCapture: { ref: string | null } = { ref: null };
     let _flyctlErr: Error | null = null;
     { const t0 = Date.now(); stepLog(deploymentId, "flyctl_deploy");
-      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId, flyTomlPath, _imageCapture); }
+      try { await runFlyctlDeploy(workDir, appName, deploymentId, buildArgsForDeploy, appId, flyTomlPath, _imageCapture, flyctlTimes.machines); }
       catch (err) { _flyctlErr = err as Error; }
+      flyctlTimes.end = Date.now();
       stepLog(deploymentId, "flyctl_deploy", t0); }
 
     // Step 4a-post: promote or clear pending token based on which image is running.
@@ -1598,10 +1636,10 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     // Step 4c: watch for app startup crash (60 s window)
     { const t0 = Date.now(); stepLog(deploymentId, "app_startup_watch");
       log(deploymentId, "Checking your app starts (up to 60s)…");
-      const startupOutcome = await watchAppStartup(appId, appName, proxyToken ?? "", watchStartedAt);
+      const startupOutcome = await watchAppStartup(appId, appName, proxyToken ?? "", flyctlTimes);
       if (startupOutcome.outcome === "app_crashed") {
         stepLog(deploymentId, "app_startup_watch", t0);
-        // firstCrashLine is already scrubbed and deduped by fetchCrashDetails.
+        // firstCrashLine is already scrubbed and deduped by fetchStartupOutput.
         const crashLine = startupOutcome.firstCrashLine?.slice(0, 200);
         const crashMsg = crashLine
           ? `Your app crashed on startup: ${crashLine}`

@@ -179,6 +179,8 @@ git status                                  # only files for this task
 - Egress: apps created since 2026-11-12 (own network per workspace) also get database ports 5432, 6543, 3306, 27017, 6379;
   older apps only DNS, 80 and 443. When replacing a policy, create the new one before deleting the old one.
 - Fly's `fly_instance_cpu` counts centiseconds: divide the rate by 100 to get cores.
+- The startup watch counts from the new version's first `start` event after this deploy's `launch`/`update` (`newVersionStart`),
+  per machine, never from the deploy start: the old version keeps running, and crashing, during the build.
 - A crash inside the machine shows only as the platform line `app container exited with code N`, not as a machine event.
 - Runtime log lines are `app` or `platform` (`PLATFORM_PATTERNS` in `logIngest.ts`, anchored). Only `app` lines go in messages.
 - The end of a startup failure message (`startupEnvHint`) and the utir.json advice are matched word for word by the MCP
@@ -195,6 +197,7 @@ git status                                  # only files for this task
 **Web and site**
 - `apps/web/lib/buildCsp.ts` builds the CSP; `CSP_MODE=enforce` turns it from report-only to enforced. Proxy pages use
   nonces: no inline `style=""` or handlers.
+- Dates in server-rendered dashboard components go through `components/dashboard/LocalTime.tsx`, never `toLocaleDateString`.
 - `apps/site` is a static export without Clerk. Analytics and its cookies start only after Accept in the banner.
 - Analytics (PostHog US, `NEXT_PUBLIC_POSTHOG_KEY` at build time for web and site, `POSTHOG_KEY` for the API; empty = off).
   A new event or property goes on the allowlist (`packages/analytics/src/allowlist.ts`, `apps/api/src/lib/analytics.ts`) and
@@ -204,15 +207,14 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-28. Tests: API 2371, web 572, proxy 82, CLI 4, client 5, analytics 14, site 7. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-28. Tests: API 2391, web 581, proxy 82, CLI 4, client 5, analytics 14, site 7. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `feat/posthog` (2026-12-28): PostHog analytics for the site (after consent), the dashboard (page views as
-  route patterns) and the API (7 events from the activity log); `user_id` in `GET /v1/me`; CI also runs client, analytics and
-  site tests.
+- Latest branch: `fix/startup-watch-anchor` (2026-12-28): the startup watch and the crash alert count only the new version;
+  startup output is oldest first; dashboard dates use `LocalTime` (no hydration error).
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

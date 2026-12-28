@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { AppEnvVar } from "../../../../lib/api-types";
 import { setEnvVar, unsetEnvVar } from "../actions";
+import { LocalTime } from "../../../../components/dashboard/LocalTime";
 
 interface Props {
   appId: string;
@@ -15,22 +16,6 @@ interface Props {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function relativeTime(isoDate: string): string {
-  try {
-    const diff = Date.now() - new Date(isoDate).getTime();
-    const mins  = Math.floor(diff / 60_000);
-    const hours = Math.floor(diff / 3_600_000);
-    const days  = Math.floor(diff / 86_400_000);
-    if (mins < 2)   return "just now";
-    if (hours < 1)  return `${mins}m ago`;
-    if (days < 1)   return `${hours}h ago`;
-    if (days < 30)  return `${days}d ago`;
-    return new Date(isoDate).toLocaleDateString();
-  } catch {
-    return "";
-  }
-}
 
 const ERROR_MESSAGES: Record<string, string> = {
   reserved_name:    "That name is reserved.",
@@ -215,7 +200,7 @@ function VarRow({
           )}
         </span>
         <span style={{ fontSize: "11px", color: "var(--fg-3)" }}>
-          {relativeTime(envVar.updated_at)}
+          <LocalTime iso={envVar.updated_at} format="ago-or-date" />
           {envVar.updated_by_email ? ` · ${envVar.updated_by_email}` : ""}
         </span>
       </div>

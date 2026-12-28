@@ -448,7 +448,7 @@ Returns:
   - failure_stage, failure_message: why it failed (only present when status is "failed")
   - next_step: Utir's own advice on how to fix it, when there is any
   - error_code: machine-readable failure code e.g. "app_crashed", "app_not_responding" (when failed)
-  - app_startup_logs: last 20 app-source log lines captured during startup (when app_crashed or app_not_responding)
+  - app_startup_logs: last 20 app-source log lines captured during startup, oldest first (when app_crashed or app_not_responding)
   - started_at, finished_at: ISO timestamps
 
 Use this to poll a deployment still in progress, or to re-read failure details without re-running the deploy.`,

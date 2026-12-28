@@ -3,6 +3,9 @@
 Per-branch notes moved out of `CLAUDE.md` on 2026-12-28, word for word, newest first. They describe the code as it
 was then; rules and gotchas that still apply are in `CLAUDE.md`.
 
+- Latest branch: `feat/posthog` (2026-12-28): PostHog analytics for the site (after consent), the dashboard (page views as
+  route patterns) and the API (7 events from the activity log); `user_id` in `GET /v1/me`; CI also runs client, analytics and
+  site tests.
 - Latest branch: `fix/small-items-2` (2026-12-28), 14 small fixes: 404 for malformed app ids, CPU in cores (Fly counts
   centiseconds), crash loops count exits only, access saved when the app has no valid URL (`no_valid_app_url`), owner/you
   marks in the access list, Utir's advice outside the MCP's untrusted block, docs page, this file split.

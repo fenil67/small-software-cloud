@@ -692,7 +692,8 @@ export async function runMetricsRound(): Promise<void> {
 
 /**
  * Scans app_runtime_logs for Fly platform exit events in the last 10 minutes.
- * Any app with ≥ 2 container-exit events is considered crash-looping.
+ * Any app with ≥ 2 container-exit events is considered crash-looping. Exits from
+ * before the last successful deploy belong to the version it replaced: not counted.
  * Fires a "crash_loop" alert with the last app-source log line before the exit.
  * Never throws.
  */
@@ -705,11 +706,15 @@ export async function runCrashLoopRound(): Promise<void> {
       last_exit_ts: Date;
     }>(
       `SELECT app_id, COUNT(*) AS exit_count, MAX(ts) AS last_exit_ts
-       FROM app_runtime_logs
+       FROM app_runtime_logs l
        WHERE source = 'platform'
          AND ts > now() - INTERVAL '10 minutes'
          AND line ~* '^app container exited with code [0-9]+'
          AND app_id NOT IN (SELECT a.id FROM apps a WHERE ${NEVER_STARTED})
+         AND NOT EXISTS (
+           SELECT 1 FROM deployments d
+           WHERE d.app_id = l.app_id AND d.status = 'success' AND d.finished_at >= l.ts
+         )
        GROUP BY app_id
        HAVING COUNT(*) >= 2`,
     );

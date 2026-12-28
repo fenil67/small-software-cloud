@@ -8,25 +8,13 @@ import { ErrorCard } from "../../../components/dashboard/ErrorCard";
 import { AppStatusBadge } from "../../../components/dashboard/AppStatusBadge";
 import { resolveAppStatus } from "../../../lib/status";
 import type { DeployStatus } from "../../../lib/api-types";
+import { LocalTime } from "../../../components/dashboard/LocalTime";
 
 interface AdminOverviewClientProps {
   stats: AdminStats | null;
   apps: AdminApp[];
   statsError: string | null;
   appsError: string | null;
-}
-
-function timeAgo(iso: string | null): string {
-  if (!iso) return "Never";
-  try {
-    const diff = Date.now() - new Date(iso).getTime();
-    if (diff < 60_000) return "Just now";
-    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
-    return `${Math.floor(diff / 86_400_000)}d ago`;
-  } catch {
-    return iso;
-  }
 }
 
 function fmtBytes(n: number | null): string {
@@ -165,7 +153,7 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                 animation: "pulse 2s infinite",
               }}
             />
-            Watchdog checked {stats.watchdog.apps_checked} apps, {timeAgo(stats.watchdog.last_checked_at)}
+            Watchdog checked {stats.watchdog.apps_checked} apps, <LocalTime iso={stats.watchdog.last_checked_at} format="ago" />
           </div>
         )}
       </div>
@@ -267,7 +255,7 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                       </div>
                     )}
                     <div style={{ fontSize: "12px", color: "var(--fg-3)", marginTop: "4px" }}>
-                      {timeAgo(alert.created_at)}
+                      <LocalTime iso={alert.created_at} format="ago" />
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: "8px" }}>
@@ -399,7 +387,7 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                         {fmtBytes(app.traffic_bytes_24h)}
                       </td>
                       <td style={{ padding: "12px", fontSize: "13px", color: "var(--fg-2)" }}>
-                        {app.last_visit_at ? timeAgo(app.last_visit_at) : "Never"}
+                        {app.last_visit_at ? <LocalTime iso={app.last_visit_at} format="ago" /> : "Never"}
                       </td>
                       <td style={{ padding: "12px" }}>
                         {app.suspended ? (
@@ -456,7 +444,7 @@ function fmtChartDate(isoDate: string): string {
   try {
     const [year, month, day] = isoDate.split("-").map(Number);
     const d = new Date(year, month - 1, day);
-    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
   } catch {
     return isoDate;
   }
