@@ -28892,6 +28892,46 @@ async function main(): Promise<void> {
         : fail("DS-4: response missing app_startup_logs field", JSON.stringify(Object.keys(ds4Full)));
     }
 
+    // ── DS-5: deduplicateStartupLogs pure function ────────────────────────────
+    {
+      const { deduplicateStartupLogs } = require("../src/services/deployRunner") as typeof import("../src/services/deployRunner");
+      const empty = deduplicateStartupLogs([]);
+      empty.length === 0
+        ? ok("DS-5: dedup empty array → []")
+        : fail("DS-5: dedup empty", JSON.stringify(empty));
+
+      const nodup = deduplicateStartupLogs(["a", "b", "c"]);
+      (nodup.length === 3 && nodup[0] === "a" && nodup[1] === "b" && nodup[2] === "c")
+        ? ok("DS-5: dedup no-duplicates → unchanged")
+        : fail("DS-5: dedup no-dup", JSON.stringify(nodup));
+
+      const dup = deduplicateStartupLogs(["boom", "boom", "boom", "other", "other"]);
+      (dup.length === 2 && dup[0] === "boom (repeated 3 times)" && dup[1] === "other (repeated 2 times)")
+        ? ok("DS-5: dedup consecutive runs → (repeated N times)")
+        : fail("DS-5: dedup consecutive runs", JSON.stringify(dup));
+    }
+
+    // ── DS-6: app_not_responding with output → "Last output" in message ──────
+    {
+      await request("POST", "/test/set-next-startup-result", {
+        body: { outcome: "app_not_responding", firstCrashLine: "Server started on port 3000", appStartupLogs: ["Server started on port 3000"] },
+      });
+      const { deploymentId: ds6DepId } = await dsDeploy("ds6-app");
+      const ds6Poll = await pollDeployment(ds6DepId, dsKey, 15000);
+
+      ds6Poll.failure_message?.includes("Last output")
+        ? ok("DS-6: app_not_responding with output → failure_message includes 'Last output'")
+        : fail("DS-6: failure_message should include 'Last output'", ds6Poll.failure_message ?? "");
+      ds6Poll.failure_message?.includes("Server started on port 3000")
+        ? ok("DS-6: app_not_responding with output → failure_message includes last app line")
+        : fail("DS-6: failure_message should include last app line", ds6Poll.failure_message ?? "");
+
+      const ds6Full = await dsGetDeployment(ds6DepId);
+      Array.isArray(ds6Full.app_startup_logs) && (ds6Full.app_startup_logs as string[]).includes("Server started on port 3000")
+        ? ok("DS-6: app_startup_logs contains output line")
+        : fail("DS-6: app_startup_logs missing output line", JSON.stringify(ds6Full.app_startup_logs));
+    }
+
     // ── DS-7: app_crashed fires recordAlert("crash_loop", ...) ──────────────────
     // Verify that a watchdog_alerts row is inserted when the deploy startup watcher
     // detects a crash.  Uses the same crash_loop kind as the watchdog so the 6-hour
@@ -29068,6 +29108,72 @@ async function main(): Promise<void> {
           : fail("DS-W3: error_code should be app_not_responding", String(dsw3Full.error_code));
       }
 
+      // DS-W4: in-container crash via platform logs → app_crashed
+      // Fly's init restarts the app container inside the machine without firing a
+      // machine-level exit event (the proxy sidecar keeps the machine alive).
+      // Evidence: source='platform' "app container exited with code N" rows in app_runtime_logs.
+      {
+        await request("POST", "/test/set-machines", { body: { machines: [] } });
+        await request("POST", "/test/set-machine-events", { body: { events: [] } });
+        await request("POST", "/test/set-app-health-mode", { body: { mode: "down" } });
+
+        const { deploymentId: dsw4DepId, appId: dsw4AppId } = await dswDeploy("dsw4-app");
+
+        // Insert 2 platform exit rows (plus the app's repeated output) with far-future ts so
+        // they satisfy ts >= watchStartedAt.
+        // Rows are inserted after the deploy is submitted but before the startup watch deadline.
+        await pool.query(
+          `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+           VALUES
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'app container exited with code 1', 50, 'platform'),
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'app container exited with code 1', 50, 'platform'),
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'boom: intentional crash', 23, 'app'),
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'boom: intentional crash', 23, 'app')`,
+          [dsw4AppId],
+        );
+
+        const dsw4Poll = await pollDeployment(dsw4DepId, dswKey, 10000);
+
+        dsw4Poll.status === "failed"
+          ? ok("DS-W4: in-container crash logs → deployment failed")
+          : fail("DS-W4: expected status=failed", dsw4Poll.status);
+        dsw4Poll.failure_stage === "app_startup"
+          ? ok("DS-W4: failure_stage=app_startup")
+          : fail("DS-W4: failure_stage should be app_startup", dsw4Poll.failure_stage ?? "");
+
+        const dsw4Full = (await request("GET", `/v1/deployments/${dsw4DepId}`, { headers: authHeaders(dswKey) })).body as Record<string, unknown>;
+        dsw4Full.error_code === "app_crashed"
+          ? ok("DS-W4: error_code=app_crashed from in-container restart evidence")
+          : fail("DS-W4: error_code should be app_crashed", String(dsw4Full.error_code));
+        dsw4Poll.failure_message === "Your app crashed on startup: boom: intentional crash"
+          ? ok("DS-W4: failure_message has the plain app line, no repeat count")
+          : fail("DS-W4: failure_message should be the plain app line", dsw4Poll.failure_message ?? "");
+        JSON.stringify(dsw4Full.app_startup_logs) === JSON.stringify(["boom: intentional crash (repeated 2 times)"])
+          ? ok("DS-W4: app_startup_logs collapses the repeated line")
+          : fail("DS-W4: app_startup_logs should be collapsed", JSON.stringify(dsw4Full.app_startup_logs));
+      }
+
+      // DS-W5: one crash logged as both an exit line and a restart-count line → not a crash loop
+      {
+        await request("POST", "/test/set-machines", { body: { machines: [] } });
+        await request("POST", "/test/set-machine-events", { body: { events: [] } });
+        await request("POST", "/test/set-app-health-mode", { body: { mode: "down" } });
+
+        const { deploymentId: dsw5DepId, appId: dsw5AppId } = await dswDeploy("dsw5-app");
+        await pool.query(
+          `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+           VALUES
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'app container exited with code 1', 50, 'platform'),
+             ($1, NOW() + INTERVAL '1 minute', null, null, null, 'restart count is 1/10', 21, 'platform')`,
+          [dsw5AppId],
+        );
+        await pollDeployment(dsw5DepId, dswKey, 10000);
+        const dsw5Full = (await request("GET", `/v1/deployments/${dsw5DepId}`, { headers: authHeaders(dswKey) })).body as Record<string, unknown>;
+        dsw5Full.error_code === "app_not_responding"
+          ? ok("DS-W5: exit + restart-count lines from one crash → not counted as two crashes")
+          : fail("DS-W5: one crash must not be classified app_crashed", String(dsw5Full.error_code));
+      }
+
       // Teardown
       await request("POST", "/test/set-deploy-timeouts", { body: { startupWatchMs: 60000 } });
       await request("POST", "/test/set-disable-startup-mock", { body: { disable: false } });
@@ -29189,6 +29295,123 @@ async function main(): Promise<void> {
           await waitForServer(60);
           // Restore global high limit after server restart
           await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+        }
+      }
+    }
+
+    // ── DS-M-IC (.bak mutation): disable getInContainerRestartCount in watchAppStartup ──
+    // With the mutation, in-container crash logs do not trigger app_crashed → DS-W4 fails.
+    {
+      const deployRunnerPath = path.resolve(__dirname, "../src/services/deployRunner.ts");
+      const bakPath = deployRunnerPath + ".bak";
+      const originalSrc = fs.readFileSync(deployRunnerPath, "utf8");
+
+      // Target: BOTH getInContainerRestartCount calls in watchAppStartup (poll loop and
+      // deadline check). Removing only one leaves the other to catch the crash.
+      const MUTATION_TARGET = "await getInContainerRestartCount(appId, startedAt)";
+      const targetCount = originalSrc.split(MUTATION_TARGET).length - 1;
+      const mutatedSrc = originalSrc.split(MUTATION_TARGET).join("0 /* MUTATED */");
+
+      if (targetCount !== 2) {
+        fail("DS-M-IC (.bak): expected 2 mutation targets in deployRunner.ts — cannot apply", `found ${targetCount}`);
+      } else {
+        const { execSync, spawn } = require("child_process") as typeof import("child_process");
+
+        const killPort4099 = () => {
+          try {
+            execSync(
+              `for p in $(lsof -nP -tiTCP:4099 -sTCP:LISTEN 2>/dev/null); do` +
+              ` ps -p "$p" -o command= 2>/dev/null | grep -q test-server && kill "$p" 2>/dev/null || true; done`,
+              { shell: "/bin/bash" },
+            );
+          } catch {}
+        };
+
+        const startServer = () => {
+          const child = spawn(
+            "npx",
+            ["ts-node", "--project", "tsconfig.json", "scripts/test-server.ts"],
+            {
+              cwd: path.resolve(__dirname, ".."),
+              env: { ...process.env, TEST_PORT: "4099", DATABASE_URL: process.env.DATABASE_URL! },
+              stdio: "ignore",
+              detached: true,
+            },
+          );
+          child.unref();
+        };
+
+        try {
+          fs.writeFileSync(bakPath, originalSrc);
+          fs.writeFileSync(deployRunnerPath, mutatedSrc);
+
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          startServer();
+          await waitForServer(60);
+
+          const { rows: dsmicOrgRows } = await pool.query<{ id: string }>(
+            "INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('clerk_org_dsmic','DSMIC Org','dsmic-org') RETURNING id",
+          );
+          const dsmicOrgId = dsmicOrgRows[0].id;
+          const { fullKey: dsmicKey, keyPrefix: dsmicKP, keyHash: dsmicKH } = generateApiKey();
+          await pool.query(
+            `INSERT INTO api_keys (org_id, name, key_prefix, key_hash, scopes)
+             VALUES ($1,'dsmic-key',$2,$3,'{read,deploy,manage}')`,
+            [dsmicOrgId, dsmicKP, dsmicKH],
+          );
+
+          await request("POST", "/test/set-real-deploy", { body: { enabled: true } });
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+          await request("POST", "/test/set-flyctl-mode", { body: { mode: "success" } });
+          await request("POST", "/test/set-verify-mode", { body: { mode: "success" } });
+          await request("POST", "/test/set-disable-startup-mock", { body: { disable: true } });
+          await request("POST", "/test/set-deploy-timeouts", { body: { startupWatchMs: 2000 } });
+          await request("POST", "/test/set-machines", { body: { machines: [] } });
+          await request("POST", "/test/set-machine-events", { body: { events: [] } });
+          await request("POST", "/test/set-app-health-mode", { body: { mode: "down" } });
+
+          const dsmicZip = await buildZip({
+            "package.json": JSON.stringify({ name: "dsmic-app", version: "1.0.0", scripts: { start: "node index.js" } }),
+            "index.js": "require('http').createServer((_,r)=>r.end('ok')).listen(8080)",
+          });
+          const dsmicForm = new FormData();
+          dsmicForm.append("code", dsmicZip, { filename: "app.zip", contentType: "application/zip" });
+          dsmicForm.append("app_name", "dsmic-app");
+          const dsmicIntake = await request("POST", "/v1/deployments/intake/zip", {
+            headers: authHeaders(dsmicKey), formData: dsmicForm,
+          });
+          const { deployment_id: dsmicDepId, app_id: dsmicAppId } = dsmicIntake.body as Record<string, string>;
+
+          // Insert in-container crash logs — with the mutation, they are NOT detected.
+          await pool.query(
+            `INSERT INTO app_runtime_logs (app_id, ts, instance, region, level, line, bytes, source)
+             VALUES
+               ($1, NOW() + INTERVAL '1 minute', null, null, null, 'app container exited with code 1', 50, 'platform'),
+               ($1, NOW() + INTERVAL '1 minute', null, null, null, 'app container exited with code 1', 50, 'platform')`,
+            [dsmicAppId],
+          );
+
+          const dsmicPoll = await pollDeployment(dsmicDepId, dsmicKey, 10000);
+          const dsmicFull = (await request("GET", `/v1/deployments/${dsmicDepId}`, { headers: authHeaders(dsmicKey) })).body as Record<string, unknown>;
+
+          // With the mutation, in-container crash is NOT detected → error_code=app_not_responding (not app_crashed)
+          dsmicPoll.status === "failed" && dsmicFull.error_code === "app_not_responding"
+            ? ok("DS-M-IC (.bak): in-container check removed → crash not detected → DS-W4 would fail — mutation killed")
+            : fail("DS-M-IC (.bak): mutation did not take effect", `status=${dsmicPoll.status} error_code=${String(dsmicFull.error_code)}`);
+
+          await pool.query("DELETE FROM watchdog_alerts WHERE app_id IN (SELECT id FROM apps WHERE org_id=$1)", [dsmicOrgId]);
+          await pool.query("DELETE FROM orgs WHERE id=$1", [dsmicOrgId]);
+        } finally {
+          killPort4099();
+          await new Promise<void>((r) => setTimeout(r, 1500));
+          fs.writeFileSync(deployRunnerPath, originalSrc);
+          fs.unlinkSync(bakPath);
+          startServer();
+          await waitForServer(60);
+          // Restore global state after server restart
+          await request("POST", "/test/set-workspace-limits", { body: { maxApps: 50, maxDeploysPerDay: 500 } });
+          await request("POST", "/test/set-machines", { body: { machines: [{ id: "test-machine-1" }] } });
         }
       }
     }

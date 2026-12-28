@@ -456,6 +456,29 @@ export function extractBuildFailureLine(lines: string[]): string | null {
 }
 
 /**
+ * Collapses consecutive identical lines into one + "(repeated N times)".
+ * Input lines may be in any order (newest-first from fetchCrashDetails, or
+ * oldest-first from CLI/MCP display).  Exported for unit testing.
+ */
+export function deduplicateStartupLogs(lines: string[]): string[] {
+  if (lines.length === 0) return [];
+  const result: string[] = [];
+  let prev = lines[0];
+  let count = 1;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i] === prev) {
+      count++;
+    } else {
+      result.push(count > 1 ? `${prev} (repeated ${count} times)` : prev);
+      prev = lines[i];
+      count = 1;
+    }
+  }
+  result.push(count > 1 ? `${prev} (repeated ${count} times)` : prev);
+  return result;
+}
+
+/**
  * Returns true when a scrubbed flyctl output line signals that the actual
  * Docker/image build has begun.  The stall watcher is only armed after one
  * such line is seen, so a slow builder wake-up (silent before first build
@@ -575,11 +598,43 @@ async function fetchCrashDetails(
        LIMIT 20`,
       [appId, startedAt],
     );
-    // Most-recent first from the query; scrub secrets on each line before returning.
+    // Most-recent first from the query; scrub then deduplicate before returning.
+    // appLine is the plain line: the "(repeated N times)" suffix belongs only in appLogs.
     const lines = rows.map((r) => scrubSecrets(r.line));
-    return { appLine: lines[0], appLogs: lines };
+    return { appLine: lines[0], appLogs: deduplicateStartupLogs(lines) };
   } catch {
     return { appLine: undefined, appLogs: [] };
+  }
+}
+
+/**
+ * Counts in-container app restart events since `startedAt` by querying
+ * platform-source log lines from app_runtime_logs.
+ *
+ * In a multi-container Fly machine (proxy sidecar + app), Fly's init system
+ * restarts the app container when it crashes — the machine itself stays alive
+ * because the proxy sidecar keeps running.  Fly machine-level exit events
+ * therefore never fire for in-container crashes.  The evidence is in
+ * app_runtime_logs: "app container exited with code N" lines emitted by the init
+ * system (source='platform').  "restart count is N/M" lines are NOT counted: they
+ * can accompany the same crash, which would make one crash look like two.
+ *
+ * Returns 0 on DB error — non-fatal; callers fall back to app_not_responding.
+ */
+async function getInContainerRestartCount(appId: string, startedAt: Date): Promise<number> {
+  try {
+    const { rows } = await pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM app_runtime_logs
+       WHERE app_id = $1
+         AND ts >= $2
+         AND source = 'platform'
+         AND line ~* '^app container exited with code [0-9]+'`,
+      [appId, startedAt],
+    );
+    return parseInt(rows[0]?.count ?? "0", 10);
+  } catch {
+    return 0;
   }
 }
 
@@ -683,9 +738,17 @@ async function watchAppStartup(
   };
 
   while (Date.now() < deadline) {
-    // 1. Check new machine for exits (crash signal).
+    // 1. Check new machine for exits (crash signal — single-container or machine-level).
     const exitCount = await getExitCount();
     if (exitCount >= 2) {
+      const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
+      return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
+    }
+
+    // 1b. Check in-container restarts — fly-init restarts the app container without
+    //     firing a machine-level exit event (the proxy sidecar keeps the machine alive).
+    const inContainerRestarts = await getInContainerRestartCount(appId, startedAt);
+    if (inContainerRestarts >= 2) {
       const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
       return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
     }
@@ -709,9 +772,16 @@ async function watchAppStartup(
     await new Promise<void>((r) => setTimeout(r, APP_STARTUP_POLL_MS));
   }
 
-  // Deadline reached — final crash check.
+  // Deadline reached — final crash check (machine-level exits).
   const finalExits = await getExitCount();
   if (finalExits >= 2) {
+    const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
+    return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
+  }
+
+  // Also check in-container restarts at deadline.
+  const finalInContainerRestarts = await getInContainerRestartCount(appId, startedAt);
+  if (finalInContainerRestarts >= 2) {
     const { appLine, appLogs } = await fetchCrashDetails(appId, startedAt);
     return { outcome: "app_crashed", firstCrashLine: appLine, appStartupLogs: appLogs };
   }
@@ -721,8 +791,12 @@ async function watchAppStartup(
     return { outcome: "healthy" };
   }
 
-  const { appLogs: notRespondingLogs } = await fetchCrashDetails(appId, startedAt);
-  return { outcome: "app_not_responding", appStartupLogs: notRespondingLogs };
+  const { appLine: notRespondingAppLine, appLogs: notRespondingLogs } = await fetchCrashDetails(appId, startedAt);
+  return {
+    outcome: "app_not_responding",
+    firstCrashLine: notRespondingAppLine,
+    appStartupLogs: notRespondingLogs.length > 0 ? notRespondingLogs : undefined,
+  };
 }
 
 /**
@@ -1450,28 +1524,24 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       const startupOutcome = await watchAppStartup(appId, appName, proxyToken ?? "", watchStartedAt);
       if (startupOutcome.outcome === "app_crashed") {
         stepLog(deploymentId, "app_startup_watch", t0);
-        // firstCrashLine is already scrubbed by fetchCrashDetails; still slice to 200 chars.
-        const crashDetail = startupOutcome.firstCrashLine
-          ? `\n${startupOutcome.firstCrashLine.slice(0, 200)}`
-          : "";
+        // firstCrashLine is already scrubbed and deduped by fetchCrashDetails.
+        const crashLine = startupOutcome.firstCrashLine?.slice(0, 200);
+        const crashMsg = crashLine
+          ? `Your app crashed on startup: ${crashLine}`
+          : "Your app crashed on startup. Check the app output for details.";
         // Fire a Discord alert (deduped by crash_loop+appId within 6h so watchdog won't double-alert).
         void recordAlert("crash_loop", appId, { message: (startupOutcome.firstCrashLine ?? "app crashed on startup").slice(0, 120) });
-        throw new DeployError(
-          "app_startup",
-          `Your app crashed on startup.${crashDetail}`,
-          "app_crashed",
-          startupOutcome.appStartupLogs,
-        );
+        throw new DeployError("app_startup", crashMsg, "app_crashed", startupOutcome.appStartupLogs);
       }
       if (startupOutcome.outcome === "app_not_responding") {
         stepLog(deploymentId, "app_startup_watch", t0);
         void recordAlert("crash_loop", appId, { message: "app did not respond after deploy" });
-        throw new DeployError(
-          "app_startup",
-          "Your app did not respond after starting. Check that it listens on port 8080.",
-          "app_not_responding",
-          startupOutcome.appStartupLogs,
-        );
+        // If there was any app output before the timeout, include the last line.
+        const lastLine = startupOutcome.firstCrashLine?.slice(0, 200);
+        const notRespondingMsg = lastLine
+          ? `Your app started but never answered on port 8080. Last output: ${lastLine}`
+          : "Your app did not respond after starting. Check that it listens on port 8080.";
+        throw new DeployError("app_startup", notRespondingMsg, "app_not_responding", startupOutcome.appStartupLogs);
       }
       stepLog(deploymentId, "app_startup_watch", t0); }
 
