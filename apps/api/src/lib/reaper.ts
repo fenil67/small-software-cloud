@@ -62,17 +62,18 @@ export async function reapStalledDeployments(): Promise<number> {
     // Kill any flyctl child process still registered for this deployment.
     killDeployProcess(id);
 
-    // For first deploys (no prior successful deployment), destroy the Fly app to
-    // avoid leaving a pending app running and potentially billing.
-    // For redeployments, existing machines keep running (previous version stays live).
+    // For first deploys, destroy the Fly app to avoid leaving a pending app running
+    // and potentially billing. For redeployments it stays, with its machines, volume
+    // and variables. An app that was built but did not start counts as deployed.
     if (fly_app_id) {
       const { rows: successRows } = await pool.query<{ c: string }>(
         `SELECT count(*)::text AS c FROM deployments
-         WHERE app_id = $1 AND status = 'success'`,
+         WHERE app_id = $1 AND (status = 'success' OR failure_stage = 'app_startup')`,
         [app_id],
       );
-      const hadPriorSuccess = parseInt(successRows[0]?.c ?? "0", 10) > 0;
-      if (!hadPriorSuccess) {
+      const existedBefore = parseInt(successRows[0]?.c ?? "0", 10) > 0;
+      if (!existedBefore) {
+        await pool.query("UPDATE apps SET fly_app_id = NULL WHERE id = $1 AND fly_app_id = $2", [app_id, fly_app_id]);
         try {
           await destroyFlyApp(fly_app_id);
           console.log(`[reaper] destroyed Fly app for timed-out first deploy: ${fly_app_id}`);

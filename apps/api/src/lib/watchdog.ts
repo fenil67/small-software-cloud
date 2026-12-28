@@ -380,22 +380,41 @@ export function classifyProbe(
 
 // ── Probe round ───────────────────────────────────────────────────────────────
 
+/**
+ * SQL condition on `apps a`: the app was built but never started, and no deploy has
+ * succeeded since. Its Fly app is kept so the user can set variables and deploy again.
+ * The user has already been told it is down, so that is not worth an alert.
+ */
+const NEVER_STARTED = `(
+  EXISTS (SELECT 1 FROM deployments d WHERE d.app_id = a.id AND d.failure_stage = 'app_startup')
+  AND NOT EXISTS (SELECT 1 FROM deployments d WHERE d.app_id = a.id AND d.status = 'success')
+)`;
+
 type ProbeableApp = {
   id: string;
   name: string;
   fly_app_id: string;
   consecutive_unreachable: number;
+  never_started: boolean;
 };
 
 async function probeOneApp(
   app: ProbeableApp,
   webUrl: string,
 ): Promise<void> {
+  if (app.never_started) {
+    // A request would wake a stopped machine. Only a running one can be exposed.
+    const machines = await listMachines(app.fly_app_id);
+    if (!machines.some((m) => m.state === "started")) return;
+  }
+
   const base = probeBaseUrl(app.fly_app_id);
   const healthResult = await probePath(`${base}/__ssc/health`);
   const rootResult = await probePath(`${base}/`);
 
   const verdict = classifyProbe(app.id, webUrl, healthResult, rootResult);
+
+  if (app.never_started && verdict.verdict === "unreachable") return;
 
   // Update probe state: last_probe_at always; consecutive_unreachable on UNREACHABLE or reset
   await pool.query(
@@ -489,7 +508,8 @@ async function runWithConcurrency<T>(
  *   - not deleted (deleted_at IS NULL)
  *   - not suspended (suspended_at IS NULL)
  *   - has a fly_app_id
- *   - latest deployment is 'success'
+ *   - has a successful deployment, or was built but never started (these are only
+ *     checked for a missing proxy, never reported as unreachable)
  *
  * Concurrency limit: 5.
  */
@@ -503,19 +523,20 @@ export async function runProbeRound(): Promise<void> {
         a.id,
         a.name,
         a.fly_app_id,
-        COALESCE(wps.consecutive_unreachable, 0) AS consecutive_unreachable
+        COALESCE(wps.consecutive_unreachable, 0) AS consecutive_unreachable,
+        ${NEVER_STARTED} AS never_started
       FROM apps a
       LEFT JOIN watchdog_probe_state wps ON wps.app_id = a.id
       WHERE a.deleted_at IS NULL
         AND a.suspended_at IS NULL
         AND a.fly_app_id IS NOT NULL
-        AND EXISTS (
+        AND (${NEVER_STARTED} OR EXISTS (
           SELECT 1 FROM deployments d
           WHERE d.app_id = a.id
             AND d.status = 'success'
           ORDER BY d.created_at DESC
           LIMIT 1
-        )
+        ))
     `);
     apps = rows;
   } catch (err) {
@@ -691,6 +712,7 @@ export async function runCrashLoopRound(): Promise<void> {
                line ~ '^app container exited with code'
             OR line ~ '^restart count is'
          )
+         AND app_id NOT IN (SELECT a.id FROM apps a WHERE ${NEVER_STARTED})
        GROUP BY app_id
        HAVING COUNT(*) >= 2`,
     );

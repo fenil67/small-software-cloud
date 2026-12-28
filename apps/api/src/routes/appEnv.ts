@@ -1,5 +1,6 @@
 /**
  * GET    /v1/apps/:id/env              → list env var names with metadata (never values)
+ * GET    /v1/apps/:id/env/pending      → names of changes that are saved but not live yet
  * PUT    /v1/apps/:id/env              → set or replace a variable
  * DELETE /v1/apps/:id/env/:name        → remove a variable
  * POST   /v1/apps/:id/env/apply        → restart machines so staged secrets take effect
@@ -17,6 +18,7 @@ import { requireAuth } from "../middleware/requireAuth";
 import { requireScope } from "../middleware/requireScope";
 import { pool } from "../db";
 import { asyncHandler } from "../lib/asyncHandler";
+import { clearEnvPending, takeEnvSnapshot } from "../lib/envPending";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import {
   setFlySecret,
@@ -45,10 +47,22 @@ function isPublicName(name: string): boolean {
   return PUBLIC_PREFIXES.some((p) => name.startsWith(p));
 }
 
+/** Around "SELECT app_id, name": records a change that is staged but not live (lib/envPending.ts). */
+const MARK_PENDING = "INSERT INTO app_env_pending (app_id, name)";
+const MARK_PENDING_AGAIN = "ON CONFLICT (app_id, name) DO UPDATE SET change_id = gen_random_uuid()";
+
 function validateName(name: string): string | null {
   if (!NAME_RE.test(name)) return "invalid_name";
   if (RESERVED_RE.test(name)) return "reserved_name";
   return null;
+}
+
+/** Values live only on the Fly app. Without one there is nowhere to save them. */
+function sendNotDeployed(res: Response): void {
+  res.status(409).json({
+    error: "app_not_deployed",
+    message: "This app isn't running on Utir yet. Deploy it once, then set its variables.",
+  });
 }
 
 // ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -183,6 +197,27 @@ appEnvRouter.get(
   }),
 );
 
+// ── GET /pending — changes that are saved but not live yet (names only) ───────
+
+appEnvRouter.get(
+  "/pending",
+  requireScope("read"),
+  asyncHandler(async (req: Request, res: Response) => {
+    const ctx = await resolveApp(req, res);
+    if (!ctx) return;
+
+    const { rows } = await pool.query<{ name: string; removed: boolean }>(
+      `SELECT p.name, v.name IS NULL AS removed
+       FROM app_env_pending p
+       LEFT JOIN app_env_vars v ON v.app_id = p.app_id AND v.name = p.name
+       WHERE p.app_id = $1
+       ORDER BY p.name`,
+      [ctx.appId],
+    );
+    res.json({ pending: rows });
+  }),
+);
+
 // ── PUT / — set or replace a variable ─────────────────────────────────────────
 
 appEnvRouter.put(
@@ -200,6 +235,11 @@ appEnvRouter.put(
 
     if (ctx.suspended) {
       res.status(423).json({ error: "app_suspended" });
+      return;
+    }
+
+    if (!ctx.flyAppId) {
+      sendNotDeployed(res);
       return;
     }
 
@@ -236,28 +276,19 @@ appEnvRouter.put(
     }
 
     // Push to Fly first (fail-fast: if Fly rejects it, we don't store the name)
-    if (ctx.flyAppId) {
-      await setFlySecret(ctx.flyAppId, name, value);
-    }
+    await setFlySecret(ctx.flyAppId, name, value);
 
-    // Store name (and public_value for public-prefixed vars)
-    if (isPublicName(name)) {
-      await pool.query(
-        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
+    // Store the name (and public_value for public-prefixed vars) and mark it pending
+    await pool.query(
+      `WITH v AS (
+         INSERT INTO app_env_vars (app_id, name, updated_at, updated_by, public_value)
          VALUES ($1, $2, now(), $3, $4)
          ON CONFLICT (app_id, name) DO UPDATE
-           SET updated_at = now(), updated_by = $3, public_value = $4`,
-        [ctx.appId, name, ctx.userId, value],
-      );
-    } else {
-      await pool.query(
-        `INSERT INTO app_env_vars (app_id, name, updated_at, updated_by)
-         VALUES ($1, $2, now(), $3)
-         ON CONFLICT (app_id, name) DO UPDATE
-           SET updated_at = now(), updated_by = $3`,
-        [ctx.appId, name, ctx.userId],
-      );
-    }
+           SET updated_at = now(), updated_by = $3, public_value = $4
+         RETURNING app_id, name)
+       ${MARK_PENDING} SELECT app_id, name FROM v ${MARK_PENDING_AGAIN}`,
+      [ctx.appId, name, ctx.userId, isPublicName(name) ? value : null],
+    );
 
     recordActivity({
       eventType: ActivityEventType.ENV_SET,
@@ -295,6 +326,11 @@ appEnvRouter.delete(
       return;
     }
 
+    if (!ctx.flyAppId) {
+      sendNotDeployed(res);
+      return;
+    }
+
     const { name } = req.params;
     const nameErr = validateName(name);
     if (nameErr) {
@@ -313,12 +349,11 @@ appEnvRouter.delete(
     }
 
     // Remove from Fly (404 is tolerated — secret may never have been pushed)
-    if (ctx.flyAppId) {
-      await unsetFlySecret(ctx.flyAppId, name);
-    }
+    await unsetFlySecret(ctx.flyAppId, name);
 
     await pool.query(
-      "DELETE FROM app_env_vars WHERE app_id = $1 AND name = $2",
+      `WITH v AS (DELETE FROM app_env_vars WHERE app_id = $1 AND name = $2 RETURNING app_id, name)
+       ${MARK_PENDING} SELECT app_id, name FROM v ${MARK_PENDING_AGAIN}`,
       [ctx.appId, name],
     );
 
@@ -356,27 +391,39 @@ appEnvRouter.post(
     }
 
     if (!ctx.flyAppId) {
-      res.status(409).json({ error: "app_not_deployed" });
+      sendNotDeployed(res);
       return;
     }
 
-    // Pass the current env var names so updateFlyMachines can sync the app
-    // container's secret mapping (add new, remove deleted).
-    const { rows: envRows } = await pool.query<{ name: string }>(
-      "SELECT name FROM app_env_vars WHERE app_id = $1 ORDER BY name",
-      [ctx.appId],
-    );
-    const envVarNames = envRows.map((r) => r.name);
+    // The current env var names, so updateFlyMachines can sync the app container's
+    // secret mapping (add new, remove deleted), plus the pending changes they include.
+    const snapshot = await takeEnvSnapshot(ctx.appId);
 
+    let updated: number;
     try {
-      const result = await updateFlyMachines(ctx.flyAppId, envVarNames);
-      res.json({ updated: result.updated });
+      ({ updated } = await updateFlyMachines(ctx.flyAppId, snapshot.names));
     } catch (err) {
       // Log only status + safe message — never values or config (config can
       // contain secret names; names are acceptable, values are never logged).
       const flyErr = err instanceof FlyApiError ? err : null;
       console.error(`[env:apply] Fly ${flyErr?.status ?? 0}: ${flyErr?.message ?? "unexpected error"}`);
       res.status(502).json({ error: "fly_error" });
+      return;
     }
+
+    // No machine updated: nothing went live, the next deploy does it.
+    if (updated > 0) {
+      await clearEnvPending(ctx.appId, snapshot);
+      recordActivity({
+        eventType: ActivityEventType.ENV_APPLIED,
+        actorType: req.sscAuth!.type === "api_key" ? "api_key" : "user",
+        actorUserId: ctx.userId,
+        actorKeyId: req.sscAuth!.type === "api_key" ? req.sscAuth!.apiKeyId : null,
+        orgId: ctx.orgId,
+        appId: ctx.appId,
+        metadata: {},
+      });
+    }
+    res.json({ updated });
   }),
 );

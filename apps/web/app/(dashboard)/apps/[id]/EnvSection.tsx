@@ -1,12 +1,15 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import type { AppEnvVar } from "../../../../lib/api-types";
-import { setEnvVar, unsetEnvVar, applyEnvVars } from "../actions";
+import { setEnvVar, unsetEnvVar } from "../actions";
 
 interface Props {
   appId: string;
   initialVars: AppEnvVar[];
+  /** Changed but not live yet. Comes from the API; refreshed after every change. */
+  pendingNames?: string[];
   isAdmin: boolean;
   isSuspended: boolean;
 }
@@ -36,22 +39,18 @@ const ERROR_MESSAGES: Record<string, string> = {
   value_too_large:  "Value exceeds the 32 KB limit.",
   too_many_vars:    "Limit of 50 variables reached.",
   app_suspended:    "Cannot modify variables while the app is suspended.",
+  app_not_deployed: "This app isn't running on Utir yet. Deploy it once, then set its variables.",
   not_authenticated:"Session expired. Please reload.",
-  // Apply-specific codes
-  fly_error:        "Could not update machines. Try again in a moment.",
-  app_not_deployed: "App has not been deployed yet.",
-  apply_failed:     "Failed to update machines.",
 };
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) {
+export function EnvSection({ appId, initialVars, pendingNames = [], isAdmin, isSuspended }: Props) {
   const [vars, setVars]         = useState<AppEnvVar[]>(initialVars);
   const [error, setError]       = useState<string | null>(null);
-  const [pendingApply, setPendingApply] = useState(false);
-  const [applyMsg, setApplyMsg] = useState<string | null>(null);
   const [showAdd, setShowAdd]   = useState(false);
-  const [isPending, startTransition] = useTransition();
+  const [, startTransition] = useTransition();
+  const router = useRouter();
 
   async function handleSet(name: string, value: string): Promise<boolean> {
     setError(null);
@@ -68,8 +67,7 @@ export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) 
       }
       return [...prev, { name, updated_at: now, updated_by_email: null }].sort((a, b) => a.name.localeCompare(b.name));
     });
-    setPendingApply(true);
-    setApplyMsg(null);
+    router.refresh(); // shows the change as pending
     return true;
   }
 
@@ -81,24 +79,7 @@ export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) 
       return;
     }
     setVars((prev) => prev.filter((v) => v.name !== name));
-    setPendingApply(true);
-    setApplyMsg(null);
-  }
-
-  async function handleApply() {
-    setError(null);
-    setApplyMsg(null);
-    const result = await applyEnvVars(appId);
-    if (result.error) {
-      setError(ERROR_MESSAGES[result.error] ?? "Failed to update machines.");
-      return;
-    }
-    setPendingApply(false);
-    setApplyMsg(
-      result.updated === 0
-        ? "No running machines to update."
-        : `Updated ${result.updated} machine${result.updated === 1 ? "" : "s"}.`,
-    );
+    router.refresh(); // shows the change as pending
   }
 
   return (
@@ -139,6 +120,7 @@ export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) 
             <VarRow
               key={v.name}
               envVar={v}
+              pending={pendingNames.includes(v.name)}
               isAdmin={isAdmin}
               isSuspended={isSuspended}
               onReplace={(name, value) => handleSet(name, value)}
@@ -150,47 +132,6 @@ export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) 
 
       {error && (
         <p style={{ margin: 0, fontSize: "12px", color: "var(--red)" }}>{error}</p>
-      )}
-
-      {pendingApply && isAdmin && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "8px",
-            padding: "8px 12px",
-            borderRadius: "8px",
-            background: "var(--surface-2)",
-            border: "1px solid var(--line)",
-            fontSize: "12px",
-            color: "var(--fg-2)",
-          }}
-        >
-          <span>Changes apply on next deploy.</span>
-          <button
-            onClick={() => { startTransition(() => { void handleApply(); }); }}
-            disabled={isPending}
-            style={{
-              height: "26px",
-              padding: "0 10px",
-              borderRadius: "6px",
-              background: "var(--btn-bg)",
-              color: "var(--btn-fg)",
-              border: "none",
-              fontSize: "12px",
-              fontWeight: 500,
-              cursor: "pointer",
-              opacity: isPending ? 0.6 : 1,
-            }}
-          >
-            Restart now
-          </button>
-        </div>
-      )}
-
-      {applyMsg && (
-        <p style={{ margin: 0, fontSize: "12px", color: "var(--fg-2)" }}>{applyMsg}</p>
       )}
 
       {showAdd && (
@@ -210,12 +151,14 @@ export function EnvSection({ appId, initialVars, isAdmin, isSuspended }: Props) 
 
 function VarRow({
   envVar,
+  pending,
   isAdmin,
   isSuspended,
   onReplace,
   onDelete,
 }: {
   envVar: AppEnvVar;
+  pending: boolean;
   isAdmin: boolean;
   isSuspended: boolean;
   onReplace: (name: string, value: string) => Promise<boolean>;
@@ -254,6 +197,22 @@ function VarRow({
       <div style={{ display: "flex", flexDirection: "column", gap: "2px", minWidth: 0 }}>
         <span style={{ fontSize: "13px", fontWeight: 500, fontFamily: "monospace" }}>
           {envVar.name}
+          {pending && (
+            <span
+              title="Saved, but not live in the app yet"
+              style={{
+                marginLeft: "8px",
+                padding: "1px 6px",
+                borderRadius: "100px",
+                background: "var(--surface-2)",
+                color: "var(--fg-2)",
+                fontFamily: "inherit",
+                fontSize: "11px",
+              }}
+            >
+              pending
+            </span>
+          )}
         </span>
         <span style={{ fontSize: "11px", color: "var(--fg-3)" }}>
           {relativeTime(envVar.updated_at)}

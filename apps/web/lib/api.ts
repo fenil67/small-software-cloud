@@ -1,5 +1,5 @@
 import { auth } from "@clerk/nextjs/server";
-import type { AppAccessResponse, Deployment, App, BuildLog, AppEnvVar } from "./api-types";
+import type { AppAccessResponse, Deployment, App, BuildLog, AppEnvVar, PendingEnvChange } from "./api-types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
 
@@ -71,6 +71,13 @@ export function isAppEnvVarArray(val: unknown): val is AppEnvVar[] {
     const v = item as Record<string, unknown>;
     return typeof v.name === "string" && typeof v.updated_at === "string";
   });
+}
+
+export function isPendingEnvResponse(val: unknown): val is { pending: PendingEnvChange[] } {
+  if (val === null || typeof val !== "object") return false;
+  const { pending } = val as Record<string, unknown>;
+  return Array.isArray(pending) && pending.every((p) =>
+    p !== null && typeof p === "object" && typeof p.name === "string" && typeof p.removed === "boolean");
 }
 
 export function isRuntimeLogsResponse(val: unknown): val is import("./api-types").RuntimeLogsResponse {

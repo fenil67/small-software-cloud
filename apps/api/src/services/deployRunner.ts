@@ -20,6 +20,7 @@ import { generateDeployFiles, sniffExposePort } from "./dockerfileGen";
 import { DATA_PATH, appNeedsVolume, ensureAppVolume } from "./appStorage";
 import { stopDeletedApp } from "../lib/softDelete";
 import { issueProxyTokenForFirstDeploy, issueProxyTokenForRedeploy, promotePendingToken, clearPendingToken } from "../lib/proxyCredentials";
+import { type EnvSnapshot, clearEnvPending, resetEnvForNewFlyApp, takeEnvSnapshot } from "../lib/envPending";
 import { ActivityEventType, recordActivity } from "../lib/activityLog";
 import { saveBuildLog } from "../lib/buildLogs";
 import { recordAlert } from "../lib/alerts";
@@ -215,6 +216,30 @@ async function getApp(appId: string): Promise<{
 async function assertNotDeleted(appId: string): Promise<void> {
   const { rows } = await pool.query("SELECT 1 FROM apps WHERE id = $1 AND deleted_at IS NOT NULL", [appId]);
   if (rows[0]) throw new DeployError("app_deleted", "The app was deleted.");
+}
+
+/** A new Fly app starts without the variables of an earlier one. Tells the user which to set again. */
+async function forgetLostEnv(deploymentId: string, appId: string, flyAppName: string): Promise<void> {
+  let lost: string[];
+  try {
+    lost = await resetEnvForNewFlyApp(appId, flyAppName);
+  } catch (err) {
+    console.error(`[deploy] resetting variables failed for ${flyAppName}:`, safeErr(err));
+    throw new DeployError("provision", "Failed to prepare your app's variables. Please try again.");
+  }
+  if (lost.length > 0) {
+    log(deploymentId, `These variables have no value any more. Set them again after this deploy: ${lost.join(", ")}`);
+  }
+}
+
+/** Unknown (DB error) counts as yes. */
+async function hasEverSucceeded(appId: string): Promise<boolean> {
+  try {
+    const { rowCount } = await pool.query("SELECT 1 FROM deployments WHERE app_id = $1 AND status = 'success' LIMIT 1", [appId]);
+    return (rowCount ?? 0) > 0;
+  } catch {
+    return true;
+  }
 }
 
 // ─── Destroy with retry + orphan recording ────────────────────────────────────
@@ -1223,9 +1248,13 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     // This is a no-op if the process already exited or was never registered.
     killDeployProcess(deploymentId);
     console.error(`[deploy] ${deploymentId} failed at ${err.stage}: ${err.message}`);
+    let userMessage = err.userMessage;
+    if (err.stage === "app_startup" && (flyAppCreatedThisRun || !(await hasEverSucceeded(appId)))) {
+      userMessage += `\nIf your app needs environment variables (like DATABASE_URL), set them now with \`npx @utir/ssc env set ${appId} NAME\`, then deploy again.`;
+    }
     await updateDeploymentStatus(deploymentId, "failed", {
       failure_stage: err.stage,
-      failure_message: err.userMessage,
+      failure_message: userMessage,
       error_code: err.errorCode,
       app_startup_logs: err.appStartupLogs,
       finished: true,
@@ -1242,11 +1271,13 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       ip: null,
       metadata: { stage: err.stage, deployment_id: deploymentId },
     });
-    eventBus.emit(deploymentId, { type: "error", stage: err.stage, message: err.userMessage });
+    eventBus.emit(deploymentId, { type: "error", stage: err.stage, message: userMessage });
     eventBus.emit(deploymentId, { type: "status", status: "failed" });
     eventBus.emit(deploymentId, { type: "done" });
 
-    if (flyAppCreatedThisRun && flyAppName) {
+    // An app that was built but did not start keeps its Fly app: it may only miss
+    // a variable, and values can only be saved on a Fly app that exists.
+    if (flyAppCreatedThisRun && flyAppName && err.stage !== "app_startup") {
       // Clear fly_app_id BEFORE destroying the Fly app so any concurrent read
       // sees NULL rather than a name that no longer exists.  A failed redeploy
       // will then create a fresh Fly app instead of trying to target the deleted one.
@@ -1368,6 +1399,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
         }
         flyAppCreatedThisRun = true;
         flyAppName = appName;
+        await forgetLostEnv(deploymentId, appId, appName);
         await pool.query("UPDATE apps SET fly_app_id = $1 WHERE id = $2", [appName, appId]);
 
         // Egress policy (recreate path — always full body: networkForOrg confirmed at createFlyApp above)
@@ -1421,6 +1453,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       }
       flyAppCreatedThisRun = true;
       flyAppName = appName;
+      await forgetLostEnv(deploymentId, appId, appName);
       await pool.query("UPDATE apps SET fly_app_id = $1 WHERE id = $2", [appName, appId]);
 
       // Egress policy (first deploy path — always full body: networkForOrg used in createFlyApp above)
@@ -1457,6 +1490,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     }
 
     // Step 3b: generate Dockerfile + fly.toml (lockfile-aware for Node)
+    let envSnapshot: EnvSnapshot;
     let buildArgsForDeploy: { name: string; value: string }[] = [];
     { const t0 = Date.now(); stepLog(deploymentId, "generate_files");
       log(deploymentId, "Generating deploy files…");
@@ -1465,13 +1499,8 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       try {
         // Fetch env var names so they are injected into the app container secrets list.
         // Values never leave Fly; we only need the names for the machine_config.
-        const envRows = appId
-          ? await pool.query<{ name: string }>(
-              `SELECT name FROM app_env_vars WHERE app_id = $1 ORDER BY name`,
-              [appId],
-            )
-          : { rows: [] as { name: string }[] };
-        const appSecretNames = envRows.rows.map((r) => r.name);
+        envSnapshot = await takeEnvSnapshot(appId);
+        const appSecretNames = envSnapshot.names;
 
         // For static-build: collect public build-time vars to pass as --build-arg.
         // Vars with public_value=NULL were set before migration 021; skip them and
@@ -1527,6 +1556,10 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
       console.error("[deploy] token promotion error:", safeErr(e))
     );
     if (_flyctlErr) throw _flyctlErr;
+    // The new machine started with every env change made before the snapshot.
+    await clearEnvPending(appId, envSnapshot).catch((e) =>
+      console.error("[deploy] could not clear pending env changes:", safeErr(e))
+    );
     // NULL for static sites. A volume from an earlier server version of the app
     // stays on Fly unattached, and the next server deploy picks it up again.
     await pool.query("UPDATE apps SET volume_id = $1 WHERE id = $2", [volume?.id ?? null, appId]);

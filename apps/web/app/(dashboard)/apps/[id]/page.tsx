@@ -2,15 +2,16 @@ import { auth } from "@clerk/nextjs/server";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { ErrorCard } from "../../../../components/dashboard/ErrorCard";
-import { apiFetch, isAppAccessResponse, isDeploymentArray, isAppEnvVarArray } from "../../../../lib/api";
+import { apiFetch, isAppAccessResponse, isDeploymentArray, isAppEnvVarArray, isPendingEnvResponse } from "../../../../lib/api";
 import { appUrl as normalizeAppUrl } from "../../../../lib/app-url";
-import type { App, AppAccess, AppAccessResponse, AppEnvVar } from "../../../../lib/api-types";
+import type { App, AppAccess, AppAccessResponse, AppEnvVar, PendingEnvChange } from "../../../../lib/api-types";
 import type { Deployment } from "../../../../lib/api-types";
 import { EnvSection } from "./EnvSection";
 import { resolveAppStatus } from "../../../../lib/status";
 import { AppStatusBadge } from "../../../../components/dashboard/AppStatusBadge";
 import { AppDetailClient } from "./AppDetailClient";
 import { AppStorage } from "../../../../components/dashboard/AppStorage";
+import { EnvPendingBanner } from "../../../../components/dashboard/EnvPendingBanner";
 import { CopyButton } from "../../../../components/dashboard/CopyButton";
 import { DeploymentRow } from "./DeploymentRow";
 import { LogsSection } from "./LogsSection";
@@ -48,12 +49,13 @@ export default async function AppDetailPage({ params }: PageProps) {
     );
   }
 
-  const [rawDeployments, rawAccess, rawEnv] = await Promise.all([
+  const [rawDeployments, rawAccess, rawEnv, rawPending] = await Promise.all([
     apiFetch<unknown>(`/v1/apps/${id}/deployments`, { token }).catch((): unknown => []),
     isAdmin
       ? apiFetch<unknown>(`/v1/apps/${id}/access`, { token }).catch((): unknown => null)
       : Promise.resolve(null),
     apiFetch<unknown>(`/v1/apps/${id}/env`, { token }).catch((): unknown => []),
+    apiFetch<unknown>(`/v1/apps/${id}/env/pending`, { token }).catch((): unknown => null),
   ]);
 
   let deployments: Deployment[] = [];
@@ -77,6 +79,13 @@ export default async function AppDetailPage({ params }: PageProps) {
   }
 
   const envVars: AppEnvVar[] = isAppEnvVarArray(rawEnv) ? rawEnv : [];
+
+  let pendingEnv: PendingEnvChange[] = [];
+  if (isPendingEnvResponse(rawPending)) {
+    pendingEnv = rawPending.pending;
+  } else {
+    console.error(`[apps/${id}] GET /v1/apps/${id}/env/pending failed or has an unexpected shape`);
+  }
 
   const resolved = resolveAppStatus(app.suspended, app.status, app.latest_deployment_status);
   const appUrl = normalizeAppUrl(app.subdomain);
@@ -141,6 +150,8 @@ export default async function AppDetailPage({ params }: PageProps) {
         )}
       </div>
 
+      <EnvPendingBanner appId={app.id} pending={pendingEnv} canApply={isAdmin && !app.suspended} />
+
       {/* Main two-column layout */}
       <div style={{ display: "flex", gap: "24px", flexWrap: "wrap", alignItems: "flex-start" }}>
         {/* Deployments + Logs column */}
@@ -196,6 +207,7 @@ export default async function AppDetailPage({ params }: PageProps) {
           <EnvSection
             appId={app.id}
             initialVars={envVars}
+            pendingNames={pendingEnv.map((p) => p.name)}
             isAdmin={isAdmin}
             isSuspended={app.suspended}
           />
