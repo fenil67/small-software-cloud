@@ -38,7 +38,7 @@ ssc destroy <app-id>
 
 ## Storage
 
-Every app that runs a server gets 1 GB of storage at `/data`, and the `DATA_DIR` environment variable points to it. Files saved there are kept when you deploy again. If your project has a top-level `data/` folder, it is kept on that storage too: new files from your project are copied in, but files already there are never overwritten. (A `data/` folder that contains code is left as it is.)
+Every app that runs a server gets 1 GB of storage at `/data`, and the `DATA_DIR` environment variable points to it. Files saved there are kept when you deploy again. Your app's `data/` folder is kept on that storage too, even if the app creates it while running. If your project already has a `data/` folder, its new files are copied in, but files already there are never overwritten. (A `data/` folder that contains code is left as it is.)
 
 Static sites have no storage.
 

@@ -224,6 +224,7 @@ git status                                  # only files for this task
 - Last updated: 2026-12-27. Tests: API 2138, web 546, proxy 82.
 - Branch feat/mcp-tools (2026-12-27): MCP gains list_apps, share_app, unshare_app, list_access, env_list, env_unset, env_apply (`packages/mcp/src/tools.ts`); never add an env_set tool (values would go through the AI provider); CLI + MCP 0.3.5; tests in `apps/api/scripts/mcp-tools-tests.ts` (section MT). Gate: API 2197/0, web 546/0, proxy 82/0.
 - Branch feat/persistent-storage (2026-12-27): every server app gets one 1 GB Fly volume at `/data` (`apps/api/src/services/appStorage.ts`, migration 027); deleting an app only stops it, the reaper destroys it after 7 days (`lib/softDelete.ts`), restore with `node dist/scripts/restore-deleted-app.js`; new proxy image needed (own uid 10001, so it cannot open `/data`). Gate: API 2256/0, web 549/0, proxy 82/0.
+- Branch fix/storage-data-link (2026-12-27): generated Dockerfiles always link `/app/data` to `/data/app-data`, even when the project has no `data/` folder (not when it holds code or is a file). Gate: API 2264/0, web 549/0, proxy 82/0.
 - Next (see Notion Work Board): weeks 5-6 security (CI scans, integration suite in CI, internal red team) -> closed beta. New proxy image needed before shipping fix/honest-deploy-status (proxy src changed).
 - Open: book the external pen test; rotate Clerk test secret + Fly API token from commit 5fd67fec.
 
