@@ -3,7 +3,9 @@
   "pending": [
     {
       "email": "aq-fixture@example.com",
-      "granted_at": "2026-01-01T00:00:00.000Z"
+      "granted_at": "2026-01-01T00:00:00.000Z",
+      "is_owner": false,
+      "is_you": false
     }
   ]
 }

@@ -708,10 +708,7 @@ export async function runCrashLoopRound(): Promise<void> {
        FROM app_runtime_logs
        WHERE source = 'platform'
          AND ts > now() - INTERVAL '10 minutes'
-         AND (
-               line ~ '^app container exited with code'
-            OR line ~ '^restart count is'
-         )
+         AND line ~* '^app container exited with code [0-9]+'
          AND app_id NOT IN (SELECT a.id FROM apps a WHERE ${NEVER_STARTED})
        GROUP BY app_id
        HAVING COUNT(*) >= 2`,

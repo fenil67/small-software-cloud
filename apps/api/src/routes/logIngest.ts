@@ -56,6 +56,9 @@ const PLATFORM_PATTERNS: RegExp[] = [
   /^app container exited with code \d+/i,              // "app container exited with code 127"
   /^restart count is \d+\/\d+/i,                       // "restart count is 3/10"
   /^containers start sent$/i,
+  // Volume setup at machine start (Fly init: disk check and resize)
+  /^INFO Resized \/mnt\/drives\//i,                  // "INFO Resized /mnt/drives/…"
+  /^\/dev\/vd[a-z]+: (clean|recovering journal)\b/,  // "/dev/vde: clean, 11/65536 files, …"
   // Guest kernel log (kmesg)
   /^\[\s*[\d.]+\]\s/,                               // "[  162.711332] reboot: …"
   // Firecracker process (ISO-timestamp + [<id>:main] prefix, explicit)

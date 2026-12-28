@@ -105,7 +105,7 @@ export type EmailInviteStatus =
   | "rate_limited_recipient"
   | "rate_limited_sender"
   | "already_has_access"
-  | "invalid_url";
+  | "no_valid_app_url";
 
 export interface AdminStats {
   people: number;

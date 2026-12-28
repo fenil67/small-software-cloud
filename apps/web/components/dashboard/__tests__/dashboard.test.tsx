@@ -507,13 +507,12 @@ describe("AppDetailClient – email_status open-url notices (disabled / rate-lim
     });
   }
 
-  it("email_status=invalid_url shows no notice", async () => {
-    mockGrantAccess.mockResolvedValue({ email_status: "invalid_url" });
+  it("email_status=no_valid_app_url says access is saved but no email was sent", async () => {
+    mockGrantAccess.mockResolvedValue({ email_status: "no_valid_app_url" });
     render(<AppDetailClient appId="app-x" appName="App" accessList={[]} isAdmin appUrl={appUrl} />);
     await submitGrant("someone@test.com");
-    await act(async () => { /* let transitions settle */ });
+    expect(await screen.findByText(/They have access, but we sent no email/)).toBeInTheDocument();
     expect(screen.queryByText(/We emailed/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/They can open it at/)).not.toBeInTheDocument();
   });
 
   it("notice region is always aria-live=polite", async () => {

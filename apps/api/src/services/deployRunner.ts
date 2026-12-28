@@ -232,6 +232,11 @@ async function forgetLostEnv(deploymentId: string, appId: string, flyAppName: st
   }
 }
 
+/** The MCP server recognises this exact text (packages/mcp/src/tools.ts): change both together. */
+export function startupEnvHint(appId: string): string {
+  return `If your app needs environment variables (like DATABASE_URL), set them now with \`npx @utir/ssc env set ${appId} NAME\`, then deploy again.`;
+}
+
 /** Unknown (DB error) counts as yes. */
 async function hasEverSucceeded(appId: string): Promise<boolean> {
   try {
@@ -1250,7 +1255,7 @@ export async function runDeploy(args: RunDeployArgs): Promise<void> {
     console.error(`[deploy] ${deploymentId} failed at ${err.stage}: ${err.message}`);
     let userMessage = err.userMessage;
     if (err.stage === "app_startup" && (flyAppCreatedThisRun || !(await hasEverSucceeded(appId)))) {
-      userMessage += `\nIf your app needs environment variables (like DATABASE_URL), set them now with \`npx @utir/ssc env set ${appId} NAME\`, then deploy again.`;
+      userMessage += `\n${startupEnvHint(appId)}`;
     }
     await updateDeploymentStatus(deploymentId, "failed", {
       failure_stage: err.stage,

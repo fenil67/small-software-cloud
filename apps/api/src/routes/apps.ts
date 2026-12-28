@@ -13,6 +13,17 @@ import { testOverride } from "../lib/testOverride";
 export const appsRouter = Router();
 appsRouter.use(requireAuth);
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Every route here: a malformed id is "not found", not a database error (500).
+appsRouter.param("id", (_req, res, next, id: string) => {
+  if (UUID_RE.test(id)) next();
+  else res.status(404).json({ error: "app_not_found" });
+});
+appsRouter.param("deploymentId", (_req, res, next, id: string) => {
+  if (UUID_RE.test(id)) next();
+  else res.status(404).json({ error: "deployment_not_found" });
+});
+
 // Resolve internal org ID for both auth types
 async function getOrgId(req: Request): Promise<string | null> {
   const sscAuth = req.sscAuth!;
