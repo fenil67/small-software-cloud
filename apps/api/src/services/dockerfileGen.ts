@@ -10,7 +10,7 @@ import path from "path";
 import type { AppType } from "./appDetector";
 import {
   DATA_PATH, DEFAULT_REGION, ENTRYPOINT_FILE, ENTRYPOINT_SCRIPT, MACHINE_GUEST, VOLUME_NAME, VOLUME_SIZE_GB,
-  addStorageToCustomDockerfile, appNeedsVolume, entrypointArgs, entrypointDockerLines, inspectDataDir,
+  addStorageToCustomDockerfile, appNeedsVolume, entrypointArgs, generatedStorageLines, inspectDataDir,
 } from "./appStorage";
 
 // App container default port; proxy sidecar always listens on 8787.
@@ -223,7 +223,7 @@ COPY . .
 
 ${buildCmd}${pruneStep}
 
-${entrypointDockerLines(linkDataDir)}
+${generatedStorageLines(linkDataDir)}
 
 ${pathEnv}
 ENV PORT=${appPort}
@@ -251,7 +251,7 @@ ${installCmd}
 
 COPY . .
 
-${entrypointDockerLines(linkDataDir)}
+${generatedStorageLines(linkDataDir)}
 
 ${pathEnv}
 ENV PORT=${appPort}
@@ -285,7 +285,7 @@ RUN pip install --no-cache-dir -r requirements.txt ${serverPkg}
 
 COPY . .
 
-${entrypointDockerLines(linkDataDir)}
+${generatedStorageLines(linkDataDir)}
 
 ENV PORT=${appPort}
 EXPOSE ${appPort}
@@ -452,11 +452,16 @@ export async function generateDeployFiles(
   let storageLog: string | undefined;
   if (appNeedsVolume(appType.kind)) {
     const dataDir = await inspectDataDir(dir);
-    linkDataDir = dataDir.mode === "link";
+    const custom = appType.kind === "dockerfile";
+    linkDataDir = dataDir.mode === "link" || (dataDir.mode === "none" && !custom);
     if (dataDir.mode === "code") {
       storageLog = `Your data/ folder contains code (${dataDir.codeFile}), so it is not kept between deploys. Save files in DATA_DIR (${DATA_PATH}) instead.`;
     } else if (linkDataDir) {
-      storageLog = "Files your app saves in data/ are kept between deploys.";
+      storageLog = custom
+        ? "Files your app saves in data/ are kept between deploys."
+        : `Your app's data/ folder and ${DATA_PATH} are kept between deploys.`;
+    } else if (dataDir.mode === "file" && !custom) {
+      storageLog = `Your project has a file named data, so only files saved in DATA_DIR (${DATA_PATH}) are kept between deploys.`;
     }
   }
 

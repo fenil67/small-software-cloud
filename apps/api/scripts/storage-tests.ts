@@ -68,9 +68,17 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
   }
   {
     const link = "ln -s /data/app-data data";
+    const KEPT = "Your app's data/ folder and /data are kept between deploys.";
     const withData = await generate(NODE, { "data/board.json": "{}" });
-    check(withData.dockerfile.includes(link), "a data/ folder is linked to the volume", withData.dockerfile);
-    check(!(await generate(NODE)).dockerfile.includes(link), "no data/ folder → no link");
+    check(withData.dockerfile.includes(link) && withData.log === KEPT, "a data/ folder is linked to the volume", withData);
+    for (const [name, type] of [["node", NODE], ["node with build", { ...NODE, hasBuildScript: true }], ["python", python]] as const) {
+      const g = await generate(type as AppType, { "requirements.txt": "flask\n" });
+      check(g.dockerfile.includes(link) && g.log === KEPT, `${name}: no data/ folder in the project → linked anyway, and the log says so`, g);
+    }
+    const dataFile = await generate(NODE, { data: "just a file" });
+    check(!dataFile.dockerfile.includes(link) && dataFile.log.includes("a file named data"), "a file named data → no link, and the log says so", dataFile);
+    const customNone = await generate({ kind: "dockerfile" }, { Dockerfile: 'FROM node:20-alpine\nWORKDIR /app\nCMD ["node","s.js"]\n' });
+    check(!customNone.dockerfile.includes(link) && customNone.log === "", "custom Dockerfile without data/ is not linked (unchanged)", customNone);
     const code = await generate(NODE, { "data/db.js": "module.exports = 1" });
     check(!code.dockerfile.includes(link) && code.log.includes("data/db.js"), "a data/ folder with code is left alone, and the deploy log says so", code.log);
     const own = await generate(NODE, {}, ["DATA_DIR"]);
@@ -105,6 +113,36 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
     check(out.includes("exit=7"), "the app's exit code is passed on", all);
     check(out.includes("mode=700:postgres") && out.includes("proxy-denied"), "another user (the proxy) cannot open /data", all);
     check(out.includes("\n#\n"), "seed list is never empty (BusyBox grep -f)", all);
+    // The generated RUN lines and the entrypoint together. Each boot starts from a
+    // fresh /app and /opt/utir (a new image); only /data stays, as on a redeploy.
+    const image = (dockerfile: string, files: string) => `
+      rm -rf /app /opt/utir; mkdir /app; cd /app; ${files}
+      ${dockerfile.split("\n").filter((l) => l.startsWith("RUN ") && (l.includes("/opt/utir"))).map((l) => `( ${l.slice(4)} ) || echo BUILD-FAILED`).join("\n      ")}`;
+    const plain = (await generate(NODE)).dockerfile;
+    const lk = run(`
+      cat > /e.sh
+      ${image(plain, "")}
+      sh /e.sh postgres sh -c 'mkdir -p data && echo task1 > data/board.json; echo "link=$(readlink data)"'
+      ${image(plain, "")}
+      sh /e.sh postgres sh -c 'echo "after=$(cat data/board.json)"; echo task2 > data/board.json'
+      ${image(plain, "mkdir data; echo project > data/board.json; echo seed > data/new.json")}
+      sh /e.sh postgres sh -c 'echo "kept=$(cat data/board.json) seeded=$(cat data/new.json)"'
+      ${image(plain, "mkdir data; echo code > data/gen.js")}
+      sh /e.sh postgres sh -c 'echo "gen=$(cat data/gen.js) islink=$([ -L data ] && echo yes || echo no)"'`, ["--tmpfs", "/data"]);
+    const lkAll = `${lk.stdout}${lk.stderr}`;
+    check(lkAll.includes("link=/data/app-data") && lkAll.includes("after=task1"), "no data/ in the project: a file the app writes to ./data survives a redeploy", lkAll);
+    check(lkAll.includes("kept=task2 seeded=seed"), "data/ added to the project later: seeded, app's file not overwritten", lkAll);
+    check(lkAll.includes("gen=code islink=no") && !lkAll.includes("BUILD-FAILED"), "a data/ folder with code made by the build stays in the image", lkAll);
+    // Custom Dockerfile that does not copy the project's data/ into the image.
+    const notCopied = (await generate({ kind: "dockerfile" }, { "data/a.json": "{}", Dockerfile: 'FROM node:20-alpine\nWORKDIR /app\nCOPY server.js ./\nCMD ["node","server.js"]\n' })).dockerfile;
+    const cu = run(`
+      cat > /e.sh
+      ${image(notCopied, "")}
+      sh /e.sh postgres sh -c 'mkdir -p /app/data && echo task1 > data/board.json; echo "link=$(readlink data)"'
+      ${image(notCopied, "")}
+      sh /e.sh postgres sh -c 'mkdir -p /app/data && echo "after=$(cat data/board.json)"'`, ["--tmpfs", "/data"]);
+    const cuAll = `${cu.stdout}${cu.stderr}`;
+    check(cuAll.includes("link=/data/app-data") && cuAll.includes("after=task1") && !cuAll.includes("cannot create") && !cuAll.includes("BUILD-FAILED"), "custom Dockerfile that does not copy data/: the app can create it, and it survives a redeploy", cuAll);
     const none = run("cat > /e.sh; sh /e.sh root echo started", []);
     check(none.status === 1 && !none.stdout.includes("started") && none.stderr.includes("not attached"), "without the volume the app does not start", none.stdout + none.stderr);
     const proxyDocker = fs.readFileSync(path.join(__dirname, "../../proxy/Dockerfile"), "utf8");

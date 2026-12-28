@@ -85,11 +85,13 @@ const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|py|rb|go|php)$/i;
  * "link" — the project has a top-level data/ folder to keep on the volume.
  * "code" — it holds source files. Linking would freeze that code at its first
  *          version (volume files are never overwritten) and break its imports.
+ * "file" — something that is not a folder has that name (a file or a symlink).
  */
-export async function inspectDataDir(dir: string): Promise<{ mode: "none" | "link" | "code"; codeFile?: string }> {
+export async function inspectDataDir(dir: string): Promise<{ mode: "none" | "link" | "code" | "file"; codeFile?: string }> {
   const root = path.join(dir, "data");
   const stat = await fs.lstat(root).catch(() => null);
-  if (!stat?.isDirectory()) return { mode: "none" };
+  if (!stat) return { mode: "none" };
+  if (!stat.isDirectory()) return { mode: "file" };
   const entries = await fs.readdir(root, { recursive: true });
   const codeFile = entries.find((e) => CODE_FILE_RE.test(e));
   return codeFile ? { mode: "code", codeFile: `data/${codeFile}` } : { mode: "link" };
@@ -177,14 +179,27 @@ exec su -m -s /bin/sh "$name" -c 'exec "$0" "$@"' "$@"
  * stage: the build must see the real data/ folder, not the link.
  *
  * Anything the image already has in /data would be hidden by the mount, so it is
- * kept as a seed too.
+ * kept as a seed too. A Dockerfile may not copy data/ into the image: the empty
+ * seed folder then makes the entrypoint create the link's target, because mkdir
+ * fails on a link that points nowhere.
  */
 export function entrypointDockerLines(linkDataDir: boolean): string {
   const link = linkDataDir
-    ? `\nRUN if [ "$(pwd)" != / ]; then if [ -d data ] && [ ! -L data ]; then mv data /opt/utir/seed-data; fi; [ -e data ] || ln -s ${DATA_PATH}/app-data data; fi`
+    ? `\nRUN if [ "$(pwd)" != / ]; then if [ -d data ] && [ ! -L data ]; then mv data /opt/utir/seed-data; else mkdir /opt/utir/seed-data; fi; [ -e data ] || ln -s ${DATA_PATH}/app-data data; fi`
     : "";
   return `COPY ${ENTRYPOINT_FILE} /${ENTRYPOINT_FILE}
 RUN mkdir -p /opt/utir && if [ -d ${DATA_PATH} ]; then cp -a ${DATA_PATH} /opt/utir/seed-root; fi${link}`;
+}
+
+/**
+ * Same, for the Dockerfiles we generate. These link data/ even when the project
+ * has none, because many apps create ./data at runtime. The build may have produced a
+ * data/ folder of its own: if that holds code, it stays in the image.
+ */
+export function generatedStorageLines(linkDataDir: boolean): string {
+  if (!linkDataDir) return entrypointDockerLines(false);
+  return `${entrypointDockerLines(false)}
+RUN if [ -d data ] && find data -type f | grep -qiE '${CODE_FILE_RE.source.replace(/\(\?:/g, "(")}'; then echo "data/ contains code: not kept between deploys"; else if [ -d data ]; then mv data /opt/utir/seed-data; else mkdir /opt/utir/seed-data; fi; [ -e data ] || ln -s ${DATA_PATH}/app-data data; fi`;
 }
 
 export function entrypointArgs(user: string): string[] {

@@ -76,9 +76,10 @@ ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code><
             Every app that runs a server gets 1 GB of storage at{" "}
             <code>/data</code>, and the <code>DATA_DIR</code> environment
             variable points to it. Files saved there are kept when you deploy
-            again. If your project has a top-level <code>data/</code> folder, it
-            is kept on that storage too: new files from your project are copied
-            in, but files already there are never overwritten. (A{" "}
+            again. Your app&apos;s <code>data/</code> folder is kept on that
+            storage too, even if the app creates it while running. If your
+            project already has a <code>data/</code> folder, its new files are
+            copied in, but files already there are never overwritten. (A{" "}
             <code>data/</code> folder that contains code is left as it is.)
           </p>
           <p>
