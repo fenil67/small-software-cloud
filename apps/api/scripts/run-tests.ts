@@ -37,6 +37,7 @@ import { runMcpToolsTests } from "./mcp-tools-tests";
 import { runStorageTests } from "./storage-tests";
 import { runEnvPendingTests } from "./env-pending-tests";
 import { runKeptAppTests } from "./kept-app-tests";
+import { runAnalyticsTests } from "./analytics-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -13412,6 +13413,9 @@ async function main(): Promise<void> {
 
   section("KA: first deploy that did not start keeps its Fly app");
   await runKeptAppTests({ pool, ok, fail, request, buildZip, pollDeployment, withCliNodePath });
+
+  section("AN: product analytics from the activity log");
+  await runAnalyticsTests({ pool, ok, fail, request, buildZip, pollDeployment });
 
   // ════════════════════════════════════════════════════════════════════════════
   section("AL: Dashboard endpoints — apps status fields + deployments list + delete security");

@@ -9,6 +9,7 @@
 
 import { pool } from "../db";
 import { safeErr } from "./safeErr";
+import { trackActivity } from "./analytics";
 import type { PoolClient } from "pg";
 
 // ── Event type registry ───────────────────────────────────────────────────────
@@ -216,6 +217,7 @@ function buildInsertQuery(input: ActivityEventInput): {
        org_id, app_id, target_id, ip, user_agent, metadata, request_id)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::inet,$10,$11,$12)
     ON CONFLICT (request_id) WHERE request_id IS NOT NULL DO NOTHING
+    RETURNING id
   `;
   const values: unknown[] = [
     input.eventType,
@@ -243,8 +245,8 @@ function buildInsertQuery(input: ActivityEventInput): {
 export function recordActivity(input: ActivityEventInput): void {
   enrichForRecord(input).then((enriched) => {
     const { text, values } = buildInsertQuery(enriched);
-    return pool.query(text, values);
-  }).catch((err) => {
+    return pool.query<{ id: string }>(text, values);
+  }).then(({ rows }) => trackActivity(rows[0]?.id, input.eventType)).catch((err) => {
     console.error("[activityLog] recordActivity failed:", safeErr(err));
   });
 }
@@ -263,5 +265,6 @@ export async function recordActivityInTx(
   }
   const enriched = await enrichForRecord(input);
   const { text, values } = buildInsertQuery(enriched);
-  await client.query(text, values);
+  const { rows } = await client.query<{ id: string }>(text, values);
+  trackActivity(rows[0]?.id, input.eventType);
 }

@@ -88,6 +88,8 @@ export interface MeResponse {
   is_admin: boolean;
   open_alert_count: number | null;
   pending_invitations_count?: number;
+  /** Our internal users.id; null if it could not be read. */
+  user_id?: string | null;
 }
 
 export interface SharedApp {

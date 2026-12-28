@@ -3,6 +3,9 @@
 Per-branch notes moved out of `CLAUDE.md` on 2026-12-28, word for word, newest first. They describe the code as it
 was then; rules and gotchas that still apply are in `CLAUDE.md`.
 
+- Latest branch: `fix/small-items-2` (2026-12-28), 14 small fixes: 404 for malformed app ids, CPU in cores (Fly counts
+  centiseconds), crash loops count exits only, access saved when the app has no valid URL (`no_valid_app_url`), owner/you
+  marks in the access list, Utir's advice outside the MCP's untrusted block, docs page, this file split.
 - Open: book the external pen test; rotate Clerk test secret + Fly API token from commit 5fd67fec.
 - Next (see Notion Work Board): weeks 5-6 security (CI scans, integration suite in CI, internal red team) -> closed beta. New proxy image needed before shipping fix/honest-deploy-status (proxy src changed).
 - Branch feat/env-dashboard-apply (2026-12-28): env changes not live yet are tracked in `app_env_pending` (migration 028, `apps/api/src/lib/envPending.ts`), written by set/unset and cleared by `POST /env/apply` or a deploy; the app page shows `EnvPendingBanner`. Set/unset/apply without a Fly app → 409 `app_not_deployed`, nothing saved. A first deploy that fails at `app_startup` keeps its Fly app (other failures still remove it). Gate: API 2328/0, web 564/0, proxy 82/0.

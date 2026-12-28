@@ -1,0 +1,21 @@
+{
+  "name": "@ssc/analytics",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser analytics shared by the dashboard and the marketing site",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "posthog-js": "1.467.13"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "jsdom": "26.1.0",
+    "typescript": "^5",
+    "vitest": "4.1.12"
+  }
+}

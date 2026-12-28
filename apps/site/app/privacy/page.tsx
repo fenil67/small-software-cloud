@@ -21,7 +21,7 @@ export default function PrivacyPage() {
 
         <div className="prose-site">
           <h1 className="text-3xl font-semibold text-fg mb-2">Privacy Policy</h1>
-          <p>Last updated: December 6, 2026</p>
+          <p>Last updated: December 28, 2026</p>
 
           <h2>Who we are</h2>
           <p>
@@ -59,10 +59,47 @@ export default function PrivacyPage() {
 
           <h3>Cookies</h3>
           <p>
-            The dashboard uses cookies set by Clerk for authentication. We do
-            not use advertising or tracking cookies. The marketing site (this
-            site) sets no cookies.
+            The dashboard uses cookies set by Clerk for authentication and one
+            that remembers your theme. We do not use advertising cookies.
           </p>
+          <p>
+            This site asks before it uses analytics cookies.{" "}
+            <code>utir-consent</code> stores your choice.{" "}
+            <code>utir-analytics</code> is set only if you accept: it holds a
+            random visitor ID (your Utir user ID once you sign in) and a session
+            ID, for up to one year, and is shared by utir.dev and app.utir.dev.
+            You can change your choice at any time with &ldquo;Cookie
+            settings&rdquo; in the footer. Declining deletes{" "}
+            <code>utir-analytics</code>.
+          </p>
+
+          <h3>Product analytics</h3>
+          <p>
+            We use PostHog to understand how Utir is used. We never send it
+            names, email addresses, app or workspace names, app content, logs or
+            environment variables, and we do not use session recording.
+          </p>
+          <ul>
+            <li>
+              <strong>This site:</strong> nothing unless you accept. Then the
+              pages you view, clicks on the sign-up links, the website that sent
+              you here (domain only) and campaign tags in the link.
+            </li>
+            <li>
+              <strong>Dashboard:</strong> which type of page you view, linked to
+              your Utir user ID. If you accepted, it is also linked to your
+              visits to this site. If you made no choice, analytics stores
+              nothing in your browser. If you declined, your browser sends
+              nothing.
+            </li>
+            <li>
+              <strong>Our servers:</strong> account actions linked to your Utir
+              user ID, whatever your cookie choice: signing up, creating a
+              workspace, deploying (type of app, result, error code), sharing an
+              app and opening an app shared with you. Your IP address is not
+              included.
+            </li>
+          </ul>
 
           <h2>How we use your information</h2>
           <ul>
@@ -106,6 +143,11 @@ export default function PrivacyPage() {
               <tr>
                 <td>Resend</td>
                 <td>Transactional email delivery</td>
+                <td>United States</td>
+              </tr>
+              <tr>
+                <td>PostHog</td>
+                <td>Product analytics</td>
                 <td>United States</td>
               </tr>
             </tbody>

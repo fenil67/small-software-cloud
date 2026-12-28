@@ -1,5 +1,6 @@
 import { auth } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
+import { PageViews } from "../../components/analytics/PageViews";
 import { DashboardShell } from "../../components/dashboard/DashboardShell";
 import { apiFetch } from "../../lib/api";
 import type { MeResponse } from "../../lib/api-types";
@@ -11,11 +12,13 @@ export default async function DashboardLayout({ children }: { children: React.Re
   let isAdmin = false;
   let openAlertCount = 0;
   let pendingInvitationsCount = 0;
+  let internalUserId: string | null | undefined;
   try {
     const me = await apiFetch<MeResponse>("/v1/me");
     isAdmin = me.is_admin;
     openAlertCount = me.open_alert_count ?? 0;
     pendingInvitationsCount = me.pending_invitations_count ?? 0;
+    internalUserId = me.user_id;
   } catch {
     // Non-fatal: treat as non-admin
   }
@@ -28,6 +31,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
 
   return (
     <DashboardShell isAdmin={isAdmin} openAlertCount={openAlertCount} pendingInvitationsCount={pendingInvitationsCount}>
+      <PageViews userId={internalUserId} />
       {children}
     </DashboardShell>
   );

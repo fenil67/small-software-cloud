@@ -1,5 +1,5 @@
 /**
- * GET /v1/me        → { is_admin: boolean, open_alert_count: number | null }
+ * GET /v1/me        → { is_admin: boolean, open_alert_count: number | null, user_id: string | null, … }
  * GET /v1/me/shared-apps → SharedApp[]
  *
  * Auth: Clerk session only. API key → 403.
@@ -46,14 +46,13 @@ meRouter.get(
     // For brand-new accounts with no users row yet, ensureUser syncs the row
     // so the email subquery returns a result and the banner shows immediately.
     let pending_invitations_count = 0;
+    let user_id: string | null = null; // our internal users.id
     try {
-      const { rows: existsRows } = await pool.query<{ n: number }>(
-        "SELECT 1 AS n FROM users WHERE clerk_user_id = $1 LIMIT 1",
+      const { rows: existsRows } = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE clerk_user_id = $1 LIMIT 1",
         [clerkUserId],
       );
-      if (existsRows.length === 0) {
-        await ensureUser(clerkUserId);
-      }
+      user_id = existsRows[0]?.id ?? (await ensureUser(clerkUserId));
       const { rows: invRows } = await pool.query<{ n: number }>(
         `SELECT COUNT(*)::int AS n
          FROM workspace_invitations
@@ -67,7 +66,7 @@ meRouter.get(
       // Non-fatal: banner just won't show
     }
 
-    res.json({ is_admin, open_alert_count, pending_invitations_count });
+    res.json({ is_admin, open_alert_count, pending_invitations_count, user_id });
   }),
 );
 

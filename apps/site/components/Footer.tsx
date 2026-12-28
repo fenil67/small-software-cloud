@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Logo } from "@/components/brand/Logo";
+import { CookieSettingsItem } from "@/components/CookieConsent";
 
 export default function Footer() {
   return (
@@ -10,7 +11,7 @@ export default function Footer() {
           <span>© {new Date().getFullYear()}</span>
         </span>
         <nav aria-label="Footer navigation">
-          <ul className="flex items-center gap-6">
+          <ul className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
             <li>
               <Link href="/privacy" className="hover:text-fg transition-colors">
                 Privacy
@@ -26,6 +27,7 @@ export default function Footer() {
                 Security
               </Link>
             </li>
+            <CookieSettingsItem />
             <li>
               <a href="mailto:support@utir.dev" className="hover:text-fg transition-colors">
                 Help: support@utir.dev

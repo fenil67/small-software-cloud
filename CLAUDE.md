@@ -30,11 +30,12 @@ only people the owner shared it with can open it. Product name in all user-facin
 | `apps/web/app/(onboarding)` | create first workspace | `?new=1` for additional ones |
 | `apps/web/lib` | api client + type guards, theme, safe-redirect, navigate (navigateHard), app-url, activity-events | |
 | `apps/web/components` | dashboard, auth, brand, theme | reuse these; do not add a UI library |
-| `apps/site` | utir.dev marketing site (Next.js 16, static export) | **pnpm**; no Clerk, no server code; `output:"export"` → `apps/site/out/` |
+| `apps/site` | utir.dev marketing site (Next.js 16, static export) | **pnpm**; no Clerk, no server code; consent-based analytics; `output:"export"` → `apps/site/out/` |
 | `apps/proxy` | per-app auth proxy (no runtime deps) | image published with `apps/proxy/scripts/publish.sh <tag>`; never reuse a tag |
 | `packages/cli` | `@utir/ssc` (command `ssc`) | publish ONLY via `scripts/publish-npm.sh` |
 | `packages/mcp` | `@utir/ssc-mcp` | same |
 | `packages/client` | shared client | |
+| `packages/analytics` | posthog-js behind our consent check and allowlist, for web and site | private, TypeScript source (`transpilePackages`) |
 | `docs/design/*/*.dc.html` | approved screen designs (dark + light) | match exactly; no new designs |
 | `docs/security/dependency-decisions.md` | accepted dependency findings | |
 
@@ -55,11 +56,11 @@ environment's service settings and must match in staging and production (only th
 `/apps/api`, Dockerfile builder, start `node dist/index.js`, pre-deploy `node dist/db/migrate.js` (migrations), health
 check `/health` timeout 120 (checks the DB and gates deploys), restart on failure max 3; branch `staging` / `main`.
 Change a setting in staging first, then production. Check with `railway config migrate status`. Web service has no root directory,
-builds from repo root with Railpack (Node 20, pnpm 12.6.0 via packageManager, `pnpm install --frozen-lockfile`, `pnpm --filter web build`).
+builds from repo root with Railpack (Node 20, pnpm 12.10.0 via packageManager, `pnpm install --frozen-lockfile`, `pnpm --filter web build`).
 
 ## How every change ships (no exceptions)
 
-1. Claude Code works on a feature branch (`fix/...`, `feat/...`) created from up-to-date `main`.
+1. Claude Code works on a feature branch (`fix/...`, `feat/...`) created from up-to-date `staging`.
 2. Claude Code runs the full gate and reports it with counts. **Claude Code never commits, pushes, deploys or calls production.**
 3. Fenil reviews, commits, pushes the feature branch, merges it into `staging`; Railway deploys staging.
 4. Fenil tests on staging. Bugs go back to the same feature branch → staging again.
@@ -79,8 +80,8 @@ pnpm --filter web exec tsc --noEmit --incremental false
 cd apps/api && npx tsc --noEmit --incremental false
 pnpm --filter web lint                      # --max-warnings 0
 (cd apps/proxy && npm test)
-pnpm --filter @utir/ssc test ; pnpm --filter @ssc/client test
-pnpm --filter site build                    # plus tsc and lint, when apps/site changes
+pnpm --filter @utir/ssc test ; pnpm --filter @ssc/client test ; pnpm --filter @ssc/analytics test
+pnpm --filter site build                    # plus test, tsc and lint, when apps/site changes
 bash scripts/security-check.sh              # semgrep, pnpm audit, gitleaks: 3/3
 ls **/*.bak                                 # must be none
 git status                                  # only files for this task
@@ -104,7 +105,7 @@ git status                                  # only files for this task
 - Every security guard gets a test that fails when the guard is removed. Prove it with a mutation using the `.bak` method: copy the file to `.bak`, apply the mutation, run the suite once and SHOW the failing output, restore from `.bak`, delete the `.bak`. A mutation that leaves the suite green means a missing test.
 - Org isolation: another org's resource returns 404, never 403 or data. Destructive and sharing actions need `org:admin` (Clerk session) or the `manage` key scope.
 - Platform admin = Clerk ids in `PLATFORM_ADMIN_CLERK_IDS`; Clerk sessions only, API keys are never admin; admin routes return 404 to everyone else.
-- The proxy fails closed. Apps without the proxy signature get suspended by the watchdog. Egress policy (DNS, 80, 443) is set before the first Machine.
+- The proxy fails closed. Apps without the proxy signature get suspended by the watchdog. Egress policy is set before the first Machine: DNS, 80, 443, plus the database ports 5432, 6543, 3306, 27017, 6379 for apps created since 2026-11-12 (own network per workspace).
 - Never print, log, commit or paste secrets (keys, tokens, webhook URLs, DATABASE_URL). Do not read `.env` files. Logs carry error codes, not emails or names.
 - Do not invent URLs, domains or package names. Shipped URLs are limited to api.utir.dev and app.utir.dev (tests enforce this).
 - App URLs: `apps.subdomain` stores the full URL; always go through `apps/api/src/lib/appUrl.ts` (API) or `apps/web/lib/app-url.ts` (web). Never prefix `https://` yourself.
@@ -194,22 +195,27 @@ git status                                  # only files for this task
 **Web and site**
 - `apps/web/lib/buildCsp.ts` builds the CSP; `CSP_MODE=enforce` turns it from report-only to enforced. Proxy pages use
   nonces: no inline `style=""` or handlers.
-- `apps/site` is a static export: no Clerk, analytics or cookies.
+- `apps/site` is a static export without Clerk. Analytics and its cookies start only after Accept in the banner.
+- Analytics (PostHog US, `NEXT_PUBLIC_POSTHOG_KEY` at build time for web and site, `POSTHOG_KEY` for the API; empty = off).
+  A new event or property goes on the allowlist (`packages/analytics/src/allowlist.ts`, `apps/api/src/lib/analytics.ts`) and
+  on the privacy page. A new dashboard page goes in `ROUTES` (`apps/web/lib/analytics.ts`). Never use posthog-js cookie
+  persistence: it stores the full landing URL, Clerk ticket included. API events come from `recordActivity*`, never from routes.
+- Staging and production both live under `.utir.dev`: cookies there need an environment suffix (`utir-consent-staging`).
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-28. Tests: API 2341, web 564, proxy 82, CLI 4, client 5. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-28. Tests: API 2371, web 572, proxy 82, CLI 4, client 5, analytics 14, site 7. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/small-items-2` (2026-12-28), 14 small fixes: 404 for malformed app ids, CPU in cores (Fly counts
-  centiseconds), crash loops count exits only, access saved when the app has no valid URL (`no_valid_app_url`), owner/you
-  marks in the access list, Utir's advice outside the MCP's untrusted block, docs page, this file split.
+- Latest branch: `feat/posthog` (2026-12-28): PostHog analytics for the site (after consent), the dashboard (page views as
+  route patterns) and the API (7 events from the activity log); `user_id` in `GET /v1/me`; CI also runs client, analytics and
+  site tests.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
-- Open: book the external pen test; rotate the Clerk test secret + Fly API token from commit 5fd67fec; Fly org token
+- Open: book the external pen test; Fly org token
   expires 2027-02-09; parse5 (high, tests only) needs jsdom 31, see `docs/security/dependency-decisions.md`.
 - Older per-branch notes: `docs/history/claude-md-history.md`.
 

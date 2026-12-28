@@ -13,7 +13,8 @@
  *   5. For any deploy still running: call its abort callback, which calls the
  *      deploy runner's internal fail() with stage="platform_update".
  *   6. Brief pause for abort handlers to persist to DB and emit final SSE events.
- *   7. pool.end() then process.exit(0).
+ *   7. Send the last analytics events (at most 2 s).
+ *   8. pool.end() then process.exit(0).
  *
  * Railway grace period: Railway sends SIGTERM, then waits drainingSeconds before
  * sending SIGKILL.  The setting is called "Draining time" in Service → Settings →
@@ -25,6 +26,7 @@
 import type { Server } from "http";
 import type { Pool } from "pg";
 import { safeErr } from "./safeErr";
+import { flushAnalytics } from "./analytics";
 
 let _shuttingDown = false;
 
@@ -188,6 +190,8 @@ export async function runGracefulShutdown(
     console.log("[shutdown] waiting for abort handlers to flush");
     await new Promise<void>((r) => setTimeout(r, 1_000));
   }
+
+  await Promise.race([flushAnalytics(), new Promise<void>((r) => setTimeout(r, 2_000))]);
 
   // Close DB pool.
   if (!options?.skipPoolEnd && pool) {

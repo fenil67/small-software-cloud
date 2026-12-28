@@ -13,9 +13,10 @@
  *     connect-src https://clerk-telemetry.com https://*.clerk-telemetry.com
  */
 
+import { POSTHOG_HOST } from "@ssc/analytics";
 import type { ClerkHostInfo } from "./clerkCspHosts";
 
-export function buildCsp(clerkInfo: ClerkHostInfo | null): string {
+export function buildCsp(clerkInfo: ClerkHostInfo | null, posthog = false): string {
   // Specific Clerk FAPI host (derived from the key).
   // For pk_test_ (dev instances) we also keep the *.clerk.accounts.dev wildcard
   // because dev instances may use multiple sub-domains for Clerk's own traffic.
@@ -51,6 +52,7 @@ export function buildCsp(clerkInfo: ClerkHostInfo | null): string {
       "https://*.clerk-telemetry.com",
       "https://*.ingest.sentry.io",
       "https://*.ingest.us.sentry.io",
+      ...(posthog ? [POSTHOG_HOST] : []),
     ].join(" "),
     `img-src 'self' data: https: ${imgClerk.join(" ")}`,
     "font-src 'self'",
