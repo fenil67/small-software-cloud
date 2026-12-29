@@ -331,10 +331,11 @@ export async function createOrganizationMembershipClerk(
   } catch (err) {
     const axErr = err as import("axios").AxiosError;
     if (axErr.response) {
-      // Log the full Clerk error body for debugging staging failures
+      // Codes only: Clerk's error body can quote what was sent
+      const codes = (axErr.response.data as { errors?: Array<{ code?: string }> } | undefined)?.errors?.map((e) => e.code);
       console.error(
         `[clerkSync] createOrganizationMembership failed status=${axErr.response.status}`,
-        JSON.stringify(axErr.response.data),
+        JSON.stringify(codes ?? []),
       );
     }
     throw err;

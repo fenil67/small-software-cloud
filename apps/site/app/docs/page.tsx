@@ -28,7 +28,7 @@ export default function DocsPage() {
 
           <h3>Authentication</h3>
           <p>
-            Generate an API key from your workspace settings, then run:
+            Create an API key in the dashboard, under API keys, then run:
           </p>
           <pre><code>ssc login</code></pre>
           <p>Your key is saved to <code>~/.config/ssc/config.json</code>.</p>

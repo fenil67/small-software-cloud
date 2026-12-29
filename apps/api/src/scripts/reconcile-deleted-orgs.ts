@@ -34,6 +34,7 @@ import "dotenv/config";
 import * as readline from "readline";
 import { pool } from "../db";
 import { runReconcile, ReconcileOrgResult } from "../lib/reconcile";
+import { safeErr } from "../lib/safeErr";
 
 function parseArgs(): {
   apply: boolean;
@@ -163,6 +164,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("[reconcile-deleted-orgs] fatal:", err);
+  console.error("[reconcile-deleted-orgs] fatal:", safeErr(err));
   process.exit(1);
 });

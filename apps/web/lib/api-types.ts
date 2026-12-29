@@ -92,6 +92,8 @@ export interface MeResponse {
   user_id?: string | null;
   /** Private beta: false until this person's request is approved. */
   can_create_workspace?: boolean;
+  /** True until this person confirms being 18+ and accepts the current Terms and Privacy Policy. */
+  terms_required?: boolean;
 }
 
 export interface BetaRequest {

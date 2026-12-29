@@ -8,6 +8,7 @@ import { ProfileSection } from "./ProfileSection";
 import { EmailSection } from "./EmailSection";
 import { ConnectedAccountsSection } from "./ConnectedAccountsSection";
 import { ActiveSessionsSection } from "./ActiveSessionsSection";
+import { LegalLinks } from "../../../components/auth/LegalLinks";
 import { DeleteAccountSection } from "./DeleteAccountSection";
 import { MembersSection } from "./MembersSection";
 
@@ -99,6 +100,8 @@ export default async function SettingsPage() {
 
       {/* 9. Delete account */}
       <DeleteAccountSection />
+
+      <LegalLinks />
     </div>
   );
 }

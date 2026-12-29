@@ -7,6 +7,7 @@ import { AuthCard } from "../../../components/auth/AuthCard";
 import { OAuthButtons } from "../../../components/auth/OAuthButtons";
 import { EmailStep } from "../../../components/auth/EmailStep";
 import { CodeStep } from "../../../components/auth/CodeStep";
+import { LegalLinks } from "../../../components/auth/LegalLinks";
 import { authErrorMessage } from "../../../lib/auth-errors";
 import { safeRedirectPath } from "../../../lib/safe-redirect";
 
@@ -205,6 +206,7 @@ export default function SignUpPage() {
               Request access
             </a>
           </p>
+          <LegalLinks />
         </>
       )}
 

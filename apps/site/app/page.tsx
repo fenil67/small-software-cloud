@@ -16,7 +16,7 @@ const steps = [
   {
     num: "01",
     title: "Build your app",
-    body: "Write it yourself or let your AI agent build it. Any language, any framework — if it listens on a port, Utir can host it.",
+    body: "Write it yourself or let your AI agent build it. Node.js, Python and static sites need no Dockerfile. Anything else that serves HTTP works with one.",
   },
   {
     num: "02",
@@ -35,7 +35,7 @@ const steps = [
         <code className="font-mono text-sm bg-surface-2 px-1.5 py-0.5 rounded">
           @utir/ssc-mcp
         </code>{" "}
-        server inside Claude or Cursor. Utir builds, deploys, and gives you a live URL in under a minute.
+        server inside Claude or Cursor. Utir builds, deploys, and gives you a live URL.
       </>
     ),
   },
@@ -57,7 +57,7 @@ const forWho = [
   },
   {
     heading: "Teams",
-    text: "Share apps with colleagues. Workspace-scoped access means your apps stay private to your organisation.",
+    text: "Share apps with colleagues. Only the people you invite can open an app.",
   },
 ];
 
@@ -73,7 +73,7 @@ export default function LandingPage() {
             Turn the app you or your AI built into a live private web&nbsp;app.
           </h1>
           <p className="mt-6 text-lg text-fg-2 max-w-xl mx-auto">
-            Deploy any app with one command. Share it with your team. Only
+            Deploy your app with one command. Share it with your team. Only
             invited people can access it.
           </p>
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -209,7 +209,7 @@ export default function LandingPage() {
               Ready to ship?
             </h2>
             <p className="text-fg-2 mb-8 max-w-sm mx-auto text-sm">
-              Create a workspace and deploy your first app in minutes.
+              Request access, create a workspace and deploy your first app.
             </p>
             <SignUpLink
               href={`${APP_URL}/request-access`}

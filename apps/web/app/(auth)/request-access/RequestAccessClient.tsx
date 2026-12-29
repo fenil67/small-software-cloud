@@ -4,9 +4,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { CountryCode } from "libphonenumber-js";
 import { AuthCard } from "../../../components/auth/AuthCard";
 import { CodeStep } from "../../../components/auth/CodeStep";
+import { AgreeLabel } from "../../../components/auth/LegalLinks";
+import { BLOCKED_COUNTRIES } from "../../../lib/beta-countries";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
-const SITE_URL = "https://utir.dev";
 
 const EMPTY = {
   first_name: "", last_name: "", email: "", phone_country: "US", phone: "", building: "", ai_tool: "", company: "",
@@ -28,6 +29,7 @@ const ERRORS: Partial<Record<Field, string>> = {
   age_confirmed: "You must be 18 or older to use Utir.",
   terms_accepted: "Agree to the Terms and Privacy Policy to continue.",
 };
+const NOT_AVAILABLE = "The beta is not available in this country yet.";
 const TOO_MANY = "Too many attempts. Wait a while, then try again.";
 const FAILED = "Something went wrong. Please try again.";
 
@@ -40,16 +42,18 @@ const inputClass = (invalid: boolean) => [
 ].join(" ");
 
 /** The same rules as the API, which has the last word. */
-async function findErrors(f: Form): Promise<Field[]> {
+async function findErrors(f: Form): Promise<{ bad: Field[]; blocked: boolean }> {
   // Loaded on submit, so the page itself stays small.
-  const { isValidPhoneNumber } = await import("libphonenumber-js/max");
+  const { parsePhoneNumberFromString } = await import("libphonenumber-js/max");
   const bad: Field[] = [];
   for (const k of ["first_name", "last_name", "building", "ai_tool"] as const) if (!f[k].trim()) bad.push(k);
   if (!/^[\x21-\x7E]{1,64}@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) bad.push("email");
-  if (!isValidPhoneNumber(f.phone, f.phone_country as CountryCode)) bad.push("phone");
+  const phone = parsePhoneNumberFromString(f.phone, f.phone_country as CountryCode);
+  const blocked = !!phone?.isValid() && !!phone.country && BLOCKED_COUNTRIES.has(phone.country);
+  if (blocked || !phone?.isValid() || !phone.country) bad.push("phone");
   if (!f.age_confirmed) bad.push("age_confirmed");
   if (!f.terms_accepted) bad.push("terms_accepted");
-  return bad;
+  return { bad, blocked };
 }
 
 async function post(path: string, body: object): Promise<{ status: number; data: { error?: string; status?: string; fields?: string[] } }> {
@@ -64,6 +68,7 @@ async function post(path: string, body: object): Promise<{ status: number; data:
 export function RequestAccessClient({ countries }: { countries: Array<{ code: string; label: string }> }) {
   const [form, setForm] = useState<Form>(EMPTY);
   const [invalid, setInvalid] = useState<Field[]>([]);
+  const [countryBlocked, setCountryBlocked] = useState(false);
   const [formError, setFormError] = useState<string>();
   const [step, setStep] = useState<Step>("form");
   const [code, setCode] = useState("");
@@ -84,8 +89,9 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
     setInvalid((list) => list.filter((k) => k !== shown));
   }
 
-  function showInvalid(fields: Field[]) {
+  function showInvalid(fields: Field[], blocked = false) {
     setInvalid(fields);
+    setCountryBlocked(blocked);
     setStep("form");
     focusNext.current = fields[0];
   }
@@ -111,9 +117,9 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
   };
 
   const submitForm = () => run(async () => {
-    const bad = await findErrors(form);
+    const { bad, blocked } = await findErrors(form);
     if (bad.length > 0) {
-      showInvalid((Object.keys(EMPTY) as Field[]).filter((k) => bad.includes(k)));
+      showInvalid((Object.keys(EMPTY) as Field[]).filter((k) => bad.includes(k)), blocked);
       return;
     }
     setInvalid([]);
@@ -126,6 +132,7 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
     if (status === 200) setStep(data.status === "approved" ? "approved" : "received");
     else if (data.error === "invalid_code") setCodeError("That code is not right. Check it and try again.");
     else if (data.error === "code_expired") setCodeError("This code no longer works. Request a new one.");
+    else if (data.error === "country_not_available") showInvalid(["phone"], true);
     else if (data.error === "validation_error") {
       const known = (data.fields ?? []).filter((k): k is Field => k in ERRORS);
       if (known.length > 0) showInvalid(known);
@@ -186,7 +193,7 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
 
   const isBad = (k: Field) => invalid.includes(k);
   const errorProps = (k: Field) => ({ id: k, "aria-invalid": isBad(k), "aria-describedby": isBad(k) ? `${k}-error` : undefined, disabled: loading });
-  const error = (k: Field) => isBad(k) && <p id={`${k}-error`} role="alert" className="mt-1.5 text-xs text-red">{ERRORS[k]}</p>;
+  const error = (k: Field) => isBad(k) && <p id={`${k}-error`} role="alert" className="mt-1.5 text-xs text-red">{k === "phone" && countryBlocked ? NOT_AVAILABLE : ERRORS[k]}</p>;
 
   const text = (k: "first_name" | "last_name" | "email" | "ai_tool" | "company", label: ReactNode, maxLength: number, autoComplete: string, placeholder?: string) => (
     <div className="min-w-0 flex-1">
@@ -274,10 +281,7 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
 
         <div className="flex flex-col gap-3">
           {checkbox("age_confirmed", "I'm 18 or older", true)}
-          {checkbox("terms_accepted", <>
-            I agree to the <a href={`${SITE_URL}/terms`} target="_blank" rel="noopener noreferrer" className={LINK}>Terms</a> and{" "}
-            <a href={`${SITE_URL}/privacy`} target="_blank" rel="noopener noreferrer" className={LINK}>Privacy Policy</a>
-          </>, true)}
+          {checkbox("terms_accepted", <AgreeLabel />, true)}
           {checkbox("contact_consent", <>Utir can call or text me about the beta <span className="text-fg-3">(optional)</span></>, false)}
         </div>
 

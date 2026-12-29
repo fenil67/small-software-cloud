@@ -40,8 +40,8 @@ export function initSentry(): void {
     dsn,
     environment: env,
     release: process.env.RAILWAY_GIT_COMMIT_SHA,
-    // Error-only: no performance monitoring
-    tracesSampleRate: 0,
+    // Error-only: no performance monitoring. Do not set tracesSampleRate, not even to 0:
+    // then Sentry still sends speed data for a request with a sampled sentry-trace header.
     beforeSend(event) {
       return scrubEvent(event);
     },

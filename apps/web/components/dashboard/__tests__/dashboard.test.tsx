@@ -944,6 +944,8 @@ describe("ThemeSwitch – initialTheme prop (BUG 2)", () => {
     mockCookies.mockResolvedValue({ get: (key: string) => key === "utir-theme" ? { value: "light" } : undefined });
     const jsx = await SettingsPage();
     render(jsx);
+    expect(screen.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "https://utir.dev/terms");
+    expect(screen.getByRole("link", { name: "Privacy" })).toHaveAttribute("href", "https://utir.dev/privacy");
     expect(screen.getByRole("button", { name: /light/i })).toHaveAttribute("aria-pressed", "true");
   });
 

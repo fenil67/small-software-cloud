@@ -339,6 +339,30 @@ describe("ErasePersonDialog", () => {
   });
 });
 
+describe("ErasePersonDialog results", () => {
+  const erase = async (status: number, body: object) => {
+    global.fetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) =>
+      init?.method === "POST"
+        ? { ok: status === 200, status, json: async () => body }
+        : { ok: true, json: async () => ({ events: [], next_cursor: null }) }) as unknown as typeof fetch;
+    render(<ActivityClient initialSummary={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Erase a person" }));
+    for (const input of document.querySelectorAll('input[type="email"]')) fireEvent.change(input, { target: { value: "alice@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: /Erase$/ }));
+  };
+
+  it("says the account must be deleted first", async () => {
+    await erase(409, { error: "account_exists", message: "server text" });
+    await screen.findByText("This person still has a Utir account. The account must be deleted first.");
+    expect(screen.queryByText(/server text/)).toBeNull();
+  });
+
+  it("says what is still to do by hand", async () => {
+    await erase(200, { erased: 3 });
+    await screen.findByText(/Removed 3 events.*by hand: values of public variables, and PostHog data\./);
+  });
+});
+
 // ── Export route token safety (M6 kill) ──────────────────────────────────────
 
 describe("Export route", () => {

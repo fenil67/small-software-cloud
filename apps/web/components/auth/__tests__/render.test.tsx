@@ -219,3 +219,11 @@ describe("Sign-up page – exact copy and no emoji", () => {
     expect(container.textContent).not.toMatch(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}]/u);
   });
 });
+
+describe.each([["Sign-in", SignInPage], ["Sign-up", SignUpPage]])("%s page", (_name, Page) => {
+  it("links to the terms and the privacy policy", () => {
+    render(<Page />);
+    expect(screen.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "https://utir.dev/terms");
+    expect(screen.getByRole("link", { name: "Privacy" })).toHaveAttribute("href", "https://utir.dev/privacy");
+  });
+});

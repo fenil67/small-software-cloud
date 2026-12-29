@@ -384,6 +384,13 @@ activityAdminRouter.post(
       return;
     }
 
+    // A live account would keep its own data, and get new rows after the erase.
+    const { rowCount: accounts } = await pool.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [trimmedEmail]);
+    if (accounts) {
+      res.status(409).json({ error: "account_exists", message: "This person still has a Utir account. The account must be deleted first." });
+      return;
+    }
+
     // Resolve internal user ID for the admin actor
     const clerkUserId = req.sscAuth!.clerkUserId!;
     const { rows: userRows } = await pool.query<{ id: string }>(
@@ -455,24 +462,29 @@ activityAdminRouter.post(
         `DELETE FROM email_outbox WHERE lower(to_email) = lower($1)`,
         [trimmedEmail],
       );
-      // Also delete by actor_user_id if the user exists
-      await client.query(
-        `DELETE FROM email_outbox
-         WHERE actor_user_id IN (
-           SELECT id FROM users WHERE lower(email) = lower($1)
-         )`,
-        [trimmedEmail],
-      );
 
       // 4c. Delete their beta request
       await deleteBetaData(client, [trimmedEmail.toLowerCase()]);
 
-      // 5. Insert the erasure audit event (inside same transaction)
+      // 4d. Delete their sign-in codes, app access by email and workspace invitations
+      for (const table of ["email_otps", "pending_access", "workspace_invitations"]) {
+        await client.query(`DELETE FROM ${table} WHERE lower(email) = lower($1)`, [trimmedEmail]);
+      }
+
+      // 4e. Invitations they sent belong to other people: keep them, without the sender
+      await client.query(
+        `UPDATE workspace_invitations SET invited_by_name = '', invited_by_email = ''
+         WHERE lower(invited_by_email) = lower($1)`,
+        [trimmedEmail],
+      );
+
+      // 5. Insert the erasure audit event (inside same transaction). It says who and when,
+      // never whom: nothing derived from the email, a hash can be reversed or guessed.
       await recordActivityInTx(client, {
         eventType: ActivityEventType.ADMIN_PERSON_ERASED,
         actorType: "user",
         actorUserId,
-        metadata: { email_hash: Buffer.from(trimmedEmail.toLowerCase()).toString("base64").slice(0, 32) },
+        metadata: {},
       });
 
       await client.query("COMMIT");

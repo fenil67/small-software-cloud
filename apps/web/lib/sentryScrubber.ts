@@ -9,9 +9,10 @@
  *  - Request body (data)   -> removed
  *  - Cookies field         -> removed
  *  - Env vars              -> removed
- *  - Query params named code/token/key/secret/password/otp/state -> [REDACTED]
+ *  - Query params named code/token/key/secret/password/otp/state/ticket/redirect_url/__clerk* -> [REDACTED]
  *  - Bearer / FlyV1 / fm2_ / ssc_ / sk_* / pk_* tokens -> [REDACTED]
  *  - Email addresses       -> [email]
+ *  - The page address, error texts, and the names, URLs and headers of spans follow the same rules
  */
 
 export interface ScrubbableRequest {
@@ -29,6 +30,11 @@ export interface ScrubbableEvent {
   user?: Record<string, unknown>;
   extra?: Record<string, unknown>;
   message?: string;
+  exception?: { values?: Array<{ value?: string }> };
+  /** The name: a route, or the page address. */
+  transaction?: string;
+  contexts?: { trace?: { data?: Record<string, unknown> } };
+  spans?: Array<{ description?: string; data?: Record<string, unknown> }>;
 }
 
 export interface ScrubbableBreadcrumb {
@@ -55,11 +61,15 @@ const SENSITIVE_PARAMS = new Set([
   "api_key",
   "access_token",
   "refresh_token",
+  "ticket",
+  "redirect_url", // holds a whole URL, with its own parameters
 ]);
+
+const isSensitiveParam = (name: string) => SENSITIVE_PARAMS.has(name.toLowerCase()) || /^__clerk/i.test(name);
 
 export function scrubString(s: string): string {
   let out = s;
-  out = out.replace(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, "[email]");
+  out = out.replace(/[a-zA-Z0-9._%+\-]+(?:@|%40)[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, "[email]");
   out = out.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]");
   out = out.replace(/FlyV1\s+\S+/g, "FlyV1 [REDACTED]");
   out = out.replace(/\b(fm2_|fo1_)[A-Za-z0-9+/=_\-]+/g, "$1[REDACTED]");
@@ -69,22 +79,34 @@ export function scrubString(s: string): string {
   return out;
 }
 
+/** scrubString, plus the sensitive parameters of a URL or a bare query string. */
+function scrubUrl(s: string): string {
+  return scrubString(s.replace(/(^|[?&#])([^=&?#\s]+)=([^&#\s]*)/g, (full, sep, name) =>
+    isSensitiveParam(name) ? `${sep}${name}=[REDACTED]` : full,
+  ));
+}
+
+/** Span attributes, such as url.full, http.query and http.request.header.x_api_key. */
+function scrubAttributes(data: Record<string, unknown>): Record<string, unknown> {
+  const scrub = (v: unknown): unknown => typeof v === "string" ? scrubUrl(v) : Array.isArray(v) ? v.map(scrub) : v;
+  return Object.fromEntries(Object.entries(data).map(([k, v]) => {
+    const isHeader = k.toLowerCase().replace(/_/g, "-").split(".").some((part) => SENSITIVE_HEADERS.has(part));
+    return [k, isHeader ? "[REDACTED]" : scrub(v)];
+  }));
+}
+
 function scrubQueryString(
   qs: string | Record<string, string> | Array<[string, string]>,
 ): string | Record<string, string> | Array<[string, string]> {
-  if (typeof qs === "string") {
-    return qs.replace(/([?&])([^=&]+)=([^&]*)/g, (_full, sep, name, _value) =>
-      SENSITIVE_PARAMS.has(name.toLowerCase()) ? `${sep}${name}=[REDACTED]` : `${sep}${name}=${_value}`,
-    );
-  }
+  if (typeof qs === "string") return scrubUrl(qs);
   if (Array.isArray(qs)) {
     return qs.map(([k, v]) =>
-      SENSITIVE_PARAMS.has(k.toLowerCase()) ? [k, "[REDACTED]"] : [k, v],
+      isSensitiveParam(k) ? [k, "[REDACTED]"] : [k, v],
     ) as Array<[string, string]>;
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(qs)) {
-    out[k] = SENSITIVE_PARAMS.has(k.toLowerCase()) ? "[REDACTED]" : v;
+    out[k] = isSensitiveParam(k) ? "[REDACTED]" : v;
   }
   return out;
 }
@@ -95,7 +117,7 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
     if (req.headers) {
       const h: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers)) {
-        h[k] = SENSITIVE_HEADERS.has(k.toLowerCase()) ? "[REDACTED]" : v;
+        h[k] = SENSITIVE_HEADERS.has(k.toLowerCase()) ? "[REDACTED]" : scrubUrl(String(v));
       }
       (event as ScrubbableEvent).request = { ...req, headers: h };
     }
@@ -108,6 +130,9 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
     if (req.env !== undefined) {
       (event as ScrubbableEvent).request = { ...(event as ScrubbableEvent).request!, env: undefined };
     }
+    if (typeof req.url === "string") {
+      (event as ScrubbableEvent).request = { ...(event as ScrubbableEvent).request!, url: scrubUrl(req.url) };
+    }
     if (req.query_string !== undefined) {
       (event as ScrubbableEvent).request = {
         ...(event as ScrubbableEvent).request!,
@@ -117,6 +142,16 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
   }
   if (typeof event.message === "string") {
     (event as ScrubbableEvent).message = scrubString(event.message);
+  }
+  for (const e of event.exception?.values ?? []) {
+    if (typeof e.value === "string") e.value = scrubUrl(e.value);
+  }
+  if (typeof event.transaction === "string") (event as ScrubbableEvent).transaction = scrubUrl(event.transaction);
+  const trace = event.contexts?.trace;
+  if (trace?.data) trace.data = scrubAttributes(trace.data);
+  for (const span of event.spans ?? []) {
+    if (typeof span.description === "string") span.description = scrubUrl(span.description);
+    if (span.data) span.data = scrubAttributes(span.data);
   }
   return event;
 }
@@ -129,7 +164,7 @@ export function scrubBreadcrumb<T extends ScrubbableBreadcrumb>(bc: T): T {
   if (bc.data) {
     const d: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(bc.data)) {
-      d[k] = typeof v === "string" ? scrubString(v) : v;
+      d[k] = typeof v === "string" ? scrubUrl(v) : v;
     }
     (out as ScrubbableBreadcrumb).data = d;
   }
