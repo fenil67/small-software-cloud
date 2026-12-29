@@ -16,6 +16,7 @@ export default async function AppsPage() {
   let sharedApps: SharedApp[] = [];
   let error: string | null = null;
   let noActiveOrg = false;
+  let needsBetaAccess = false;
 
   await Promise.allSettled([
     apiFetch<App[]>("/v1/apps").then(d => { apps = d; }).catch(e => {
@@ -23,6 +24,10 @@ export default async function AppsPage() {
       const code   = (e as { code?: string }).code ?? "";
       if (status === 400 && code === "no_active_org") {
         noActiveOrg = true;
+        return;
+      }
+      if (code === "beta_access_required") {
+        needsBetaAccess = true;
         return;
       }
       console.error(`[apps] GET /v1/apps failed with status ${status}`);
@@ -34,6 +39,7 @@ export default async function AppsPage() {
   ]);
 
   if (noActiveOrg) redirect("/onboarding");
+  if (needsBetaAccess) redirect("/onboarding?new=1");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "32px" }}>

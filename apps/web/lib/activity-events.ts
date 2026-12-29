@@ -61,6 +61,10 @@ function appName(e: ActivityEventFields): string {
 }
 
 export const EVENT_META: Record<string, EventMeta> = {
+  'beta.submitted':          { chip: 'Admin',    label: 'Beta',        sentence: () => 'New beta request' },
+  'beta.approved':           { chip: 'Admin',    label: 'Beta',        sentence: () => 'Beta request approved' },
+  'beta.declined':           { chip: 'Admin',    label: 'Beta',        sentence: () => 'Beta request declined' },
+  'beta.deleted':            { chip: 'Admin',    label: 'Beta',        sentence: () => 'Beta request deleted' },
   'app.visit':               { chip: 'Visits',   label: 'Visit',       sentence: e => `${actor(e)} opened ${appName(e)}` },
   'access.refused':          { chip: 'Refused',  label: 'Refused',     labelColor: '--orange', labelWeight: 500, sentence: e => `${actor(e)} tried to open ${appName(e)}, not on the list` },
   'deploy.started':          { chip: 'Deploys',  label: 'Deploy',      sentence: e => `${actor(e)} started deploying ${appName(e)}` },

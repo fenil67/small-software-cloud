@@ -41,6 +41,21 @@ export default function PrivacyPage() {
             managed by Clerk, our identity provider.
           </p>
 
+          <h3>Beta access requests</h3>
+          <p>
+            When you request access to the private beta we collect your name,
+            email address, mobile number and its country, what you want to
+            build, which AI tool you use and, if you tell us, your company or
+            role. We also keep when you confirmed your age and accepted our
+            terms, and whether you agreed to calls and texts.
+          </p>
+          <p>
+            We use this to decide on access and to contact you about the beta.
+            We call or text you only if you agreed to it on the form. We keep
+            your request until you delete your Utir account or ask us to delete
+            it at <a href="mailto:privacy@utir.dev">privacy@utir.dev</a>.
+          </p>
+
           <h3>Deployment content</h3>
           <p>
             When you deploy an app we store the zip archive you upload, the
@@ -82,7 +97,7 @@ export default function PrivacyPage() {
           <ul>
             <li>
               <strong>This site:</strong> nothing unless you accept. Then the
-              pages you view, clicks on the sign-up links, the website that sent
+              pages you view, clicks on the &ldquo;Request beta access&rdquo; links, the website that sent
               you here (domain only) and campaign tags in the link.
             </li>
             <li>
@@ -191,7 +206,7 @@ export default function PrivacyPage() {
 
           <h2>Children</h2>
           <p>
-            Utir is not directed at children under 16. We do not knowingly
+            Utir is not directed at anyone under 18. We do not knowingly
             collect personal data from children. If you believe we have
             inadvertently collected such data, please contact us.
           </p>

@@ -14,6 +14,7 @@ import { requireAuth } from "../middleware/requireAuth";
 import { pool } from "../db";
 import { asyncHandler } from "../lib/asyncHandler";
 import { isAdminId } from "./admin";
+import { deleteBetaData } from "../lib/betaAccess";
 import {
   ActivityEventType,
   recordActivity,
@@ -462,6 +463,9 @@ activityAdminRouter.post(
          )`,
         [trimmedEmail],
       );
+
+      // 4c. Delete their beta request
+      await deleteBetaData(client, [trimmedEmail.toLowerCase()]);
 
       // 5. Insert the erasure audit event (inside same transaction)
       await recordActivityInTx(client, {

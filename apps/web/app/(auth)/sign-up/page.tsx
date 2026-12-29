@@ -199,6 +199,12 @@ export default function SignUpPage() {
               Sign in
             </a>
           </p>
+          <p className="mt-2 text-center text-xs text-fg-3">
+            Utir is in private beta.{" "}
+            <a href="/request-access" className="font-medium text-fg underline underline-offset-3">
+              Request access
+            </a>
+          </p>
         </>
       )}
 

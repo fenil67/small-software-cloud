@@ -129,6 +129,8 @@ import { proxyRouter } from "./routes/proxy";
 import { adminRouter, adminUsersRouter, adminWorkspacesRouter, validateAdminConfig } from "./routes/admin";
 import { activityAdminRouter, adminStatsRouter } from "./routes/activityAdmin";
 import { meRouter } from "./routes/me";
+import { betaRouter } from "./routes/beta";
+import { betaAdminRouter } from "./routes/betaAdmin";
 import { workspaceRouter } from "./routes/workspace";
 import { webhookRouter } from "./routes/webhooks";
 import { startReaper } from "./lib/reaper";
@@ -191,12 +193,14 @@ app.use("/v1/deployments", deploymentsRouter);
 app.use("/v1/proxy", proxyRouter);
 app.use("/v1/me", meRouter);
 app.use("/v1/workspace", workspaceRouter);
+app.use("/v1/beta", betaRouter);
 // Mount BEFORE /v1/admin so these routes return 404 to non-admins (C7)
 // (the existing adminRouter returns 403, which would leak endpoint existence)
 app.use("/v1/admin/stats", adminStatsRouter);
 app.use("/v1/admin/activity", activityAdminRouter);
 app.use("/v1/admin/users", adminUsersRouter);
 app.use("/v1/admin/workspaces", adminWorkspacesRouter);
+app.use("/v1/admin/beta", betaAdminRouter);
 app.use("/v1/admin", adminRouter);
 
 // ─── 404 fallback ────────────────────────────────────────────────────────────

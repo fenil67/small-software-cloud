@@ -80,6 +80,11 @@ export const ActivityEventType = {
   WORKSPACE_INVITE_DECLINED: "workspace_invite.declined",
   WORKSPACE_INVITE_REVOKED:  "workspace_invite.revoked",
   WORKSPACE_INVITE_EXPIRED:  "workspace_invite.expired",
+
+  BETA_REQUEST_SUBMITTED:   "beta.submitted",
+  BETA_REQUEST_APPROVED:    "beta.approved",
+  BETA_REQUEST_DECLINED:    "beta.declined",
+  BETA_REQUEST_DELETED:     "beta.deleted",
 } as const;
 
 export type ActivityEventTypeValue = (typeof ActivityEventType)[keyof typeof ActivityEventType];

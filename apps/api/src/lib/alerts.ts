@@ -29,7 +29,7 @@ interface DiscordResult {
  * failReason is "status <N>", "timeout", a Node.js error code (e.g. "ECONNREFUSED"),
  * or empty string on success.
  */
-function postToDiscord(
+export function postToDiscord(
   webhookUrl: string,
   body: { content: string },
 ): Promise<DiscordResult> {

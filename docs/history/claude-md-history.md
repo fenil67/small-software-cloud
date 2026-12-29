@@ -3,6 +3,8 @@
 Per-branch notes moved out of `CLAUDE.md` on 2026-12-28, word for word, newest first. They describe the code as it
 was then; rules and gotchas that still apply are in `CLAUDE.md`.
 
+- Latest branch: `fix/startup-watch-anchor` (2026-12-28): the startup watch and the crash alert count only the new version;
+  startup output is oldest first; dashboard dates use `LocalTime` (no hydration error).
 - Latest branch: `feat/posthog` (2026-12-28): PostHog analytics for the site (after consent), the dashboard (page views as
   route patterns) and the API (7 events from the activity log); `user_id` in `GET /v1/me`; CI also runs client, analytics and
   site tests.

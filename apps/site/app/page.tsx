@@ -78,10 +78,10 @@ export default function LandingPage() {
           </p>
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
             <SignUpLink
-              href={`${APP_URL}/sign-up`}
+              href={`${APP_URL}/request-access`}
               className="px-6 py-3 rounded-lg bg-accent text-accent-fg font-medium text-base hover:opacity-90 transition-opacity"
             >
-              Get started
+              Request beta access
             </SignUpLink>
             <Link
               href="/docs"
@@ -212,10 +212,10 @@ export default function LandingPage() {
               Create a workspace and deploy your first app in minutes.
             </p>
             <SignUpLink
-              href={`${APP_URL}/sign-up`}
+              href={`${APP_URL}/request-access`}
               className="inline-block px-8 py-3 rounded-lg bg-accent text-accent-fg font-medium hover:opacity-90 transition-opacity"
             >
-              Get started — it&apos;s free
+              Request beta access
             </SignUpLink>
           </div>
         </section>

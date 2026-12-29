@@ -1,5 +1,6 @@
 /**
- * GET /v1/me        → { is_admin: boolean, open_alert_count: number | null, user_id: string | null, … }
+ * GET /v1/me        → { is_admin: boolean, open_alert_count: number | null, user_id: string | null,
+ *                       can_create_workspace: boolean, … }
  * GET /v1/me/shared-apps → SharedApp[]
  *
  * Auth: Clerk session only. API key → 403.
@@ -11,9 +12,9 @@ import { asyncHandler } from "../lib/asyncHandler";
 import { pool } from "../db";
 import { isAdminId } from "./admin";
 import { normalizeAppUrl } from "../lib/appUrl";
-import { getUserOrgIds, ensureUser, deleteClerkUser, deleteClerkOrg } from "../lib/clerkSync";
+import { getUserOrgIds, ensureUser, canCreateWorkspace, getClerkUserVerifiedEmails, deleteClerkUser, deleteClerkOrg } from "../lib/clerkSync";
 import { deleteWorkspaceData, destroyWorkspaceFlyApps } from "../lib/workspaceDelete";
-import { deleteUserData } from "../lib/userDelete";
+import { deleteBetaDataOf, deleteUserData } from "../lib/userDelete";
 import { safeErr } from "../lib/safeErr";
 
 export const meRouter = Router();
@@ -66,7 +67,10 @@ meRouter.get(
       // Non-fatal: banner just won't show
     }
 
-    res.json({ is_admin, open_alert_count, pending_invitations_count, user_id });
+    // Same rule as the lock in ensureOrg. After ensureUser above, so the row exists.
+    const can_create_workspace = await canCreateWorkspace(clerkUserId);
+
+    res.json({ is_admin, open_alert_count, pending_invitations_count, user_id, can_create_workspace });
   }),
 );
 
@@ -229,6 +233,7 @@ meRouter.delete(
     if (!userRows[0]) {
       // Clerk-only account with no DB row — no DB cleanup needed.
       // Still delete from Clerk so the account is fully gone.
+      await deleteBetaDataOf(await getClerkUserVerifiedEmails(clerkUserId));
       let clerkDeleted = false;
       try {
         await deleteClerkUser(clerkUserId);
@@ -321,6 +326,7 @@ meRouter.delete(
     await deleteUserData(internalUserId, {
       clerkUserId,
       email: userEmail,
+      otherEmails: await getClerkUserVerifiedEmails(clerkUserId),
       requestId: `user.account_deleted:${internalUserId}`,
     });
 

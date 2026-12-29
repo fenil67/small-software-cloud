@@ -20,8 +20,8 @@ only people the owner shared it with can open it. Product name in all user-facin
 |---|---|---|
 | `apps/api` | Express API (TypeScript) | **npm** + `apps/api/package-lock.json`; Docker build on Railway |
 | `apps/api/src/routes` | HTTP routes | apps, appAccess, apiKeys, proxy, me, workspace, admin, activityAdmin, webhooks, intake, deployments, deployStream, health |
-| `apps/api/src/lib` | core logic | appUrl (ONE app-URL normalizer), clerkSync, workspaceDelete, userDelete, reconcile, activityLog, watchdog, reaper, flyMetrics, flyNetwork, githubUrl, zipValidate, childEnv, safeErr, dbGuard, email/ |
-| `apps/api/migrations` | SQL migrations 001…028 | run automatically on deploy (preDeployCommand) |
+| `apps/api/src/lib` | core logic | appUrl (ONE app-URL normalizer), clerkSync, workspaceDelete, userDelete, reconcile, activityLog, watchdog, reaper, flyMetrics, flyNetwork, betaAccess, githubUrl, zipValidate, childEnv, safeErr, dbGuard, email/ |
+| `apps/api/migrations` | SQL migrations 001…029 | run automatically on deploy (preDeployCommand) |
 | `apps/api/scripts` | `run-suite.sh`, `run-tests.ts`, `test-server.ts`, `fixtures/` | test-only code lives ONLY here |
 | `apps/api/src/scripts` | one-off ops scripts (e.g. `reconcile-deleted-orgs.ts`) | dry run by default |
 | `apps/web` | Next.js 16 dashboard | **pnpm**; read `apps/web/AGENTS.md` (Next 16 differs from training data) |
@@ -186,6 +186,8 @@ git status                                  # only files for this task
 - The end of a startup failure message (`startupEnvHint`) and the utir.json advice are matched word for word by the MCP
   (`splitAdvice`): change both sides together.
 - Published CLI/MCP versions stay in use: do not change the meaning of an existing API value, add a new one.
+- `ensureOrg` is the only place that inserts into `orgs`, and it holds the beta lock (403 `beta_access_required`). Test orgs
+  that do not exist yet need `/test/set-clerk-org-creator`. `POLICY_VERSION` must equal the date on the site's terms and privacy.
 - Invitations: never redeem a Clerk ticket for an email that already has an account. Never tell a visitor whether an email is
   on an app's access list. Email addresses are ASCII only, length-checked before any regex.
 - Build-time public variables (`VITE_`, `REACT_APP_`, `NEXT_PUBLIC_`, `PUBLIC_`) are the only values we store. Never add an
@@ -207,14 +209,14 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-28. Tests: API 2391, web 581, proxy 82, CLI 4, client 5, analytics 14, site 7. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-28. Tests: API 2480, web 604, proxy 82, CLI 4, client 5, analytics 14, site 9. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/startup-watch-anchor` (2026-12-28): the startup watch and the crash alert count only the new version;
-  startup output is oldest first; dashboard dates use `LocalTime` (no hydration error).
+- Latest branch: `feat/beta-access` (2026-12-28): invite-only beta. `/request-access` form, `/admin/beta`, and a lock in
+  `ensureOrg`: a new workspace needs a creator with `users.can_create_workspace` or an approved request.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token
