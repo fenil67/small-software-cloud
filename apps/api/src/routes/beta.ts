@@ -15,7 +15,7 @@ import { pool } from "../db";
 import { asyncHandler } from "../lib/asyncHandler";
 import { postToDiscord } from "../lib/alerts";
 import { ActivityEventType, recordActivityInTx } from "../lib/activityLog";
-import { POLICY_VERSION } from "../lib/betaAccess";
+import { BLOCKED_COUNTRIES, POLICY_VERSION } from "../lib/betaAccess";
 import { buildBetaCodeEmail } from "../lib/email/betaEmails";
 import { getEmailSender } from "../lib/email/sender";
 
@@ -83,7 +83,8 @@ function readPhone(v: unknown, country: unknown): { e164: string; country: strin
   if (typeof v !== "string" || v.length > 32) return null;
   if (typeof country !== "string" || !isSupportedCountry(country)) return null;
   const phone = parsePhoneNumberFromString(v, country);
-  return phone?.isValid() ? { e164: phone.number, country: phone.country ?? country } : null;
+  // No country: +800 and the like, which are not mobile numbers.
+  return phone?.isValid() && phone.country ? { e164: phone.number, country: phone.country } : null;
 }
 
 /** HMAC over address and code, so a hash is useless for any other address. */
@@ -153,6 +154,11 @@ betaRouter.post("/requests", asyncHandler(async (req: Request, res: Response) =>
   if (body.terms_accepted !== true) fields.push("terms_accepted");
   if (!email || !phone || fields.length > 0) {
     res.status(400).json({ error: "validation_error", fields, message: "Check the marked fields." });
+    return;
+  }
+  // The chosen country, and the one the number really belongs to.
+  if (BLOCKED_COUNTRIES.has(body.phone_country as string) || BLOCKED_COUNTRIES.has(phone.country)) {
+    res.status(400).json({ error: "country_not_available", fields: ["phone"], message: "The beta is not available in this country yet." });
     return;
   }
   if (requestEmailLimited(email)) { tooMany(res); return; }

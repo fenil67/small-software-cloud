@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import RequestAccessPage from "../page";
+import { BLOCKED_COUNTRIES } from "../../../../lib/beta-countries";
 
 const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
 let answers: Array<{ status: number; body: object } | Error> = [];
@@ -43,9 +44,36 @@ describe("/request-access", () => {
     expect(boxes).toHaveLength(3);
     for (const box of boxes) expect(box).not.toBeChecked();
     expect(screen.getByLabelText("Country code")).toHaveValue("US");
-    expect(screen.getByRole("option", { name: "United Kingdom (+44)" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "https://utir.dev/terms");
     expect(screen.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "https://utir.dev/privacy");
+  });
+
+  it("lists India and the United States first, then the rest by name, without the blocked countries", () => {
+    const options = screen.getAllByRole<HTMLOptionElement>("option");
+    const labels = options.map((o) => o.textContent!);
+    expect(labels.slice(0, 2)).toEqual(["India (+91)", "United States (+1)"]);
+    expect(labels.slice(2)).toEqual([...labels.slice(2)].sort((a, b) => a.localeCompare(b, "en")));
+    expect(options.filter((o) => BLOCKED_COUNTRIES.has(o.value))).toEqual([]);
+    expect(options.length).toBeGreaterThan(190);
+  });
+
+  it("a number from a blocked country is refused before a code is sent", async () => {
+    fill();
+    type("Mobile number", "+44 20 7946 0018");
+    click("Continue");
+    expect(await screen.findByText("The beta is not available in this country yet.")).toBeInTheDocument();
+    expect(calls).toEqual([]);
+    type("Mobile number", "1");
+    click("Continue");
+    expect(await screen.findByText("Enter a valid mobile number for this country.")).toBeInTheDocument();
+  });
+
+  it("shows the same message when the server refuses the country", async () => {
+    await toCode();
+    answers = [{ status: 400, body: { error: "country_not_available", fields: ["phone"], message: "RAW" } }];
+    click("Verify");
+    expect(await screen.findByText("The beta is not available in this country yet.")).toBeInTheDocument();
+    expect(screen.getByLabelText("First name")).toHaveValue("Zelda");
   });
 
   it("shows an error next to each field and sends nothing", async () => {
@@ -61,7 +89,7 @@ describe("/request-access", () => {
 
   it("checks the number for the chosen country and keeps what was typed", async () => {
     fill();
-    fireEvent.change(screen.getByLabelText("Country code"), { target: { value: "GB" } });
+    fireEvent.change(screen.getByLabelText("Country code"), { target: { value: "IN" } });
     click("Continue");
     expect(await screen.findByText("Enter a valid mobile number for this country.")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText("Mobile number")).toHaveFocus());

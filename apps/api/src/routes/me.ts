@@ -1,6 +1,7 @@
 /**
  * GET /v1/me        → { is_admin: boolean, open_alert_count: number | null, user_id: string | null,
- *                       can_create_workspace: boolean, … }
+ *                       can_create_workspace: boolean, terms_required: boolean, … }
+ * POST /v1/me/terms → records "18 or older" and the accepted Terms and Privacy Policy
  * GET /v1/me/shared-apps → SharedApp[]
  *
  * Auth: Clerk session only. API key → 403.
@@ -13,6 +14,7 @@ import { pool } from "../db";
 import { isAdminId } from "./admin";
 import { normalizeAppUrl } from "../lib/appUrl";
 import { getUserOrgIds, ensureUser, canCreateWorkspace, getClerkUserVerifiedEmails, deleteClerkUser, deleteClerkOrg } from "../lib/clerkSync";
+import { POLICY_VERSION } from "../lib/betaAccess";
 import { deleteWorkspaceData, destroyWorkspaceFlyApps } from "../lib/workspaceDelete";
 import { deleteBetaDataOf, deleteUserData } from "../lib/userDelete";
 import { safeErr } from "../lib/safeErr";
@@ -70,7 +72,66 @@ meRouter.get(
     // Same rule as the lock in ensureOrg. After ensureUser above, so the row exists.
     const can_create_workspace = await canCreateWorkspace(clerkUserId);
 
-    res.json({ is_admin, open_alert_count, pending_invitations_count, user_id, can_create_workspace });
+    const terms_required = await termsRequired(clerkUserId);
+
+    res.json({ is_admin, open_alert_count, pending_invitations_count, user_id, can_create_workspace, terms_required });
+  }),
+);
+
+// ── Terms and age ─────────────────────────────────────────────────────────────
+// Only the dashboard asks. API keys, the CLI and the MCP are never blocked by this.
+
+/**
+ * True when this user still has to accept the current policy version. Someone who
+ * accepted it on the beta form is not asked twice: those times are copied.
+ * Never throws and says no on an error, so nobody is locked out.
+ */
+async function termsRequired(clerkUserId: string): Promise<boolean> {
+  try {
+    const { rows } = await pool.query<{ accepted: boolean }>(
+      "SELECT policy_version IS NOT DISTINCT FROM $2 AS accepted FROM users WHERE clerk_user_id = $1",
+      [clerkUserId, POLICY_VERSION],
+    );
+    if (!rows[0] || rows[0].accepted) return false; // no row: the sync above failed
+
+    const { rowCount } = await pool.query(
+      `UPDATE users u
+       SET age_confirmed_at = b.age_confirmed_at, terms_accepted_at = b.terms_accepted_at, policy_version = b.policy_version
+       FROM (SELECT age_confirmed_at, terms_accepted_at, policy_version FROM beta_requests
+             WHERE email = ANY($2::text[]) AND policy_version = $3 LIMIT 1) b
+       WHERE u.clerk_user_id = $1`,
+      [clerkUserId, await getClerkUserVerifiedEmails(clerkUserId), POLICY_VERSION],
+    );
+    return !rowCount;
+  } catch (err) {
+    console.error("[me] terms check failed:", safeErr(err));
+    return false;
+  }
+}
+
+meRouter.post(
+  "/terms",
+  asyncHandler(async (req: Request, res: Response) => {
+    if (req.sscAuth?.type !== "clerk") {
+      res.status(403).json({ error: "clerk_session_required" });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const fields = ["age_confirmed", "terms_accepted"].filter((f) => body[f] !== true);
+    if (fields.length > 0) {
+      res.status(400).json({ error: "validation_error", fields, message: "Both confirmations are required." });
+      return;
+    }
+    const clerkUserId = req.sscAuth.clerkUserId!;
+    const accept = () => pool.query(
+      "UPDATE users SET age_confirmed_at = now(), terms_accepted_at = now(), policy_version = $2 WHERE clerk_user_id = $1",
+      [clerkUserId, POLICY_VERSION],
+    );
+    if (!(await accept()).rowCount) {
+      await ensureUser(clerkUserId);
+      await accept();
+    }
+    res.json({ ok: true });
   }),
 );
 

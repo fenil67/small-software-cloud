@@ -4,8 +4,13 @@ import Footer from "@/components/Footer";
 
 export const metadata: Metadata = {
   title: "Terms of Service",
-  description: "The terms that govern your access to and use of the Utir service.",
+  description: "The rules for using Utir during the private beta.",
 };
+
+const HELLO = <a href="mailto:hello@utir.dev">hello@utir.dev</a>;
+const PRIVACY = <a href="mailto:privacy@utir.dev">privacy@utir.dev</a>;
+const SECURITY = <a href="mailto:security@utir.dev">security@utir.dev</a>;
+const SUPPORT = <a href="mailto:support@utir.dev">support@utir.dev</a>;
 
 export default function TermsPage() {
   return (
@@ -13,91 +18,110 @@ export default function TermsPage() {
       <Header />
 
       <main className="mx-auto max-w-3xl px-6 py-16">
-        {/* Draft banner */}
-        <div className="mb-10 rounded-lg border border-line bg-surface px-5 py-4 text-sm text-fg-2">
-          <strong className="text-fg">Draft — under legal review.</strong>{" "}
-          These terms take effect when Utir opens to the public.
-        </div>
-
         <div className="prose-site">
           <h1 className="text-3xl font-semibold text-fg mb-2">Terms of Service</h1>
-          <p>Last updated: December 28, 2026</p>
+          <p>Last updated: December 29, 2026</p>
 
           <h2>Agreement</h2>
           <p>
-            These Terms of Service (&ldquo;Terms&rdquo;) govern your access to
-            and use of Utir, operated by{" "}
-            <strong>Utir</strong> (&ldquo;we&rdquo;,
-            &ldquo;our&rdquo;, &ldquo;us&rdquo;). By creating an account or
-            using the service you agree to these Terms. If you do not agree,
-            do not use the service.
+            These Terms of Service (&ldquo;Terms&rdquo;) are the agreement between you
+            and Utir (&ldquo;we&rdquo;, &ldquo;us&rdquo;). By creating an account or
+            using the service you agree to them. If you do not agree, do not use the
+            service.
+          </p>
+
+          <h2>Who can use Utir</h2>
+          <p>
+            You must be at least 18 years old. The beta is not offered to people
+            living in the European Union, the European Economic Area, the United
+            Kingdom or Switzerland.
           </p>
 
           <h2>The service</h2>
           <p>
-            Utir lets you deploy web applications to hosted infrastructure and
-            share access with invited users. The service is a private beta:
-            creating a workspace needs our approval, and features may change or
-            stop working while we test. We reserve the right to modify,
-            suspend, or discontinue any part of the service at any time with
-            reasonable notice.
+            Utir puts your web app online and lets you share it with the people you
+            invite. The service is a private beta: creating a workspace needs our
+            approval. We may change, pause or end any part of it, and we tell you in
+            advance when we can.
+          </p>
+
+          <h2>This is beta software</h2>
+          <p>
+            Utir may break, change or lose data.{" "}
+            <strong>Keep your own copy of your code and your data.</strong> Do not use
+            Utir for:
+          </p>
+          <ul>
+            <li>health records;</li>
+            <li>payment card data;</li>
+            <li>government ID numbers;</li>
+            <li>anything where a failure could hurt someone.</li>
+          </ul>
+
+          <h2>Price</h2>
+          <p>
+            The beta is free. There are no charges and we do not ask for a card. We
+            will tell you at least <strong>30 days</strong> before we start any paid
+            plan, and we will never charge you unless you agree to it first.
           </p>
 
           <h2>Your account</h2>
           <p>
-            You must be at least 18 years old to use the service. You are
-            responsible for maintaining the security of your account credentials
-            and for all activity that occurs under your account. Notify us
-            immediately at{" "}
-            <a href="mailto:hello@utir.dev">hello@utir.dev</a>{" "}
-            if you suspect unauthorised access.
+            Keep your sign-in and your API keys safe. You are responsible for what
+            happens under your account. If you think someone else is using it, email{" "}
+            {SECURITY} at once.
           </p>
 
           <h2>Acceptable use</h2>
-          <p>You must not use Utir to:</p>
+          <p>You must not use Utir for:</p>
           <ul>
-            <li>Deploy applications that are illegal under applicable law.</li>
-            <li>Distribute malware, spam, or phishing content.</li>
+            <li>anything illegal;</li>
+            <li>phishing, fake login pages or pretending to be someone else;</li>
+            <li>malware or spam;</li>
+            <li>crypto mining;</li>
             <li>
-              Attempt to compromise the security or integrity of the platform
-              or any other user&apos;s applications.
+              attacking or scanning other systems, or trying to break the security of
+              Utir or of another person&apos;s app;
             </li>
+            <li>proxies or open relays;</li>
+            <li>any sexual content involving minors;</li>
+            <li>content that infringes copyright or other rights;</li>
             <li>
-              Use the service in a way that imposes an unreasonable load on
-              shared infrastructure.
+              collecting personal data without permission, or taking data from other
+              people&apos;s apps without permission;
             </li>
-            <li>
-              Scrape or extract data from other users&apos; applications without
-              authorisation.
-            </li>
+            <li>putting an unreasonable load on systems shared with others.</li>
           </ul>
           <p>
-            We may suspend or terminate accounts that violate these rules
-            without prior notice.
+            If an app breaks these rules or puts others at risk, we may stop it at
+            once, and we may suspend or close the account behind it. We tell the owner
+            when we can.
           </p>
+
+          <h2>Report an app or a copyright problem</h2>
+          <p>Email {SECURITY} and include:</p>
+          <ul>
+            <li>the address (URL) of the app;</li>
+            <li>what is wrong, and a screenshot if you have one;</li>
+            <li>how we can reach you;</li>
+            <li>
+              for copyright: the work that was copied, where it appears in the app, and
+              a statement that you own the rights or act for the owner.
+            </li>
+          </ul>
 
           <h2>Your content</h2>
           <p>
-            You retain ownership of the application code and data you deploy.
-            By using the service you grant us a limited licence to host, build,
-            and serve your application as necessary to provide the service.
-            You represent that you have the rights to deploy your content and
-            that it does not infringe any third-party intellectual property
-            rights.
+            Your code and your data stay yours. You allow us to host, copy, build and
+            serve them, only as needed to run and protect the service. You confirm
+            that you have the rights to everything you deploy. You are responsible for
+            the personal data your app collects and for telling its users about it.
           </p>
 
-          <h2>Payments and billing</h2>
+          <h2>Our name and software</h2>
           <p>
-            You will be charged the price shown to you before you subscribe.
-            All fees are non-refundable unless required by applicable law. We
-            may change pricing with <strong>30 days</strong> notice.
-          </p>
-
-          <h2>Intellectual property</h2>
-          <p>
-            The Utir name, logo, and service (excluding your content) are owned
-            by <strong>Utir</strong>. Nothing in these Terms
-            grants you a right to use our trademarks or branding.
+            The Utir name, logo and service, without your content, belong to us. These
+            Terms do not give you the right to use our name or logo.
           </p>
 
           <h2>Disclaimer of warranties</h2>
@@ -124,13 +148,15 @@ export default function TermsPage() {
             content, or your violation of these Terms.
           </p>
 
-          <h2>Termination</h2>
+          <h2>Ending your account</h2>
           <p>
-            You may delete your account at any time from your workspace
-            settings. We may suspend or terminate your account for violations
-            of these Terms. Deployed apps and data are removed as described in
-            the{" "}
-            <a href="/privacy">Privacy Policy</a>.
+            You can delete an app, a workspace or your account at any time in the
+            dashboard; your account is under Settings. A deleted app is kept for 7
+            days, so it can be restored, and is then destroyed. When you delete a
+            workspace, or an account that is the only member of one, its apps are
+            destroyed right away. We may suspend or close your account if you break
+            these Terms. The <a href="/privacy">Privacy Policy</a> says what is removed
+            and what stays.
           </p>
 
           <h2>Governing law</h2>
@@ -143,16 +169,14 @@ export default function TermsPage() {
 
           <h2>Changes to these terms</h2>
           <p>
-            We may update these Terms from time to time. Material changes will
-            be communicated via email or a notice in the dashboard. Continued
-            use of the service after the effective date of the changes
-            constitutes acceptance of the revised Terms.
+            When we change these Terms, we change the date at the top, and the
+            dashboard asks you to accept the new version before you continue.
           </p>
 
           <h2>Contact</h2>
           <p>
-            For questions about these Terms, email us at{" "}
-            <a href="mailto:hello@utir.dev">hello@utir.dev</a>.
+            Questions about these Terms: {HELLO}. Help with Utir: {SUPPORT}. Your
+            personal data: {PRIVACY}.
           </p>
         </div>
       </main>

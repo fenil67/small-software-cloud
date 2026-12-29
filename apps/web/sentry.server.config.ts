@@ -8,7 +8,12 @@ if (dsn) {
     environment: process.env.RAILWAY_ENVIRONMENT_NAME ?? "development",
     release: process.env.RAILWAY_GIT_COMMIT_SHA,
     tracesSampleRate: 0.1,
+    // Without "static", Sentry 11 streams spans and never calls beforeSendTransaction.
+    traceLifecycle: "static",
     beforeSend(event) {
+      return scrubEvent(event);
+    },
+    beforeSendTransaction(event) {
       return scrubEvent(event);
     },
     beforeBreadcrumb(bc) {

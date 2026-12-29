@@ -176,13 +176,18 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
       if (!res.ok) {
         if (data.error === "rate_limit_exceeded" || data.error === "rate_limited") {
           setEraseError("Too many erase requests. Try again later.");
+        } else if (data.error === "account_exists") {
+          setEraseError("This person still has a Utir account. The account must be deleted first.");
         } else if (data.error === "validation_error") {
           setEraseError("Invalid email address.");
         } else {
           setEraseError("Something went wrong. Try again.");
         }
       } else {
-        setEraseMessage(`Removed ${data.erased ?? 0} events.`);
+        setEraseMessage(
+          `Removed ${data.erased ?? 0} events, and this person's sign-in codes, invitations, app access and emails. ` +
+          "Still to do by hand: values of public variables, and PostHog data.",
+        );
         setEraseEmail("");
         setEraseConfirm("");
       }
@@ -471,7 +476,7 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
               Erase a person
             </h2>
             <p style={{ fontSize: "14px", color: "var(--fg-2)", marginBottom: "24px" }}>
-              This removes all activity events associated with this email address. This action cannot be undone.
+              This removes the activity events, sign-in codes, invitations, app access and emails for this email address. This action cannot be undone.
             </p>
             <label style={{ display: "block", marginBottom: "12px" }}>
               <span style={{ fontSize: "13px", color: "var(--fg-2)", display: "block", marginBottom: "4px" }}>Email</span>

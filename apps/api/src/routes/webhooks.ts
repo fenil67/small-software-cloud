@@ -309,7 +309,7 @@ webhookRouter.post("/clerk", async (req: Request, res: Response): Promise<void> 
       });
     }
   } catch (err) {
-    console.error("[webhooks] event handling error:", err);
+    console.error("[webhooks] event handling error:", safeErr(err));
     res.status(500).json({ error: "internal_error" });
     return;
   }

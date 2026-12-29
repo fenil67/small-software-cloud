@@ -21,7 +21,7 @@ only people the owner shared it with can open it. Product name in all user-facin
 | `apps/api` | Express API (TypeScript) | **npm** + `apps/api/package-lock.json`; Docker build on Railway |
 | `apps/api/src/routes` | HTTP routes | apps, appAccess, apiKeys, proxy, me, workspace, admin, activityAdmin, webhooks, intake, deployments, deployStream, health |
 | `apps/api/src/lib` | core logic | appUrl (ONE app-URL normalizer), clerkSync, workspaceDelete, userDelete, reconcile, activityLog, watchdog, reaper, flyMetrics, flyNetwork, betaAccess, githubUrl, zipValidate, childEnv, safeErr, dbGuard, email/ |
-| `apps/api/migrations` | SQL migrations 001…029 | run automatically on deploy (preDeployCommand) |
+| `apps/api/migrations` | SQL migrations 001…031 | run automatically on deploy (preDeployCommand) |
 | `apps/api/scripts` | `run-suite.sh`, `run-tests.ts`, `test-server.ts`, `fixtures/` | test-only code lives ONLY here |
 | `apps/api/src/scripts` | one-off ops scripts (e.g. `reconcile-deleted-orgs.ts`) | dry run by default |
 | `apps/web` | Next.js 16 dashboard | **pnpm**; read `apps/web/AGENTS.md` (Next 16 differs from training data) |
@@ -187,7 +187,9 @@ git status                                  # only files for this task
   (`splitAdvice`): change both sides together.
 - Published CLI/MCP versions stay in use: do not change the meaning of an existing API value, add a new one.
 - `ensureOrg` is the only place that inserts into `orgs`, and it holds the beta lock (403 `beta_access_required`). Test orgs
-  that do not exist yet need `/test/set-clerk-org-creator`. `POLICY_VERSION` must equal the date on the site's terms and privacy.
+  that do not exist yet need `/test/set-clerk-org-creator`. `POLICY_VERSION` must equal the date on the site's terms and privacy;
+  a new value makes every user accept again in the dashboard (`TermsScreen`, never the API, CLI or MCP).
+- A change to what we store, log, send to a provider or delete also needs a change on the privacy page.
 - Invitations: never redeem a Clerk ticket for an email that already has an account. Never tell a visitor whether an email is
   on an app's access list. Email addresses are ASCII only, length-checked before any regex.
 - Build-time public variables (`VITE_`, `REACT_APP_`, `NEXT_PUBLIC_`, `PUBLIC_`) are the only values we store. Never add an
@@ -199,6 +201,8 @@ git status                                  # only files for this task
 **Web and site**
 - `apps/web/lib/buildCsp.ts` builds the CSP; `CSP_MODE=enforce` turns it from report-only to enforced. Proxy pages use
   nonces: no inline `style=""` or handlers.
+- Sentry 11 ignores `beforeSendTransaction` unless `traceLifecycle: "static"` is set. The API must not set `tracesSampleRate`,
+  not even to 0: a caller's `sentry-trace` header would then make it send speed data.
 - Dates in server-rendered dashboard components go through `components/dashboard/LocalTime.tsx`, never `toLocaleDateString`.
 - `apps/site` is a static export without Clerk. Analytics and its cookies start only after Accept in the banner.
 - Analytics (PostHog US, `NEXT_PUBLIC_POSTHOG_KEY` at build time for web and site, `POSTHOG_KEY` for the API; empty = off).
@@ -209,14 +213,14 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-28. Tests: API 2480, web 604, proxy 82, CLI 4, client 5, analytics 14, site 9. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-29. Tests: API 2511, web 631, proxy 82, CLI 4, client 5, analytics 14, site 10. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `feat/beta-access` (2026-12-28): invite-only beta. `/request-access` form, `/admin/beta`, and a lock in
-  `ensureOrg`: a new workspace needs a creator with `users.can_create_workspace` or an approved request.
+- Latest branch: `feat/legal-pages` (2026-12-29): privacy, terms and security pages checked against the code; `TermsScreen`
+  (18+ and Terms) for every user; the beta form refuses the EU, EEA, UK and Switzerland.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

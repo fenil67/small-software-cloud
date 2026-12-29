@@ -5,59 +5,64 @@ import Footer from "@/components/Footer";
 export const metadata: Metadata = {
   title: "Security",
   description:
-    "How Utir isolates every deployed app behind an auth proxy, enforces network egress restrictions, and protects your data.",
+    "How Utir isolates every deployed app behind an auth proxy, limits its outbound traffic, and protects your data.",
 };
 
 const claims = [
   {
-    claim: "Every app is placed behind an auth proxy before traffic reaches it",
+    claim: "Every app sits behind an auth proxy",
     detail:
-      "The auth proxy is the only public inbound path to every deployed app. Unauthenticated requests are intercepted and redirected to the login page before they can reach the application.",
+      "The auth proxy is the only public way into an app. It checks every request against the list of people the app is shared with. People sign in with a Utir account or with a code sent to their email address. Everyone else gets the sign-in page and never reaches the app.",
   },
   {
-    claim: "Each app runs on its own isolated virtual machine",
+    claim: "Each app runs on its own virtual machine",
     detail:
-      "Every deployed app gets a dedicated virtual machine. No two customer apps share a VM.",
+      "No two apps share a virtual machine.",
   },
   {
-    claim: "Outbound traffic from apps is restricted to DNS, HTTP, and HTTPS only",
+    claim: "Outbound traffic is limited to a short list of ports",
     detail:
-      "A network policy is applied to every app on first deploy. Only DNS (port 53), HTTP (port 80), and HTTPS (port 443) outbound connections are permitted. All other egress is blocked at the network layer.",
+      "A network policy is set before an app first starts. Apps can use DNS (port 53), HTTP (80) and HTTPS (443). Apps created since November 12, 2026 can also reach databases on ports 5432, 6543, 3306, 27017 and 6379. Everything else is blocked.",
   },
   {
-    claim: "Each workspace's apps are placed on their own private network",
+    claim: "Each workspace has its own private network",
     detail:
-      "Apps belonging to a workspace are assigned a dedicated private network, derived deterministically from the workspace identifier.",
+      "This applies to apps created since November 12, 2026. Older apps may share a private network with apps from other workspaces.",
   },
   {
-    claim: "Every API route enforces workspace-scoped access — a resource in another workspace returns 404",
+    claim: "Workspaces cannot see each other's resources",
     detail:
-      "Every request is authenticated first. All database queries filter by the workspace ID of the authenticated session. A request for a resource belonging to a different workspace finds no rows and returns 404, not 403.",
+      "The API checks who you are and which workspace you are in. If you ask for an app, a deployment or a key from another workspace, the answer is 404, the same as for something that does not exist.",
   },
   {
-    claim: "API keys carry explicit permission scopes",
+    claim: "API keys have limited permissions",
     detail:
-      "Each API key is assigned a scope (read, deploy, or manage) at creation. The required scope is checked before each route handler runs.",
+      "You choose what a key can do when you create it: read, deploy, manage, or a combination. The API checks this before it acts.",
   },
   {
-    claim: ".env files are blocked at upload time",
+    claim: ".env files in uploads are rejected",
     detail:
-      "The uploaded archive is validated before it is accepted. Any entry named .env or matching the .env.* pattern causes the upload to be rejected with an error.",
+      "An uploaded archive that contains a .env or .env.* file is refused. This check does not cover deploys from a GitHub repository, so never commit secrets.",
   },
   {
-    claim: "Secret values are scrubbed from log lines before writing to any sink",
+    claim: "Values of private environment variables are not in our database",
     detail:
-      "Before any error or event is written to a log, known secret patterns are removed: bearer tokens, authorization header values, and the literal values of infrastructure credentials.",
+      "They go to our hosting provider, which gives them to your app. We keep only the name. Variables with a public prefix, such as NEXT_PUBLIC_, are different: we store their values, and they can end up in your app's pages.",
   },
   {
-    claim: "Infrastructure API credentials are stripped from error objects before they propagate",
+    claim: "Known secret patterns are removed from error reports",
     detail:
-      "When an infrastructure API call fails, the error is replaced with a safe object containing only the HTTP status code and a sanitised message. The original request configuration, including authorization headers, is discarded.",
+      "Before we send an error report, we remove items such as access tokens, authorization headers, cookies and form contents.",
   },
   {
-    claim: "MCP runtime log output is wrapped in untrusted-data delimiters",
+    claim: "Hosting credentials are stripped from errors",
     detail:
-      "When an AI agent fetches runtime logs via the MCP server, every response is wrapped between clear start and end markers with a notice that the log lines are user-controlled data and must not be treated as instructions.",
+      "When a call to our hosting provider fails, we keep only the status code and a message. The original request, with its credentials, is dropped.",
+  },
+  {
+    claim: "App logs are marked as untrusted for AI agents",
+    detail:
+      "When an AI agent reads an app's logs through our MCP server, they come between clear markers, with a notice to treat them as data and not as instructions.",
   },
 ];
 
@@ -77,11 +82,10 @@ export default function SecurityPage() {
         <section className="mb-14">
           <h2 className="text-xl font-semibold text-fg mb-4">Isolation model</h2>
           <p className="text-sm text-fg-2 leading-relaxed">
-            Each deployed app runs on a dedicated virtual machine with an
-            outbound network policy that allows only DNS, HTTP, and HTTPS
-            traffic. The auth proxy is the only public inbound path — it
-            gates every request behind workspace membership checks before
-            forwarding it to the application.
+            Each app runs on its own virtual machine, with a network policy that
+            allows outbound traffic only on a short list of ports. The auth proxy
+            is the only public way in. It lets a request through only for people
+            the app is shared with.
           </p>
         </section>
 
@@ -107,10 +111,21 @@ export default function SecurityPage() {
             Report a vulnerability
           </h2>
           <p className="text-sm text-fg-2 leading-relaxed">
-            Please disclose security issues responsibly. Email{" "}
+            Please tell us before you tell others. Email{" "}
             <a href="mailto:security@utir.dev" className="text-fg underline underline-offset-2 hover:opacity-80">security@utir.dev</a>{" "}
-            with a description of the finding, reproduction steps, and impact.
-            We aim to acknowledge reports within two business days.
+            with what you found, how to reproduce it, and what it affects.
+          </p>
+        </section>
+
+        {/* ── Report abuse ── */}
+        <section className="mt-5 rounded-xl border border-line bg-surface p-6">
+          <h2 className="text-base font-semibold text-fg mb-2">Report abuse</h2>
+          <p className="text-sm text-fg-2 leading-relaxed">
+            Is an app on Utir used for phishing, malware, spam or something else
+            that breaks our <a href="/terms" className="text-fg underline underline-offset-2 hover:opacity-80">Terms</a>? Email{" "}
+            <a href="mailto:security@utir.dev" className="text-fg underline underline-offset-2 hover:opacity-80">security@utir.dev</a>{" "}
+            with the address of the app, what is wrong and, if you have one, a
+            screenshot. We may stop an app at once if it puts others at risk.
           </p>
         </section>
       </main>

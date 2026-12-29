@@ -62,11 +62,12 @@ process.env.CLERK_WEBHOOK_SIGNING_SECRET = _TEST_WEBHOOK_SECRET;
 
 // ── Log capture (intercept console.error BEFORE any module imports) ───────────
 // Section N drains these to verify no secret leaks in error logs.
+const { format } = require("util") as typeof import("util"); // eslint-disable-line @typescript-eslint/no-require-imports
 const _recentErrorLogs: string[] = [];
 const _origConsoleError = console.error.bind(console);
 console.error = (...args: unknown[]) => {
   _recentErrorLogs.push(
-    args.map((a) => (typeof a === "string" ? a : String(a))).join(" "),
+    format(...args), // the text the real console prints, with an error's own fields
   );
   if (_recentErrorLogs.length > 200) _recentErrorLogs.shift();
   _origConsoleError(...args);
@@ -99,6 +100,7 @@ import { setShuttingDownForTest, activeDeployCount, runGracefulShutdown, pruneFi
 import { purgeDeletedApps, stopDeletedApps } from "../src/lib/softDelete";
 import { runReconcile, ClerkOrgCheck } from "../src/lib/reconcile";
 import { eventBus } from "../src/lib/eventBus";
+import { AxiosError, AxiosHeaders } from "axios";
 import { pool } from "../src/db";
 import { requestIdMiddleware, errorHandlerMiddleware } from "../src/middleware/errorHandler";
 
@@ -1210,6 +1212,22 @@ app.post("/test/run-proxy-code-reaper", async (_req, res) => {
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }
+});
+
+// POST /test/fail-next-query { match, key }
+// The next query containing `match` fails like a refused Clerk call: an axios error
+// that carries `key` in its request headers.
+app.post("/test/fail-next-query", (req, res) => {
+  const { match, key } = req.body as { match: string; key: string };
+  const realQuery = pool.query;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (pool as any).query = (...args: any[]) => {
+    if (!String(args[0]).includes(match)) return (realQuery as any).apply(pool, args);
+    pool.query = realQuery;
+    const config = { url: "https://api.clerk.com/v1/users", headers: new AxiosHeaders({ Authorization: `Bearer ${key}` }) };
+    return Promise.reject(new AxiosError("Request failed with status code 401", "ERR_BAD_REQUEST", config));
+  };
+  res.json({ ok: true });
 });
 
 // GET /test/drain-logs

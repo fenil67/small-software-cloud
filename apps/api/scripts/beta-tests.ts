@@ -8,7 +8,7 @@ import os from "os";
 import path from "path";
 import FormData from "form-data";
 import type { Pool } from "pg";
-import { POLICY_VERSION } from "../src/lib/betaAccess";
+import { BLOCKED_COUNTRIES, POLICY_VERSION } from "../src/lib/betaAccess";
 import { generateApiKey } from "../src/lib/apiKeys";
 import { scrubBreadcrumb, scrubEvent } from "../src/lib/sentryScrubber";
 
@@ -188,8 +188,27 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
       check(r.status === 400 && r.body.error === "validation_error" && same(r.body.fields, [field]) && !(await row("fields@beta.test")),
         `rejected on the server: ${field} = ${(JSON.stringify(Object.values(extra)[0]) ?? "missing").slice(0, 20)}`, r);
     }
-    const intl = await post("/v1/beta/requests", { ...FORM, email: "fields@beta.test", code, phone: "020 7946 0018", phone_country: "GB" });
-    check(intl.status === 200 && (await row("fields@beta.test")).phone_e164 === "+442079460018", "invalid fields do not use up the code; a UK number is stored as E.164", intl);
+    const intl = await post("/v1/beta/requests", { ...FORM, email: "fields@beta.test", code, phone: "098765 43210", phone_country: "IN" });
+    check(intl.status === 200 && (await row("fields@beta.test")).phone_e164 === "+919876543210", "invalid fields do not use up the code; an Indian number is stored as E.164", intl);
+
+    // ── Countries ──
+    const eu = await getCode("eu@beta.test");
+    const euCases: Array<[string, object]> = [
+      ["a UK number under UK", { phone: "020 7946 0018", phone_country: "GB" }],
+      ["a German number under US", { phone: "+49 30 12345678", phone_country: "US" }],
+      ["a US number under France", { phone: "+1 312 555 0142", phone_country: "FR" }],
+      ["a Guernsey number under US", { phone: "+44 7781 123456", phone_country: "US" }],
+    ];
+    for (const [what, extra] of euCases) {
+      const r = await post("/v1/beta/requests", { ...FORM, email: "eu@beta.test", code: eu.code, ...extra });
+      check(r.status === 400 && r.body.error === "country_not_available" && same(r.body.fields, ["phone"])
+        && r.body.message === "The beta is not available in this country yet." && !(await row("eu@beta.test")), `country refused: ${what}`, r);
+    }
+    const noCountry = await post("/v1/beta/requests", { ...FORM, email: "eu@beta.test", code: eu.code, phone: "+800 1234 5678" });
+    check(noCountry.status === 400 && same(noCountry.body.fields, ["phone"]), "a number of no country is refused", noCountry);
+    const webList = fs.readFileSync(path.join(__dirname, "../../web/lib/beta-countries.ts"), "utf8").match(/"[A-Z]{2}"/g)!.map((c) => c.slice(1, 3));
+    check(BLOCKED_COUNTRIES.size === 43 && same([...webList].sort(), [...BLOCKED_COUNTRIES].sort()), "the web and the API block the same countries", webList);
+    await post("/test/reset-beta-limits");
 
     await emails();
     const botCode = await post("/v1/beta/code", { email: "bot@beta.test", contact_url: "http://spam" });
@@ -261,7 +280,8 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
     const log = (await pool.query("SELECT event_type, actor_type, actor_email, ip, user_agent, target_id, metadata FROM activity_events WHERE event_type LIKE 'beta.%'")).rows;
     const count = (t: string, target: string) => log.filter((e) => e.event_type === `beta.${t}` && e.target_id === target).length;
     check(count("submitted", id) === 1 && count("approved", id) === 1 && count("declined", no) === 1 && count("deleted", gone) === 1, "activity log: submitted, approved, declined, deleted once each", log);
-    check(!PRIVATE.test(JSON.stringify(log)) && !JSON.stringify(log).includes("@") && log.every((e) => e.ip === null && e.user_agent === null), "activity log: ids only", log);
+    const logText = JSON.stringify(log).replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "id"); // a random id can contain "312"
+    check(!PRIVATE.test(logText) && !logText.includes("@") && log.every((e) => e.ip === null && e.user_agent === null), "activity log: ids only", log);
   }
 
   // ── The lock ──
@@ -349,6 +369,58 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
     check(stillFine.status === 200, "a Clerk error does not touch an existing workspace", stillFine);
   }
 
+  // ── 18+ and Terms, for every user ──
+  {
+    const terms = (u: string, body: unknown) => post("/v1/me/terms", body, as(u));
+    const required = async (u: string) => (await request("GET", "/v1/me", { headers: as(u) })).body.terms_required;
+    const user = (u: string) => one("SELECT age_confirmed_at AS age, terms_accepted_at AS terms, policy_version AS v FROM users WHERE clerk_user_id = $1", [u]);
+    const YES = { age_confirmed: true, terms_accepted: true };
+
+    await pool.query("INSERT INTO users (clerk_user_id, email) VALUES ('ba_t1', 't1@beta.test')"); // an existing user
+    await clerkUser("ba_t1", "t1@beta.test");
+    check((await required("ba_t1")) === true, "terms: an existing user has to accept");
+    for (const body of [{}, { age_confirmed: true }, { terms_accepted: true }, { age_confirmed: "true", terms_accepted: true }, { age_confirmed: true, terms_accepted: 1 }, { ...YES, age_confirmed: false }]) {
+      const r = await terms("ba_t1", body);
+      check(r.status === 400 && r.body.error === "validation_error" && (await user("ba_t1")).v === null, `terms: refused ${JSON.stringify(body)}`, r);
+    }
+    const accepted = await terms("ba_t1", { ...YES, age_confirmed_at: "2001-01-01", policy_version: "x" });
+    const saved = await user("ba_t1");
+    check(accepted.status === 200 && saved.v === POLICY_VERSION && [saved.age, saved.terms].every((t) => Math.abs(Date.now() - t.getTime()) < 60_000),
+      "terms: the server sets the times and the version", [accepted, saved]);
+    check((await required("ba_t1")) === false, "terms: not asked again");
+    await pool.query("UPDATE users SET policy_version = '2026-01-01' WHERE clerk_user_id = 'ba_t1'");
+    check((await required("ba_t1")) === true, "terms: asked again for a new version");
+
+    await clerkUser("ba_t2", "t2@beta.test");
+    const fresh = await terms("ba_t2", YES);
+    check(fresh.status === 200 && (await user("ba_t2")).v === POLICY_VERSION, "terms: works before the first /v1/me", fresh);
+
+    await submit("t3@beta.test");
+    await pool.query("UPDATE beta_requests SET age_confirmed_at = '2026-12-29T01:00:00Z', terms_accepted_at = '2026-12-29T02:00:00Z' WHERE email = 't3@beta.test'");
+    await clerkUser("ba_t3", "other3@beta.test", ["t3@beta.test"]);
+    const copied = [await required("ba_t3"), await user("ba_t3")];
+    check(copied[0] === false && copied[1].v === POLICY_VERSION && copied[1].age.toISOString() === "2026-12-29T01:00:00.000Z" && copied[1].terms.toISOString() === "2026-12-29T02:00:00.000Z",
+      "terms: accepted on the beta form → times copied, not asked", copied);
+    await submit("t4@beta.test");
+    await pool.query("UPDATE beta_requests SET policy_version = '2026-01-01' WHERE email = 't4@beta.test'");
+    await clerkUser("ba_t4", "t4@beta.test");
+    check((await required("ba_t4")) === true, "terms: an older version on the beta form does not count");
+    await submit("t5@beta.test");
+    await clerkUser("ba_t5", "t5@beta.test", [], false);
+    check((await required("ba_t5")) === true, "terms: an unverified address does not count");
+
+    await post("/test/set-clerk-user-error", { userId: "ba_t6", httpStatus: 500 });
+    check((await required("ba_t6")) === false, "terms: no lock-out when Clerk is down");
+
+    const org = await one("SELECT id FROM orgs WHERE clerk_org_id = 'ba-key-org'");
+    const k = generateApiKey();
+    await pool.query("INSERT INTO api_keys (key_prefix, key_hash, org_id, name, scopes, created_by) VALUES ($1,$2,$3,'ba-t','{read,deploy,manage}',(SELECT id FROM users WHERE clerk_user_id = 'ba_t1'))", [k.keyPrefix, k.keyHash, org.id]);
+    const key = { Authorization: `Bearer ${k.fullKey}` };
+    const apps = await request("GET", "/v1/apps", { headers: key });
+    const byKey = await post("/v1/me/terms", YES, key);
+    check(apps.status === 200 && byKey.status === 403, "terms: API keys keep working without acceptance, and cannot accept", [apps.status, byKey]);
+  }
+
   // ── Deletion ──
   {
     const left = async (email: string) => (await one("SELECT (SELECT COUNT(*) FROM beta_requests WHERE email = $1)::int + (SELECT COUNT(*) FROM beta_codes WHERE email = $1)::int AS n", [email])).n;
@@ -372,8 +444,56 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
     check((await left("del3@beta.test")) === 0, "also when Clerk reports the deletion (webhook path)");
 
     await submit("erase@beta.test");
+    const app = await one(`WITH o AS (INSERT INTO orgs (clerk_org_id, name, slug) VALUES ('ba_erase_org', 'Erase', 'ba-erase') RETURNING id)
+      INSERT INTO apps (org_id, name, slug) SELECT id, 'ba-erase', 'ba-erase' FROM o RETURNING id, org_id`);
+    for (const e of ["erase@beta.test", "keep@beta.test"]) {
+      await pool.query("INSERT INTO email_otps (app_id, email, code_hash, expires_at) VALUES ($1, $2, 'x', now() + INTERVAL '10 minutes')", [app.id, e]);
+      await pool.query("INSERT INTO pending_access (app_id, email) VALUES ($1, $2)", [app.id, e]);
+      await pool.query("INSERT INTO workspace_invitations (org_id, email, invited_by_name, invited_by_email) VALUES ($1, $2, 'Zelda', $3)",
+        [app.org_id, e, e === "keep@beta.test" ? "erase@beta.test" : "keep@beta.test"]);
+    }
+    const tied = async (email: string) => same(await one(`SELECT (SELECT COUNT(*)::int FROM email_otps WHERE email = $1) AS codes,
+      (SELECT COUNT(*)::int FROM pending_access WHERE email = $1) AS access, (SELECT COUNT(*)::int FROM workspace_invitations WHERE email = $1) AS invites`, [email]),
+      { codes: 1, access: 1, invites: 1 });
+    const eraseEvents = async () => (await pool.query("SELECT * FROM activity_events WHERE event_type = 'admin.person_erased' ORDER BY occurred_at DESC")).rows;
+
+    await pool.query("INSERT INTO users (clerk_user_id, email) VALUES ('ba_erase', 'ERASE@beta.test')");
+    const before = (await eraseEvents()).length;
+    const refusedErase = await post("/v1/admin/activity/erase", { email: "erase@beta.test" }, ADMIN);
+    check(refusedErase.status === 409 && refusedErase.body.error === "account_exists" && /account must be deleted first/.test(refusedErase.body.message)
+      && (await left("erase@beta.test")) > 0 && (await tied("erase@beta.test")) && (await eraseEvents()).length === before,
+      "erase: refused while the account exists, and nothing is deleted", refusedErase);
+    await pool.query("DELETE FROM users WHERE clerk_user_id = 'ba_erase'");
+
     const erased = await post("/v1/admin/activity/erase", { email: "Erase@beta.test" }, ADMIN);
     check(erased.status === 200 && (await left("erase@beta.test")) === 0, "also with the admin's erase-a-person", erased);
+    const rest = await one("SELECT (SELECT COUNT(*) FROM email_otps WHERE email = $1)::int AS codes, (SELECT COUNT(*) FROM pending_access WHERE email = $1)::int AS access, (SELECT COUNT(*) FROM workspace_invitations WHERE email = $1)::int AS invites", ["erase@beta.test"]);
+    check(same(rest, { codes: 0, access: 0, invites: 0 }), "erase: sign-in codes, app access and invitations for the address are gone", rest);
+    const kept = await one("SELECT invited_by_name AS n, invited_by_email AS e FROM workspace_invitations WHERE email = 'keep@beta.test'");
+    check((await tied("keep@beta.test")) && same(kept, { n: "", e: "" }) && !!(await one("SELECT 1 FROM apps WHERE id = $1", [app.id])),
+      "erase: another person's stay, without the erased sender's name, and so does the app", kept);
+
+    // Only who and when. An encoded or hashed address could be turned back.
+    const [event] = await eraseEvents();
+    const age = Date.now() - new Date(event.occurred_at).getTime();
+    check((await eraseEvents()).length === before + 1 && same(event.metadata, {}) && event.target_id === null
+      && event.actor_email === (await one("SELECT email FROM users WHERE clerk_user_id = 'user_admintest1'")).email && age < 60_000,
+      "erase: the event says who and when, and holds nothing made from the address", event);
+
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const add = async (type: string) => (await db.query("INSERT INTO activity_events (event_type, actor_type, metadata) VALUES ($1, 'user', $2) RETURNING id", [type, { email_hash: "x", other: 1 }])).rows[0].id;
+      const ids = [await add("admin.person_erased"), await add("app.created")];
+      await db.query(fs.readFileSync(path.join(__dirname, "../migrations/031_erase_event_hash.sql"), "utf8"));
+      const { rows } = await db.query("SELECT metadata FROM activity_events WHERE id = ANY($1) ORDER BY event_type", [ids]);
+      check(same(rows.map((r) => r.metadata.email_hash ?? null), [null, "x"]) && rows.every((r) => r.metadata.other === 1), "migration 031: removes email_hash from erase events only", rows);
+      const locked = await db.query("UPDATE activity_events SET metadata = '{}' WHERE id = ANY($1)", [ids]).then(() => false, () => true);
+      check(locked, "migration 031: the activity log is append-only again afterwards");
+    } finally {
+      await db.query("ROLLBACK");
+      db.release();
+    }
 
     await pool.query("INSERT INTO beta_codes (email, code_hash, expires_at) VALUES ('reap@beta.test','x', now() - INTERVAL '2 hours'), ('stay@beta.test','x', now())");
     await post("/test/run-beta-code-reaper");
@@ -383,6 +503,23 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
 
   // ── Privacy ──
   {
+    const fakeKey = "FAKEKEY000EXAMPLE";
+    const body = { type: "organization.deleted", data: { id: "ba_no_such_org" } };
+    const sign = (await post("/test/sign-webhook-event", { body })).body;
+    await drainLogs();
+    await post("/test/fail-next-query", { match: "FROM orgs WHERE clerk_org_id", key: fakeKey });
+    const hook = await post("/v1/webhooks/clerk", body, { "svix-id": sign.svixId, "svix-timestamp": sign.svixTimestamp, "svix-signature": sign.svixSignature });
+    const hookLogs = await drainLogs();
+    check(hook.status >= 200 && hookLogs.includes("[webhooks] event handling error") && hookLogs.includes("status code 401") && !hookLogs.includes(fakeKey),
+      "a failed webhook logs the error without the key in its request", hookLogs);
+
+    const speed = JSON.stringify(scrubEvent({
+      request: { url: `https://x/a?token=${fakeKey}`, query_string: `code=${fakeKey}` }, exception: { values: [{ value: "no user zelda@beta.test" }] },
+      spans: [{ description: `GET https://x/?token=${fakeKey}`, data: { "url.full": `https://x/?token=${fakeKey}` } }],
+    }));
+    check(!speed.includes(fakeKey) && !PRIVATE.test(speed), "the API's Sentry scrubber covers addresses, error texts and spans", speed);
+    check(!/^\s*tracesSampleRate/m.test(fs.readFileSync(path.join(__dirname, "../src/lib/sentry.ts"), "utf8")), "the API sends Sentry no speed data");
+
     await drainLogs();
     await submit("logs@beta.test");
     await request("POST", "/v1/beta/requests", { headers: { "Content-Type": "application/json" }, body: '{"email": zelda@beta.test, "phone": "3125550142"}' });
