@@ -59,4 +59,11 @@ describe("sign-up sign-in link preserves redirect_url", () => {
     const link = screen.getByRole("link", { name: /sign in/i });
     expect(link.getAttribute("href")).toBe("/sign-in");
   });
+
+  it("says Utir is in private beta, with a link to request access", () => {
+    mockSearchParams.mockReturnValue(new URLSearchParams(""));
+    render(<SignUpPage />);
+    expect(screen.getByText(/private beta/i)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Request access" }).getAttribute("href")).toBe("/request-access");
+  });
 });

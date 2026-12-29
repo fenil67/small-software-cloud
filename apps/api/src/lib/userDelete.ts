@@ -5,6 +5,7 @@
  *   1. Revoke all API keys created by this user (across all orgs)
  *   2. NULL out nullable FKs pointing to this user so the users row can be deleted
  *   3. Delete app_access rows for this user
+ *   3b. Delete the beta request and its codes for the account's email addresses
  *   4. Delete the users row (org_members cascade-deletes via FK ON DELETE CASCADE)
  *   5. Write user.account_deleted activity event
  *
@@ -19,15 +20,37 @@
 import { pool } from "../db";
 import { ActivityEventType, recordActivityInTx } from "./activityLog";
 import { safeErr } from "./safeErr";
+import { deleteBetaData } from "./betaAccess";
 
 export interface DeleteUserActorInfo {
   clerkUserId?: string | null;
   email?: string | null;
+  /** The account's other verified addresses, when Clerk could still be asked. */
+  otherEmails?: string[];
   requestId?: string | null;
 }
 
 export interface DeleteUserResult {
   keys_revoked: number;
+}
+
+/** deleteBetaData in its own transaction, for an account we have no users row for. */
+export async function deleteBetaDataOf(emails: string[]): Promise<void> {
+  if (emails.length === 0) {
+    console.error("[userDelete] no verified email known; beta request not looked up");
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await deleteBetaData(client, emails);
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function deleteUserData(
@@ -92,6 +115,13 @@ export async function deleteUserData(
       "DELETE FROM app_access WHERE user_id = $1",
       [internalUserId],
     );
+
+    // Step 3b: The beta request. users.email is the last verified primary address we saw
+    // (empty when there was none); the webhook has nothing better, Clerk's copy is gone.
+    const { rows: own } = await client.query<{ email: string | null }>("SELECT email FROM users WHERE id = $1", [internalUserId]);
+    const emails = [...new Set([own[0]?.email?.toLowerCase(), ...(actor?.otherEmails ?? [])])].filter((e): e is string => !!e);
+    if (emails.length > 0) await deleteBetaData(client, emails);
+    else console.error(`[userDelete] no email known for user ${internalUserId}; beta request not looked up`);
 
     // Step 4: Delete the user record.
     // org_members rows with user_id = $1 are cascade-deleted by the FK constraint

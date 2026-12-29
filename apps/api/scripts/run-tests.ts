@@ -38,6 +38,7 @@ import { runStorageTests } from "./storage-tests";
 import { runEnvPendingTests } from "./env-pending-tests";
 import { runKeptAppTests } from "./kept-app-tests";
 import { runAnalyticsTests } from "./analytics-tests";
+import { runBetaTests } from "./beta-tests";
 import { runStartupWatchTests } from "./startup-watch-tests";
 
 const BASE_URL = `http://localhost:${process.env.TEST_PORT ?? "4099"}`;
@@ -13418,6 +13419,9 @@ async function main(): Promise<void> {
   section("AN: product analytics from the activity log");
   await runAnalyticsTests({ pool, ok, fail, request, buildZip, pollDeployment });
 
+  section("BA: invite-only beta: request form, admin decisions, workspace lock");
+  await runBetaTests({ pool, ok, fail, request, buildZip });
+
   section("SW: the startup watch counts only the new version");
   await runStartupWatchTests({ pool, ok, fail, request, buildZip, pollDeployment });
 
@@ -13747,9 +13751,10 @@ async function main(): Promise<void> {
       };
       // Ensure the user exists so ensureUser doesn't fail
       await pool.query(
-        "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT (clerk_user_id) DO NOTHING",
+        "INSERT INTO users (clerk_user_id, email, can_create_workspace) VALUES ($1,$2,true) ON CONFLICT (clerk_user_id) DO NOTHING",
         ["clerk_an_admin", "an-admin@test.local"],
       );
+      await request("POST", "/test/set-clerk-org-creator", { body: { clerkOrgId: "clerk_org_an", clerkUserId: "clerk_an_admin" } });
       const r = await request("GET", "/v1/api-keys", { headers: anClerkAdminHeaders });
       if (r.status !== 200) {
         fail("AN6 (M4): GET /v1/api-keys should 200", `got ${r.status} ${JSON.stringify(r.body)}`);
@@ -13777,9 +13782,10 @@ async function main(): Promise<void> {
       "x-test-clerk-org-role": "org:admin",
     };
     await pool.query(
-      "INSERT INTO users (clerk_user_id, email) VALUES ($1,$2) ON CONFLICT (clerk_user_id) DO NOTHING",
+      "INSERT INTO users (clerk_user_id, email, can_create_workspace) VALUES ($1,$2,true) ON CONFLICT (clerk_user_id) DO NOTHING",
       ["clerk_ao_admin", "ao-admin@test.local"],
     );
+    await request("POST", "/test/set-clerk-org-creator", { body: { clerkOrgId: "clerk_org_ao", clerkUserId: "clerk_ao_admin" } });
     // Register user stub so ensureUser (called by POST /v1/api-keys) can resolve the Clerk user
     await request("POST", "/test/set-clerk-user", {
       body: { clerkUserId: "clerk_ao_admin", email: "ao-admin@test.local", verified: true },
@@ -13948,6 +13954,10 @@ async function main(): Promise<void> {
       "x-test-clerk-user-id": apClerkUserId,
       "x-test-clerk-org-id":  apClerkOrgId,
     };
+
+    // Private beta: only a creator who may create workspaces gets a new orgs row.
+    await pool.query("INSERT INTO users (clerk_user_id, email, can_create_workspace) VALUES ($1, 'ap@test.local', true)", [apClerkUserId]);
+    await request("POST", "/test/set-clerk-org-creator", { body: { clerkOrgId: apClerkOrgId, clerkUserId: apClerkUserId } });
 
     // AP1: brand-new Clerk org → GET /v1/apps → 200 []
     {
@@ -14228,17 +14238,17 @@ async function main(): Promise<void> {
           fail(`AR-T1: failed to insert event type "${evType}"`, String(e));
         }
       }
-      insertedCount === 51
-        ? ok("AR-T1: all 51 event types inserted into activity_events")
-        : fail(`AR-T1: expected 51 insertable event types, got ${insertedCount}`);
+      insertedCount === 55
+        ? ok("AR-T1: all 55 event types inserted into activity_events")
+        : fail(`AR-T1: expected 55 insertable event types, got ${insertedCount}`);
 
       const { rows: countRows } = await pool.query<{ n: string }>(
         "SELECT COUNT(*) AS n FROM activity_events",
       );
       const n = parseInt(countRows[0].n, 10);
-      n === 51
-        ? ok("AR-T1: activity_events has exactly 51 rows after seeding")
-        : fail(`AR-T1: expected 51 rows, got ${n}`);
+      n === 55
+        ? ok("AR-T1: activity_events has exactly 55 rows after seeding")
+        : fail(`AR-T1: expected 55 rows, got ${n}`);
     }
 
     // ── T2: Secrets never stored in any activity_events column ────────────────

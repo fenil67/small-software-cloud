@@ -75,7 +75,7 @@ export function validateAdminConfig(): void {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function isUuid(s: string): boolean {
+export function isUuid(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 }
 
@@ -85,13 +85,13 @@ function escapeLike(s: string): string {
 }
 
 /** Parse a positive integer query param with a default and optional cap. */
-function parseIntParam(val: unknown, def: number, max = Infinity): number {
+export function parseIntParam(val: unknown, def: number, max = Infinity): number {
   const n = parseInt(String(val ?? def), 10);
   return Math.min(max, Math.max(1, isNaN(n) ? def : n));
 }
 
 /** C7: returns 404 (not 403) to non-admins so endpoint existence is not revealed. */
-function adminOnly(req: Request, res: Response, next: NextFunction): void {
+export function adminOnly(req: Request, res: Response, next: NextFunction): void {
   const auth = req.sscAuth;
   if (!auth || auth.type !== "clerk" || !auth.clerkUserId || !_adminIds.has(auth.clerkUserId)) {
     res.status(404).json({ error: "not_found" });

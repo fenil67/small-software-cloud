@@ -91,10 +91,10 @@ import { healthRouter } from "../src/routes/health";
 // appsRouter loaded via require() after requireAuth patch (see below)
 import { deploymentsRouter } from "../src/routes/deployments";
 import { deployStreamRouter } from "../src/routes/deployStream";
-import { intakeRouter } from "../src/routes/intake";
+// intakeRouter loaded via require() after requireAuth patch (see below)
 // apiKeysRouter loaded via require() after requireAuth patch (see below)
 import { authRouter } from "../src/routes/auth";
-import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapKeysByMembership, reapOldBuildLogs, reapOldRuntimeLogs, reapRuntimeLogsBySize, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
+import { startReaper, reapOrphanedFlyApps, reapExpiredProxyCodes, reapExpiredBetaCodes, reapKeysByMembership, reapOldBuildLogs, reapOldRuntimeLogs, reapRuntimeLogsBySize, reapDeploymentsOfDeletedApps, reapStalledDeployments } from "../src/lib/reaper";
 import { setShuttingDownForTest, activeDeployCount, runGracefulShutdown, pruneFinishedDeploys, registerDeploy, unregisterDeploy } from "../src/lib/shutdown";
 import { purgeDeletedApps, stopDeletedApps } from "../src/lib/softDelete";
 import { runReconcile, ClerkOrgCheck } from "../src/lib/reconcile";
@@ -545,6 +545,9 @@ const { verifyClerkWebhookSignature } = require("../src/routes/webhooks") as typ
 const { adminRouter, adminUsersRouter, adminWorkspacesRouter, validateAdminConfig: _validateAdmin } = require("../src/routes/admin") as typeof import("../src/routes/admin");
 const { activityAdminRouter, adminStatsRouter } = require("../src/routes/activityAdmin") as typeof import("../src/routes/activityAdmin");
 const { meRouter } = require("../src/routes/me") as typeof import("../src/routes/me");
+const { intakeRouter } = require("../src/routes/intake") as typeof import("../src/routes/intake");
+const { betaRouter, _resetBetaLimitsForTest } = require("../src/routes/beta") as typeof import("../src/routes/beta");
+const { betaAdminRouter } = require("../src/routes/betaAdmin") as typeof import("../src/routes/betaAdmin");
 const { workspaceRouter } = require("../src/routes/workspace") as typeof import("../src/routes/workspace");
 const { _resetThrottleMapsForTest, _armInsertFailureForTest, _resetActivitySearchedThrottleForTest } = require("../src/lib/activityLog") as typeof import("../src/lib/activityLog");
 const { _resetApiKeyRateLimitForTest } = require("../src/lib/apiKeyRateLimit") as typeof import("../src/lib/apiKeyRateLimit");
@@ -1185,6 +1188,17 @@ app.post("/test/run-reconcile", async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }
+});
+
+// POST /test/run-beta-code-reaper
+app.post("/test/run-beta-code-reaper", async (_req, res) => {
+  res.json({ deleted: await reapExpiredBetaCodes() });
+});
+
+// POST /test/reset-beta-limits — clears the in-memory rate limits of the beta form
+app.post("/test/reset-beta-limits", (_req, res) => {
+  _resetBetaLimitsForTest();
+  res.json({ ok: true });
 });
 
 // POST /test/run-proxy-code-reaper
@@ -1926,6 +1940,8 @@ const _knownOrgNames: Map<string, { name: string; slug: string }> = new Map([
   ["clerk_org_bbb", { name: "Org Beta",  slug: "org-beta"  }],
 ]);
 
+const _clerkOrgCreators = new Map<string, string>(); // clerkOrgId → clerkUserId
+
 interface ClerkOrgError {
   httpStatus: number;  // e.g. 401, 429, 500; 404 → 404 WITHOUT resource_not_found
   message?: string;
@@ -1960,7 +1976,15 @@ app.get("/clerk-stub/organizations/:id", (req, res) => {
   }
 
   const known = _knownOrgNames.get(orgId);
-  res.json({ id: orgId, name: known?.name ?? orgId, slug: known?.slug ?? orgId });
+  res.json({ id: orgId, name: known?.name ?? orgId, slug: known?.slug ?? orgId, created_by: _clerkOrgCreators.get(orgId) });
+});
+
+// POST /test/set-clerk-org-creator { clerkOrgId, clerkUserId } — created_by of an org.
+// Unset by default, as the field is optional in Clerk's OrganizationJSON.
+app.post("/test/set-clerk-org-creator", (req, res) => {
+  const { clerkOrgId, clerkUserId } = req.body as { clerkOrgId: string; clerkUserId: string };
+  _clerkOrgCreators.set(clerkOrgId, clerkUserId);
+  res.json({ ok: true });
 });
 
 // POST /test/set-clerk-org-error { clerkOrgId, httpStatus, message? }
@@ -2793,10 +2817,12 @@ app.use("/v1/deployments", deploymentsRouter);
 app.use("/v1/proxy", proxyRouter);
 app.use("/v1/me", meRouter);
 app.use("/v1/workspace", workspaceRouter);
+app.use("/v1/beta", betaRouter);
 app.use("/v1/admin/stats", adminStatsRouter);
 app.use("/v1/admin/activity", activityAdminRouter);
 app.use("/v1/admin/users", adminUsersRouter);
 app.use("/v1/admin/workspaces", adminWorkspacesRouter);
+app.use("/v1/admin/beta", betaAdminRouter);
 app.use("/v1/admin", adminRouter);
 app.use((_req, res) => res.status(404).json({ error: "not_found" }));
 

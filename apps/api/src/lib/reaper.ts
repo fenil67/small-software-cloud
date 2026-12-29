@@ -273,6 +273,16 @@ export async function reapExpiredProxyCodes(): Promise<number> {
   return count;
 }
 
+/** Delete codes of the beta request form that expired more than 1 hour ago. */
+export async function reapExpiredBetaCodes(): Promise<number> {
+  const { rowCount } = await pool.query("DELETE FROM beta_codes WHERE expires_at < now() - INTERVAL '1 hour'");
+  const count = rowCount ?? 0;
+  if (count > 0) {
+    console.log(`[reaper] deleted ${count} expired beta code(s)`);
+  }
+  return count;
+}
+
 /**
  * Checks every active API key that has a creator and revokes those whose
  * creator has left their org or been deleted.
@@ -350,6 +360,9 @@ export function startReaper(): void {
   reapExpiredProxyCodes().catch((err) =>
     console.error("[reaper] proxy-codes boot run failed:", safeErr(err)),
   );
+  reapExpiredBetaCodes().catch((err) =>
+    console.error("[reaper] beta-codes boot run failed:", safeErr(err)),
+  );
   reapOldBuildLogs().catch((err) =>
     console.error("[reaper] build-logs boot run failed:", safeErr(err)),
   );
@@ -377,6 +390,9 @@ export function startReaper(): void {
     );
     reapExpiredProxyCodes().catch((err) =>
       console.error("[reaper] proxy-codes interval run failed:", safeErr(err)),
+    );
+    reapExpiredBetaCodes().catch((err) =>
+      console.error("[reaper] beta-codes interval run failed:", safeErr(err)),
     );
     reapOldBuildLogs().catch((err) =>
       console.error("[reaper] build-logs interval run failed:", safeErr(err)),

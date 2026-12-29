@@ -90,6 +90,26 @@ export interface MeResponse {
   pending_invitations_count?: number;
   /** Our internal users.id; null if it could not be read. */
   user_id?: string | null;
+  /** Private beta: false until this person's request is approved. */
+  can_create_workspace?: boolean;
+}
+
+export interface BetaRequest {
+  id: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+  phone_e164: string;
+  phone_country: string;
+  phone_verified: boolean;
+  building: string;
+  ai_tool: string;
+  company: string | null;
+  contact_consent: boolean;
+  status: "pending" | "approved" | "declined";
+  decided_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface SharedApp {

@@ -75,6 +75,12 @@ export function Sidebar({ isAdmin = false, openAlertCount = 0 }: SidebarProps) {
             badge={openAlertCount > 0 ? openAlertCount : undefined}
           />
           <NavItem
+            href="/admin/beta"
+            active={pathname.startsWith("/admin/beta")}
+            icon={<MailIcon />}
+            label="Beta requests"
+          />
+          <NavItem
             href="/admin/users"
             active={pathname.startsWith("/admin/users")}
             icon={<PeopleIcon />}
@@ -526,6 +532,15 @@ function ShieldIcon() {
   return (
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
       <path d="M8 1.5L2 4v4c0 3 2.5 5.5 6 6 3.5-.5 6-3 6-6V4L8 1.5z" />
+    </svg>
+  );
+}
+
+function MailIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="M3 7l9 6 9-6" />
     </svg>
   );
 }

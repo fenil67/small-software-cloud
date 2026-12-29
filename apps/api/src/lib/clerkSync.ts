@@ -1,5 +1,7 @@
 import axios, { AxiosError } from "axios";
 import { pool } from "../db";
+import { BetaAccessRequiredError } from "./betaAccess";
+import { safeErr } from "./safeErr";
 
 /**
  * Returns the Clerk API base URL.
@@ -414,12 +416,62 @@ export async function countOrgAdmins(clerkOrgId: string): Promise<number> {
   return members.filter((m) => m.role === "org:admin").length;
 }
 
+/**
+ * Private beta: may this Clerk user create a workspace?
+ * Yes when users.can_create_workspace is set, or when one of their verified emails
+ * has an approved request; the flag is then set. A Clerk error counts as no.
+ */
+export async function canCreateWorkspace(clerkUserId: string): Promise<boolean> {
+  const { rows } = await pool.query<{ can_create_workspace: boolean }>(
+    "SELECT can_create_workspace FROM users WHERE clerk_user_id = $1",
+    [clerkUserId],
+  );
+  if (rows[0]?.can_create_workspace) return true;
+
+  const emails = await getClerkUserVerifiedEmails(clerkUserId); // [] on a Clerk error
+  const { rows: approved } = await pool.query(
+    "SELECT 1 FROM beta_requests WHERE status = 'approved' AND email = ANY($1::text[]) LIMIT 1",
+    [emails],
+  );
+  if (!approved[0]) return false;
+
+  try {
+    await ensureUser(clerkUserId);
+  } catch (err) {
+    if (!axios.isAxiosError(err)) throw err;
+    return false;
+  }
+  await pool.query("UPDATE users SET can_create_workspace = true WHERE clerk_user_id = $1", [clerkUserId]);
+  return true;
+}
+
+/**
+ * Returns our orgs.id for a Clerk organization and refreshes its name.
+ *
+ * Creates the row on first use. That is the beta lock: anyone can create an
+ * organization in Clerk from the browser, so a new one is only accepted when its
+ * creator may create workspaces. Otherwise, and when Clerk cannot say who created
+ * it, throws BetaAccessRequiredError (403).
+ */
 export async function ensureOrg(clerkOrgId: string): Promise<string> {
   const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
 
-  const { data } = await axios.get(`${clerkApiBase()}/organizations/${clerkOrgId}`, {
-    headers: { Authorization: `Bearer ${clerkKey}` },
-  });
+  const { rows: known } = await pool.query("SELECT 1 FROM orgs WHERE clerk_org_id = $1", [clerkOrgId]);
+  const isNew = known.length === 0;
+
+  let data: { name?: string; slug?: string; created_by?: string };
+  try {
+    ({ data } = await axios.get(`${clerkApiBase()}/organizations/${clerkOrgId}`, {
+      headers: { Authorization: `Bearer ${clerkKey}` },
+    }));
+  } catch (err) {
+    if (!isNew) throw err;
+    console.error("[clerkSync] new workspace refused, Clerk lookup failed:", safeErr(err));
+    throw new BetaAccessRequiredError();
+  }
+  if (isNew && !(data.created_by && (await canCreateWorkspace(data.created_by)))) {
+    throw new BetaAccessRequiredError();
+  }
 
   const name = data.name ?? clerkOrgId;
   const slug = data.slug ?? clerkOrgId;

@@ -1,0 +1,120 @@
+/** /request-access: the form, the code step and the last screens. */
+import "@testing-library/jest-dom/vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import RequestAccessPage from "../page";
+
+const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+let answers: Array<{ status: number; body: object } | Error> = [];
+
+beforeEach(() => {
+  calls.length = 0;
+  answers = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    calls.push({ url, body: JSON.parse(init.body as string) });
+    const a = answers.shift() ?? { status: 200, body: { ok: true } };
+    if (a instanceof Error) throw a;
+    return new Response(JSON.stringify(a.body), { status: a.status });
+  });
+  render(<RequestAccessPage />);
+});
+
+const type = (label: RegExp | string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+function fill() {
+  type("First name", "Zelda");
+  type("Last name", "Quux");
+  type("Email", "zelda@beta.test");
+  type("Mobile number", "312 555 0142");
+  type("What do you want to build?", "Llamas");
+  type("Which AI tool do you use?", "Claude");
+  fireEvent.click(screen.getByLabelText("I'm 18 or older"));
+  fireEvent.click(screen.getByLabelText(/^I agree/));
+}
+async function toCode() {
+  fill();
+  click("Continue");
+  fireEvent.change(await screen.findByLabelText("Code"), { target: { value: "123456" } });
+}
+
+describe("/request-access", () => {
+  it("has no box ticked, US preselected, and links to the terms and the privacy policy", () => {
+    const boxes = screen.getAllByRole("checkbox");
+    expect(boxes).toHaveLength(3);
+    for (const box of boxes) expect(box).not.toBeChecked();
+    expect(screen.getByLabelText("Country code")).toHaveValue("US");
+    expect(screen.getByRole("option", { name: "United Kingdom (+44)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "https://utir.dev/terms");
+    expect(screen.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "https://utir.dev/privacy");
+  });
+
+  it("shows an error next to each field and sends nothing", async () => {
+    click("Continue");
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(8));
+    for (const label of ["First name", "Last name", "Email", "Mobile number", "What do you want to build?", "Which AI tool do you use?", "I'm 18 or older", /^I agree/]) {
+      const field = screen.getByLabelText(label);
+      expect(field).toHaveAttribute("aria-invalid", "true");
+      expect(document.getElementById(field.getAttribute("aria-describedby")!)).toHaveAttribute("role", "alert");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("checks the number for the chosen country and keeps what was typed", async () => {
+    fill();
+    fireEvent.change(screen.getByLabelText("Country code"), { target: { value: "GB" } });
+    click("Continue");
+    expect(await screen.findByText("Enter a valid mobile number for this country.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("Mobile number")).toHaveFocus());
+    expect(screen.getByLabelText("First name")).toHaveValue("Zelda");
+    expect(screen.getByLabelText("Mobile number")).toHaveValue("312 555 0142");
+    expect(screen.getByLabelText("I'm 18 or older")).toBeChecked();
+    expect(calls).toEqual([]);
+  });
+
+  it("form, code, received; contact consent is only sent when ticked", async () => {
+    await toCode();
+    expect(calls[0].url).toMatch(/\/v1\/beta\/code$/);
+    expect(calls[0].body).toEqual({ email: "zelda@beta.test", contact_url: "" });
+    answers = [{ status: 200, body: { status: "received" } }];
+    click("Verify");
+    expect(await screen.findByRole("heading", { name: "Request received" })).toBeInTheDocument();
+    expect(calls[1].url).toMatch(/\/v1\/beta\/requests$/);
+    expect(calls[1].body).toMatchObject({ code: "123456", phone: "312 555 0142", phone_country: "US", age_confirmed: true, terms_accepted: true, contact_consent: false });
+  });
+
+  it("an approved person is sent to sign-in", async () => {
+    await toCode();
+    answers = [{ status: 200, body: { status: "approved" } }];
+    click("Verify");
+    expect(await screen.findByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/sign-in");
+  });
+
+  it.each([
+    [{ status: 400, body: { error: "invalid_code", message: "RAW" } }, "That code is not right. Check it and try again."],
+    [{ status: 400, body: { error: "code_expired", message: "RAW" } }, "This code no longer works. Request a new one."],
+    [{ status: 429, body: { error: "too_many_requests", message: "RAW" } }, "Too many attempts. Wait a while, then try again."],
+    [{ status: 500, body: { error: "RAW" } }, "Something went wrong. Please try again."],
+    [new Error("RAW"), "Could not reach Utir. Check your connection and try again."],
+  ])("code step: plain error %#", async (answer, text) => {
+    await toCode();
+    answers = [answer];
+    click("Verify");
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.queryByText(/RAW/)).toBeNull();
+    expect(screen.getByLabelText("Code")).toHaveValue("123456");
+  });
+
+  it("a field the server refuses is marked in the form, with everything still typed", async () => {
+    await toCode();
+    answers = [{ status: 400, body: { error: "validation_error", fields: ["phone"] } }];
+    click("Verify");
+    expect(await screen.findByText("Enter a valid mobile number for this country.")).toBeInTheDocument();
+    expect(screen.getByLabelText("What do you want to build?")).toHaveValue("Llamas");
+  });
+
+  it("the honeypot is hidden from people", () => {
+    const trap = document.getElementById("contact_url")!;
+    expect(trap).toHaveAttribute("tabindex", "-1");
+    expect(trap.closest("[aria-hidden=true]")).not.toBeNull();
+  });
+});

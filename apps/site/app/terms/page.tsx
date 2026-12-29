@@ -21,7 +21,7 @@ export default function TermsPage() {
 
         <div className="prose-site">
           <h1 className="text-3xl font-semibold text-fg mb-2">Terms of Service</h1>
-          <p>Last updated: December 6, 2026</p>
+          <p>Last updated: December 28, 2026</p>
 
           <h2>Agreement</h2>
           <p>
@@ -36,14 +36,16 @@ export default function TermsPage() {
           <h2>The service</h2>
           <p>
             Utir lets you deploy web applications to hosted infrastructure and
-            share access with invited users. We reserve the right to modify,
+            share access with invited users. The service is a private beta:
+            creating a workspace needs our approval, and features may change or
+            stop working while we test. We reserve the right to modify,
             suspend, or discontinue any part of the service at any time with
             reasonable notice.
           </p>
 
           <h2>Your account</h2>
           <p>
-            You must be at least 16 years old to use the service. You are
+            You must be at least 18 years old to use the service. You are
             responsible for maintaining the security of your account credentials
             and for all activity that occurs under your account. Notify us
             immediately at{" "}

@@ -15,6 +15,7 @@ import { pool } from "../../db";
 import { safeErr } from "../safeErr";
 import { buildInviteEmail } from "./template";
 import { buildWorkspaceInviteEmail } from "./workspaceInviteEmail";
+import { buildBetaApprovedEmail } from "./betaEmails";
 import { getEmailSender } from "./sender";
 import { ActivityEventType, recordActivity } from "../activityLog";
 import { normalizeAppUrl } from "../appUrl";
@@ -111,6 +112,11 @@ export async function queueWorkspaceInviteEmail(
   }
 }
 
+/** Queues the approval email of the private beta. Throws, so approval and email go together. */
+export async function queueBetaApprovedEmail(client: PoolClient, toEmail: string): Promise<void> {
+  await client.query("INSERT INTO email_outbox (kind, to_email) VALUES ('beta_approved', $1)", [toEmail]);
+}
+
 // ── Sender loop ───────────────────────────────────────────────────────────────
 
 export async function runEmailOutboxSender(): Promise<number> {
@@ -165,6 +171,11 @@ async function processRow(
   // ── workspace_invite kind ─────────────────────────────────────────────────
   if (row.kind === "workspace_invite") {
     await processWorkspaceInviteRow(row, sender);
+    return;
+  }
+
+  if (row.kind === "beta_approved") {
+    await processBetaApprovedRow(row, sender);
     return;
   }
 
@@ -288,6 +299,30 @@ async function processRow(
 
       console.error(`[email-outbox] send failed (attempt ${attempts}), retry in ${delayMs}ms:`, errCode);
     }
+  }
+}
+
+// ── beta_approved sender ──────────────────────────────────────────────────────
+
+/** No activity row: the log keeps only ids for the beta, and approving is logged already. */
+async function processBetaApprovedRow(row: OutboxRow, sender: NonNullable<ReturnType<typeof getEmailSender>>): Promise<void> {
+  const { subject, html, text } = buildBetaApprovedEmail(`${process.env.WEB_URL ?? ""}/sign-up`);
+  try {
+    await sender.send({ to: row.to_email, subject, html, text, idempotencyKey: row.id }); // nosemgrep: ajinabraham.njsscan.xss.xss_node.express_xss
+    await pool.query(
+      "UPDATE email_outbox SET status = 'sent', sent_at = now(), lease_until = NULL, attempts = attempts + 1 WHERE id = $1",
+      [row.id],
+    );
+  } catch (err) {
+    const attempts = row.attempts + 1;
+    const delayMs = BACKOFF_DELAYS_MS[attempts - 1]; // undefined after the last retry
+    await pool.query(
+      `UPDATE email_outbox SET status = $2, lease_until = NULL, attempts = $3, last_error_code = $4,
+              next_attempt_at = now() + ($5 * INTERVAL '1 millisecond')
+       WHERE id = $1`,
+      [row.id, delayMs === undefined ? "failed" : "queued", attempts, safeErr(err).slice(0, 200), delayMs ?? 0],
+    ).catch((e) => console.error("[email-outbox] beta retry-schedule failed:", safeErr(e)));
+    console.error(`[email-outbox] beta approval send failed (attempt ${attempts})`);
   }
 }
 

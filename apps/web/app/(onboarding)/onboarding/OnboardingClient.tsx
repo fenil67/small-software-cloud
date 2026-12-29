@@ -10,9 +10,13 @@ import { navigateHard } from "../../../lib/navigate";
 interface Props {
   firstName: string | null;
   forceNew?: boolean;
+  /** Private beta: false shows how to request access instead of the form. */
+  canCreate?: boolean;
+  /** Utir invitations; Clerk's own list below does not have them. */
+  pendingInvitations?: number;
 }
 
-export function OnboardingClient({ firstName, forceNew = false }: Props) {
+export function OnboardingClient({ firstName, forceNew = false, canCreate = true, pendingInvitations = 0 }: Props) {
   const router = useRouter();
   const clerk = useClerk();
   const { createOrganization, setActive, userInvitations } = useOrganizationList({
@@ -143,67 +147,108 @@ export function OnboardingClient({ firstName, forceNew = false }: Props) {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: "8px", textAlign: "center" }}>
           <h1 style={{ margin: 0, fontSize: "24px", lineHeight: "32px", fontWeight: 600, letterSpacing: "-0.01em" }}>
-            {forceNew ? "Create a workspace" : "Name your workspace"}
+            {!canCreate ? "Utir is in private beta" : forceNew ? "Create a workspace" : "Name your workspace"}
           </h1>
           <p style={{ margin: 0, fontSize: "14px", lineHeight: "20px", color: "var(--fg-2)" }}>
-            Your apps, keys and the people you share with live here. You can rename it later.
+            {canCreate
+              ? "Your apps, keys and the people you share with live here. You can rename it later."
+              : "You need access to create a workspace. You can still join one you are invited to."}
           </p>
         </div>
 
-        <form
-          onSubmit={handleCreate}
-          style={{ display: "flex", flexDirection: "column", gap: "12px", margin: 0 }}
-        >
-          <label
-            htmlFor="ws-name"
-            style={{ fontSize: "13px", lineHeight: "16px", fontWeight: 500, color: "var(--fg-2)" }}
+        {canCreate ? (
+          <form
+            onSubmit={handleCreate}
+            style={{ display: "flex", flexDirection: "column", gap: "12px", margin: 0 }}
           >
-            Workspace name
-          </label>
-          <input
-            id="ws-name"
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            maxLength={64}
-            autoComplete="organization"
-            style={{
-              height: "44px",
-              boxSizing: "border-box",
-              borderRadius: "12px",
-              border: "1px solid var(--line-strong)",
-              background: "var(--bg)",
-              color: "var(--fg)",
-              padding: "0 16px",
-              font: "400 15px/20px var(--font-sans, system-ui, sans-serif)",
-            }}
-          />
-          {error && (
-            <p role="alert" style={{ margin: 0, fontSize: "13px", color: "var(--red)" }}>
-              {error}
+            <label
+              htmlFor="ws-name"
+              style={{ fontSize: "13px", lineHeight: "16px", fontWeight: 500, color: "var(--fg-2)" }}
+            >
+              Workspace name
+            </label>
+            <input
+              id="ws-name"
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={64}
+              autoComplete="organization"
+              style={{
+                height: "44px",
+                boxSizing: "border-box",
+                borderRadius: "12px",
+                border: "1px solid var(--line-strong)",
+                background: "var(--bg)",
+                color: "var(--fg)",
+                padding: "0 16px",
+                font: "400 15px/20px var(--font-sans, system-ui, sans-serif)",
+              }}
+            />
+            {error && (
+              <p role="alert" style={{ margin: 0, fontSize: "13px", color: "var(--red)" }}>
+                {error}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={loading || !trimmed}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                height: "44px",
+                borderRadius: "12px",
+                background: "var(--btn-bg)",
+                color: "var(--btn-fg)",
+                font: "600 14px/20px var(--font-sans, system-ui, sans-serif)",
+                border: 0,
+                marginTop: "4px",
+                cursor: loading ? "wait" : "pointer",
+                opacity: loading || !trimmed ? 0.6 : 1,
+              }}
+            >
+              {loading ? "Creating..." : "Continue"}
+            </button>
+          </form>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px", textAlign: "center" }}>
+            <a
+              href="/request-access"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                height: "44px",
+                borderRadius: "12px",
+                background: "var(--btn-bg)",
+                color: "var(--btn-fg)",
+                font: "600 14px/20px var(--font-sans, system-ui, sans-serif)",
+                textDecoration: "none",
+              }}
+            >
+              Request access
+            </a>
+            {pendingInvitations > 0 && (
+              <a
+                href={forceNew ? "/invitations" : "/pending-invitations"}
+                style={{ fontSize: "13px", lineHeight: "16px", color: "var(--fg)", textUnderlineOffset: "3px" }}
+              >
+                View your workspace invitation{pendingInvitations !== 1 ? "s" : ""}
+              </a>
+            )}
+            <p style={{ margin: 0, fontSize: "12px", lineHeight: "16px", color: "var(--fg-3)" }}>
+              Signed in as {user?.primaryEmailAddress?.emailAddress ?? "this account"}. Already approved with another email?{" "}
+              <button
+                type="button"
+                onClick={() => void clerk.signOut({ redirectUrl: "/sign-in" })}
+                style={{ padding: 0, border: 0, background: "transparent", color: "var(--fg)", font: "inherit", textDecoration: "underline", cursor: "pointer" }}
+              >
+                Sign out
+              </button>
             </p>
-          )}
-          <button
-            type="submit"
-            disabled={loading || !trimmed}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              height: "44px",
-              borderRadius: "12px",
-              background: "var(--btn-bg)",
-              color: "var(--btn-fg)",
-              font: "600 14px/20px var(--font-sans, system-ui, sans-serif)",
-              border: 0,
-              marginTop: "4px",
-              cursor: loading ? "wait" : "pointer",
-              opacity: loading || !trimmed ? 0.6 : 1,
-            }}
-          >
-            {loading ? "Creating..." : "Continue"}
-          </button>
-        </form>
+          </div>
+        )}
 
         {invitations.length > 0 && (
           <>
