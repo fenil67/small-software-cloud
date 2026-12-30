@@ -3,7 +3,6 @@ import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import RequestAccessPage from "../page";
-import { BLOCKED_COUNTRIES } from "../../../../lib/beta-countries";
 
 const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
 let answers: Array<{ status: number; body: object } | Error> = [];
@@ -32,10 +31,20 @@ function fill() {
   fireEvent.click(screen.getByLabelText("I'm 18 or older"));
   fireEvent.click(screen.getByLabelText(/^I agree/));
 }
-async function toCode() {
-  fill();
+async function continueToCode() {
   click("Continue");
   fireEvent.change(await screen.findByLabelText("Code"), { target: { value: "123456" } });
+}
+async function toCode() {
+  fill();
+  await continueToCode();
+}
+/** Sends the filled form and its code. */
+async function submitted() {
+  await continueToCode();
+  answers = [{ status: 200, body: { status: "received" } }];
+  click("Verify");
+  await screen.findByRole("heading", { name: "Request received" });
 }
 
 describe("/request-access", () => {
@@ -48,24 +57,50 @@ describe("/request-access", () => {
     expect(screen.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "https://utir.dev/privacy");
   });
 
-  it("lists India and the United States first, then the rest by name, without the blocked countries", () => {
-    const options = screen.getAllByRole<HTMLOptionElement>("option");
-    const labels = options.map((o) => o.textContent!);
-    expect(labels.slice(0, 2)).toEqual(["India (+91)", "United States (+1)"]);
-    expect(labels.slice(2)).toEqual([...labels.slice(2)].sort((a, b) => a.localeCompare(b, "en")));
-    expect(options.filter((o) => BLOCKED_COUNTRIES.has(o.value))).toEqual([]);
-    expect(options.length).toBeGreaterThan(190);
+  it("offers exactly two countries and says so once", () => {
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["United States (+1)", "India (+91)"]);
+    expect(screen.getAllByText("The beta is available in the United States and India.")).toHaveLength(1);
   });
 
-  it("a number from a blocked country is refused before a code is sent", async () => {
+  it("the prefix and the placeholder change with the country, and screen readers get the prefix", () => {
+    const phone = screen.getByLabelText("Mobile number");
+    expect(phone).toHaveAccessibleDescription(/^\+1 The beta is available/);
+    expect(phone).toHaveAttribute("placeholder", "(201) 555-0123");
+    type("Country code", "IN");
+    expect(phone).toHaveAccessibleDescription(/^\+91 The beta is available/);
+    expect(phone).toHaveAttribute("placeholder", "98765 43210");
+  });
+
+  it.each([
+    ["US", "312 555 0142", "312 555 0142"],
+    ["US", "+1 312 555 0142", "312 555 0142"],
+    ["US", "1 312 555 0142", "312 555 0142"],
+    ["US", "+13125550142", "3125550142"],
+    ["IN", "98765 43210", "98765 43210"],
+    ["IN", "+91 98765 43210", "98765 43210"],
+    ["IN", "919876543210", "9876543210"],
+    ["IN", "91234 56789", "91234 56789"], // starts with 91, but that is not the code
+  ])("%s: %s is accepted and shown without a second code", async (country, typed, shown) => {
     fill();
-    type("Mobile number", "+44 20 7946 0018");
+    type("Country code", country);
+    type("Mobile number", typed);
+    expect(screen.getByLabelText("Mobile number")).toHaveValue(shown);
+    await submitted();
+    expect(calls[1].body).toMatchObject({ phone: shown, phone_country: country });
+  });
+
+  it("a code typed before the country is chosen is not doubled either", () => {
+    type("Mobile number", "+91 98765 43210");
+    type("Country code", "IN");
+    expect(screen.getByLabelText("Mobile number")).toHaveValue("98765 43210");
+  });
+
+  it.each(["+44 20 7946 0018", "+1 416 555 0123", "416 555 0123"])("%s is refused before a code is sent", async (number) => {
+    fill();
+    type("Mobile number", number);
     click("Continue");
     expect(await screen.findByText("The beta is not available in this country yet.")).toBeInTheDocument();
     expect(calls).toEqual([]);
-    type("Mobile number", "1");
-    click("Continue");
-    expect(await screen.findByText("Enter a valid mobile number for this country.")).toBeInTheDocument();
   });
 
   it("shows the same message when the server refuses the country", async () => {
@@ -82,7 +117,7 @@ describe("/request-access", () => {
     for (const label of ["First name", "Last name", "Email", "Mobile number", "What do you want to build?", "Which AI tool do you use?", "I'm 18 or older", /^I agree/]) {
       const field = screen.getByLabelText(label);
       expect(field).toHaveAttribute("aria-invalid", "true");
-      expect(document.getElementById(field.getAttribute("aria-describedby")!)).toHaveAttribute("role", "alert");
+      expect(document.getElementById(field.getAttribute("aria-describedby")!.split(" ").at(-1)!)).toHaveAttribute("role", "alert");
     }
     expect(calls).toEqual([]);
   });

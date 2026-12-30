@@ -5,7 +5,7 @@ import type { CountryCode } from "libphonenumber-js";
 import { AuthCard } from "../../../components/auth/AuthCard";
 import { CodeStep } from "../../../components/auth/CodeStep";
 import { AgreeLabel } from "../../../components/auth/LegalLinks";
-import { BLOCKED_COUNTRIES } from "../../../lib/beta-countries";
+import { ALLOWED_COUNTRIES } from "../../../lib/beta-countries";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
 
@@ -41,6 +41,18 @@ const inputClass = (invalid: boolean) => [
   invalid ? "border-red" : "border-line focus:border-line-strong",
 ].join(" ");
 
+const countryOf = (f: Form) => ALLOWED_COUNTRIES.find((c) => c.code === f.phone_country)!;
+
+/**
+ * The number without a typed or autofilled country code, which the form already shows.
+ * Without a plus, it is only a code when a full number (10 digits in both countries) follows.
+ */
+function withoutPrefix(f: Form): Form {
+  const code = countryOf(f).prefix.slice(1);
+  const typed = new RegExp(`^\\s*(?:\\+${code}|${code}(?=(?:\\D*\\d){10}\\D*$))[\\s.-]*`);
+  return { ...f, phone: f.phone.replace(typed, "") };
+}
+
 /** The same rules as the API, which has the last word. */
 async function findErrors(f: Form): Promise<{ bad: Field[]; blocked: boolean }> {
   // Loaded on submit, so the page itself stays small.
@@ -49,7 +61,7 @@ async function findErrors(f: Form): Promise<{ bad: Field[]; blocked: boolean }> 
   for (const k of ["first_name", "last_name", "building", "ai_tool"] as const) if (!f[k].trim()) bad.push(k);
   if (!/^[\x21-\x7E]{1,64}@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) bad.push("email");
   const phone = parsePhoneNumberFromString(f.phone, f.phone_country as CountryCode);
-  const blocked = !!phone?.isValid() && !!phone.country && BLOCKED_COUNTRIES.has(phone.country);
+  const blocked = !!phone?.isValid() && !!phone.country && !ALLOWED_COUNTRIES.some((c) => c.code === phone.country);
   if (blocked || !phone?.isValid() || !phone.country) bad.push("phone");
   if (!f.age_confirmed) bad.push("age_confirmed");
   if (!f.terms_accepted) bad.push("terms_accepted");
@@ -65,7 +77,7 @@ async function post(path: string, body: object): Promise<{ status: number; data:
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
-export function RequestAccessClient({ countries }: { countries: Array<{ code: string; label: string }> }) {
+export function RequestAccessClient() {
   const [form, setForm] = useState<Form>(EMPTY);
   const [invalid, setInvalid] = useState<Field[]>([]);
   const [countryBlocked, setCountryBlocked] = useState(false);
@@ -84,7 +96,7 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
   }, [loading]);
 
   function set<K extends Field>(key: K, value: Form[K]) {
-    setForm((f) => ({ ...f, [key]: value }));
+    setForm((f) => withoutPrefix({ ...f, [key]: value }));
     const shown: Field = key === "phone_country" ? "phone" : key;
     setInvalid((list) => list.filter((k) => k !== shown));
   }
@@ -191,6 +203,7 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
     );
   }
 
+  const country = countryOf(form);
   const isBad = (k: Field) => invalid.includes(k);
   const errorProps = (k: Field) => ({ id: k, "aria-invalid": isBad(k), "aria-describedby": isBad(k) ? `${k}-error` : undefined, disabled: loading });
   const error = (k: Field) => isBad(k) && <p id={`${k}-error`} role="alert" className="mt-1.5 text-xs text-red">{k === "phone" && countryBlocked ? NOT_AVAILABLE : ERRORS[k]}</p>;
@@ -242,19 +255,27 @@ export function RequestAccessClient({ countries }: { countries: Array<{ code: st
               autoComplete="country"
               className={inputClass(isBad("phone"))}
             >
-              {countries.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
+              {ALLOWED_COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.prefix})</option>)}
             </select>
-            <input
-              {...errorProps("phone")}
-              type="tel"
-              value={form.phone}
-              onChange={(e) => set("phone", e.target.value)}
-              maxLength={32}
-              autoComplete="tel-national"
-              required
-              className={inputClass(isBad("phone"))}
-            />
+            <div className="relative">
+              <span id="phone-prefix" className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-sm text-fg-2">
+                {country.prefix}
+              </span>
+              <input
+                {...errorProps("phone")}
+                aria-describedby={`phone-prefix phone-hint${isBad("phone") ? " phone-error" : ""}`}
+                type="tel"
+                value={form.phone}
+                onChange={(e) => set("phone", e.target.value)}
+                maxLength={32}
+                autoComplete="tel-national"
+                placeholder={country.placeholder}
+                required
+                className={`${inputClass(isBad("phone"))} pl-13`}
+              />
+            </div>
           </div>
+          <p id="phone-hint" className="mt-1.5 text-xs text-fg-3">The beta is available in the United States and India.</p>
           {error("phone")}
         </div>
         <div>

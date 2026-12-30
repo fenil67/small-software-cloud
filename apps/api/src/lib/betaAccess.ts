@@ -6,13 +6,8 @@ import type { PoolClient } from "pg";
  */
 export const POLICY_VERSION = "2026-12-29";
 
-/** EU, EEA, UK, Switzerland and territories. Same list in apps/web/lib/beta-countries.ts (tested). */
-export const BLOCKED_COUNTRIES: ReadonlySet<string> = new Set([
-  "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
-  "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
-  "IS", "LI", "NO", "GB", "CH",
-  "AX", "GF", "GP", "MQ", "RE", "YT", "MF", "GI", "GG", "JE", "IM",
-]);
+/** Where the beta is offered. Same list in apps/web/lib/beta-countries.ts (tested). */
+export const ALLOWED_COUNTRIES: ReadonlySet<string> = new Set(["US", "IN"]);
 
 /** Thrown by ensureOrg; the error middleware answers 403 with this code and message. */
 export class BetaAccessRequiredError extends Error {
