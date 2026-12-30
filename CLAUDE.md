@@ -213,14 +213,14 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-29. Tests: API 2518, web 643, proxy 82, CLI 4, client 5, analytics 14, site 10. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-29. Tests: API 2520, web 653, proxy 82, CLI 4, client 5, analytics 14, site 13. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/beta-countries` (2026-12-29): beta requests only from the United States and India (`ALLOWED_COUNTRIES` in
-  the API and web, compared by the API suite).
+- Latest branch: `fix/admin-beta-icons` (2026-12-29): `/admin/beta` is a short list, details and actions in a popup; browser icons
+  made from the logo's symbol (same three files in `apps/web/app` and `apps/site/app`).
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

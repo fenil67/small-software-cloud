@@ -107,7 +107,10 @@ export interface BetaRequest {
   building: string;
   ai_tool: string;
   company: string | null;
-  contact_consent: boolean;
+  age_confirmed_at: string | null;
+  terms_accepted_at: string | null;
+  policy_version: string;
+  contact_consent_at: string | null;
   status: "pending" | "approved" | "declined";
   decided_at: string | null;
   created_at: string;
