@@ -175,7 +175,6 @@ export function AdminAppsClient({ initialApps, initialTotal, initialPages, error
             background: "var(--surface)",
             color: "var(--fg)",
             fontSize: "14px",
-            outline: "none",
             opacity: isPending ? 0.6 : 1,
           }}
         />
@@ -219,7 +218,7 @@ export function AdminAppsClient({ initialApps, initialTotal, initialPages, error
                                 padding: "2px 6px",
                                 borderRadius: "999px",
                                 background: "var(--surface-3)",
-                                color: "var(--fg-3)",
+                                color: "var(--fg-2)",
                                 fontSize: "11px",
                                 fontWeight: 500,
                               }}
@@ -388,7 +387,6 @@ export function AdminAppsClient({ initialApps, initialTotal, initialPages, error
                   color: "var(--fg)",
                   fontSize: "14px",
                   fontFamily: "inherit",
-                  outline: "none",
                 }}
               />
               {suspendReasonError && (
@@ -416,7 +414,7 @@ export function AdminAppsClient({ initialApps, initialTotal, initialPages, error
                 disabled={suspendReason.trim().length === 0}
                 style={{
                   height: "36px", padding: "0 16px", borderRadius: "10px",
-                  border: "none", background: "var(--red)", color: "white",
+                  border: "none", background: "var(--red)", color: "var(--btn-fg)",
                   fontSize: "13px", fontWeight: 500,
                   cursor: suspendReason.trim().length === 0 ? "not-allowed" : "pointer",
                   opacity: suspendReason.trim().length === 0 ? 0.5 : 1,

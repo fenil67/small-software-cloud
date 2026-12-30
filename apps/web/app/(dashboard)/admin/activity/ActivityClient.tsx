@@ -276,7 +276,6 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
               background: "var(--surface-2)",
               color: "var(--fg)",
               fontSize: "14px",
-              outline: "none",
               boxSizing: "border-box",
             }}
           />
@@ -390,10 +389,10 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
                         background: isSelected ? "var(--surface-3)" : "transparent",
                         cursor: "pointer",
                         alignItems: "baseline",
-                        outline: "none",
+                        outlineOffset: "-2px", // the card clips a ring outside the row
                       }}
                     >
-                      <span style={{ fontSize: "12px", color: "var(--fg-3)", fontFamily: "monospace" }}>
+                      <span style={{ fontSize: "12px", color: isSelected ? "var(--fg-2)" : "var(--fg-3)", fontFamily: "monospace" }}>
                         {fmtEventTime(ev.occurred_at)}
                       </span>
                       <span
@@ -493,7 +492,6 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
                   background: "var(--surface-2)",
                   color: "var(--fg)",
                   fontSize: "14px",
-                  outline: "none",
                   boxSizing: "border-box",
                 }}
               />
@@ -513,7 +511,6 @@ export function ActivityClient({ initialSummary }: ActivityClientProps) {
                   background: "var(--surface-2)",
                   color: "var(--fg)",
                   fontSize: "14px",
-                  outline: "none",
                   boxSizing: "border-box",
                 }}
               />

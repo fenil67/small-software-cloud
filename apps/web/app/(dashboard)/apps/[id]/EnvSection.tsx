@@ -348,7 +348,6 @@ const inputStyle: React.CSSProperties = {
   border: "1px solid var(--line)",
   color: "var(--fg)",
   fontSize: "13px",
-  outline: "none",
   width: "100%",
   boxSizing: "border-box",
 };

@@ -122,6 +122,11 @@
   outline-offset: 2px;
 }
 
+/* Placeholders: Tailwind's default (half of the text color) is only 3.2 in the light theme. */
+::placeholder {
+  color: var(--fg-3);
+}
+
 /* ─── Shared animations ─────────────────────────────────────────────────────── */
 
 @keyframes spin {

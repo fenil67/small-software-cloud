@@ -81,7 +81,6 @@ export function AdminWorkspacesClient({ initial, error }: Props) {
             background: "var(--surface)",
             color: "var(--fg)",
             fontSize: "14px",
-            outline: "none",
             opacity: isPending ? 0.6 : 1,
           }}
         />
@@ -111,8 +110,8 @@ export function AdminWorkspacesClient({ initial, error }: Props) {
             </thead>
             <tbody>
               {items.map((w) => (
-                <tr key={w.id} style={{ borderBottom: "1px solid var(--line)", opacity: w.deleted ? 0.6 : 1 }}>
-                  <td style={{ padding: "12px", fontSize: "14px", color: "var(--fg)", fontWeight: 500 }}>
+                <tr key={w.id} style={{ borderBottom: "1px solid var(--line)" }}>
+                  <td style={{ padding: "12px", fontSize: "14px", color: w.deleted ? "var(--fg-2)" : "var(--fg)", fontWeight: 500 }}>
                     {w.name}
                   </td>
                   <td style={{ padding: "12px", fontSize: "13px", color: "var(--fg-2)" }}>
@@ -132,7 +131,7 @@ export function AdminWorkspacesClient({ initial, error }: Props) {
                           padding: "2px 8px",
                           borderRadius: "999px",
                           background: "var(--surface-3)",
-                          color: "var(--fg-3)",
+                          color: "var(--fg-2)",
                           fontSize: "12px",
                           fontWeight: 500,
                         }}

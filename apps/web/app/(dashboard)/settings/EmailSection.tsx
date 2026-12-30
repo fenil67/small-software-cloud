@@ -39,7 +39,7 @@ const S = {
 
 function Badge({ children, variant = "neutral" }: { children: React.ReactNode; variant?: "primary" | "verified" | "neutral" }) {
   const bg = variant === "primary" ? "var(--blue)" : variant === "verified" ? "var(--green)" : "var(--surface-3)";
-  const color = variant === "neutral" ? "var(--fg-3)" : "#fff";
+  const color = variant === "neutral" ? "var(--fg-2)" : "var(--btn-fg)";
   return (
     <span style={{
       display: "inline-block",
@@ -317,7 +317,7 @@ export function EmailSection() {
                   borderRadius: "8px",
                   border: 0,
                   background: !addEmail.trim() || adding ? "var(--surface-3)" : "var(--btn-bg)",
-                  color: !addEmail.trim() || adding ? "var(--fg-3)" : "var(--btn-fg)",
+                  color: !addEmail.trim() || adding ? "var(--fg-2)" : "var(--btn-fg)",
                   fontSize: "13px",
                   fontWeight: 500,
                   cursor: !addEmail.trim() || adding ? "not-allowed" : "pointer",

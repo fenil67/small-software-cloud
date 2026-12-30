@@ -287,7 +287,6 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                           borderRadius: "8px",
                           padding: "4px 10px",
                           cursor: "pointer",
-                          outline: "none",
                         }}
                       >
                         {confirmId === alert.app_id ? "Confirm?" : suspendingId === alert.app_id ? "Unsuspending..." : "Unsuspend"}
@@ -403,7 +402,6 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                               borderRadius: "8px",
                               padding: "4px 10px",
                               cursor: "pointer",
-                              outline: "none",
                             }}
                           >
                             {confirmId === app.id ? "Confirm?" : suspendingId === app.id ? "Working..." : "Unsuspend"}
@@ -421,7 +419,6 @@ export function AdminOverviewClient({ stats, apps, statsError, appsError }: Admi
                               borderRadius: "8px",
                               padding: "4px 10px",
                               cursor: "pointer",
-                              outline: "none",
                             }}
                           >
                             {confirmId === app.id ? "Confirm?" : "Suspend"}

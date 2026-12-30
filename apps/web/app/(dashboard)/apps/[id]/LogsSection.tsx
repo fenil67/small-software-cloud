@@ -456,7 +456,6 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
                 gap: "8px",
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-word",
-                opacity: isPlatform ? 0.5 : 1,
               }}
             >
               <span style={{ color: "var(--fg-3)", flexShrink: 0, userSelect: "none" }}>
@@ -483,7 +482,7 @@ function RuntimeLogsTab({ appId }: { appId: string }) {
                   [{entry.region}]
                 </span>
               )}
-              <span>{entry.line}</span>
+              <span style={{ color: isPlatform ? "var(--fg-2)" : "var(--fg)" }}>{entry.line}</span>
             </div>
           );
         })}
