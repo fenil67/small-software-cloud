@@ -161,7 +161,7 @@ export function ActiveSessionsSection() {
                       padding: "1px 8px",
                       borderRadius: "999px",
                       background: "var(--green)",
-                      color: "#fff",
+                      color: "var(--btn-fg)",
                       fontSize: "11px",
                       fontWeight: 500,
                     }}>

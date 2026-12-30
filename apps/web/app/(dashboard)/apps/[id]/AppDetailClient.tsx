@@ -313,7 +313,7 @@ function DeleteSection({ appId, appName }: { appId: string; appName: string }) {
           borderRadius: "8px",
           border: 0,
           background: canSubmit ? "var(--red)" : "var(--surface-3)",
-          color: canSubmit ? "#fff" : "var(--fg-3)",
+          color: canSubmit ? "var(--btn-fg)" : "var(--fg-2)",
           fontSize: "13px",
           fontWeight: 500,
           cursor: !canSubmit || pending ? "not-allowed" : "pointer",

@@ -117,6 +117,8 @@ git status                                  # only files for this task
 - Match `docs/design` exactly, in dark, light and system modes (cookie `utir-theme`, CSS variables, Geist font). No new designs, no UI libraries.
 - No Clerk prebuilt components except `AuthenticateWithRedirectCallback`. Use Clerk v7 APIs (`signIn.emailCode`, `signIn.sso`, `finalize`, reverification for sensitive actions). Check exact APIs in `node_modules` type definitions; never guess.
 - After `setActive` that changes or loses the active workspace, navigate with `navigateHard` (Clerk's `redirectUrl` path can hang or get cancelled).
+- Text contrast is at least 4.5 (`contrast.test.ts` in web and site). On a filled red, green or blue background use `--btn-fg`, never white;
+  on `--surface-3`/`-4` use `--fg-2`, never `--fg-3`. No inline `outline: "none"` on anything reachable by keyboard.
 - Show plain error messages, never raw Clerk or server text. Guard API responses with the type guards in `apps/web/lib/api.ts`; contract fixtures come from the API suite.
 
 **Reporting**
@@ -213,14 +215,13 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-29. Tests: API 2520, web 653, proxy 82, CLI 4, client 5, analytics 14, site 13. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-29. Tests: API 2520, web 663, proxy 82, CLI 4, client 5, analytics 14, site 15. CLI and MCP 0.3.6 (not published yet).
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/admin-beta-icons` (2026-12-29): `/admin/beta` is a short list, details and actions in a popup; browser icons
-  made from the logo's symbol (same three files in `apps/web/app` and `apps/site/app`).
+- Latest branch: `fix/contrast-focus` (2026-12-29): text contrast at least 4.5 in every theme, keyboard focus ring back on inputs and buttons.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

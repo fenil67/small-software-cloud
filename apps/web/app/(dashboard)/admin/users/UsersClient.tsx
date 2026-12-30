@@ -81,7 +81,6 @@ export function AdminUsersClient({ initial, error }: Props) {
             background: "var(--surface)",
             color: "var(--fg)",
             fontSize: "14px",
-            outline: "none",
             opacity: isPending ? 0.6 : 1,
           }}
         />

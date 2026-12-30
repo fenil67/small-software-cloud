@@ -118,7 +118,7 @@ export function RequestDialog({ request: r, busy, error, onAction, onClose, retu
                 {r.status === "approved" && " If they have not created an account yet, they lose their access."}
               </p>
               <button type="button" autoFocus disabled={busy} onClick={() => setConfirming(false)} style={BUTTON}>Cancel</button>
-              <button type="button" disabled={busy} onClick={() => onAction("delete")} style={{ ...BUTTON, border: "none", background: "var(--red)", color: "white" }}>Delete request</button>
+              <button type="button" disabled={busy} onClick={() => onAction("delete")} style={{ ...BUTTON, border: "none", background: "var(--red)", color: "var(--btn-fg)" }}>Delete request</button>
             </Fragment>
           ) : (
             <Fragment key="actions">

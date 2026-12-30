@@ -43,7 +43,7 @@ function btnPrimary(disabled: boolean): React.CSSProperties {
     borderRadius: "8px",
     border: 0,
     background: disabled ? "var(--surface-3)" : "var(--btn-bg)",
-    color: disabled ? "var(--fg-3)" : "var(--btn-fg)",
+    color: disabled ? "var(--fg-2)" : "var(--btn-fg)",
     fontSize: "13px",
     fontWeight: 500,
     cursor: disabled ? "not-allowed" : "pointer",

@@ -260,7 +260,7 @@ export function WorkspaceDeleteSection({ orgName }: Props) {
                     borderRadius: "8px",
                     border: 0,
                     background: canDelete ? "var(--red)" : "var(--surface-3)",
-                    color: canDelete ? "#fff" : "var(--fg-3)",
+                    color: canDelete ? "var(--btn-fg)" : "var(--fg-2)",
                     fontSize: "13px",
                     fontWeight: 500,
                     cursor: canDelete ? "pointer" : "not-allowed",
