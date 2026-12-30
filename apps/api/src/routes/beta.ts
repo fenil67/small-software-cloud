@@ -15,7 +15,7 @@ import { pool } from "../db";
 import { asyncHandler } from "../lib/asyncHandler";
 import { postToDiscord } from "../lib/alerts";
 import { ActivityEventType, recordActivityInTx } from "../lib/activityLog";
-import { BLOCKED_COUNTRIES, POLICY_VERSION } from "../lib/betaAccess";
+import { ALLOWED_COUNTRIES, POLICY_VERSION } from "../lib/betaAccess";
 import { buildBetaCodeEmail } from "../lib/email/betaEmails";
 import { getEmailSender } from "../lib/email/sender";
 
@@ -157,7 +157,7 @@ betaRouter.post("/requests", asyncHandler(async (req: Request, res: Response) =>
     return;
   }
   // The chosen country, and the one the number really belongs to.
-  if (BLOCKED_COUNTRIES.has(body.phone_country as string) || BLOCKED_COUNTRIES.has(phone.country)) {
+  if (!ALLOWED_COUNTRIES.has(body.phone_country as string) || !ALLOWED_COUNTRIES.has(phone.country)) {
     res.status(400).json({ error: "country_not_available", fields: ["phone"], message: "The beta is not available in this country yet." });
     return;
   }

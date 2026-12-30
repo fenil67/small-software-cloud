@@ -26,6 +26,7 @@ it("privacy and terms cover the beta and share one date", () => {
   expect(terms).toHaveTextContent("The service is a private beta");
   expect(terms).toHaveTextContent("The beta is free.");
   for (const page of [privacy, terms]) expect(page).toHaveTextContent(/not offered to people living in the European Union/);
+  for (const page of [privacy, terms]) expect(page).toHaveTextContent("Beta access is offered only to people living in the United States or India.");
   // policy_version in the API is this date; the API suite compares them.
   for (const page of [privacy, terms]) expect(page).toHaveTextContent("Last updated: December 29, 2026");
 });

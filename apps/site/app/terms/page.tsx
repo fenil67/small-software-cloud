@@ -32,7 +32,8 @@ export default function TermsPage() {
 
           <h2>Who can use Utir</h2>
           <p>
-            You must be at least 18 years old. The beta is not offered to people
+            You must be at least 18 years old. Beta access is offered only to people
+            living in the United States or India. Utir is not offered to people
             living in the European Union, the European Economic Area, the United
             Kingdom or Switzerland.
           </p>
@@ -61,8 +62,8 @@ export default function TermsPage() {
           <h2>Price</h2>
           <p>
             The beta is free. There are no charges and we do not ask for a card. We
-            will tell you at least <strong>30 days</strong> before we start any paid
-            plan, and we will never charge you unless you agree to it first.
+            will tell you before we start any paid plan, and we will never charge you
+            unless you agree to it first.
           </p>
 
           <h2>Your account</h2>

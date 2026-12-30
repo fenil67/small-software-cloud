@@ -8,7 +8,7 @@ import os from "os";
 import path from "path";
 import FormData from "form-data";
 import type { Pool } from "pg";
-import { BLOCKED_COUNTRIES, POLICY_VERSION } from "../src/lib/betaAccess";
+import { ALLOWED_COUNTRIES, POLICY_VERSION } from "../src/lib/betaAccess";
 import { generateApiKey } from "../src/lib/apiKeys";
 import { scrubBreadcrumb, scrubEvent } from "../src/lib/sentryScrubber";
 
@@ -192,14 +192,24 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
     check(intl.status === 200 && (await row("fields@beta.test")).phone_e164 === "+919876543210", "invalid fields do not use up the code; an Indian number is stored as E.164", intl);
 
     // ── Countries ──
+    for (const [phone, phone_country, e164] of [
+      ["312 555 0142", "US", "+13125550142"], ["+1 312 555 0142", "US", "+13125550142"], ["1 312 555 0142", "US", "+13125550142"],
+      ["98765 43210", "IN", "+919876543210"], ["+91 98765 43210", "IN", "+919876543210"], ["91 98765 43210", "IN", "+919876543210"],
+    ]) {
+      await pool.query("DELETE FROM beta_requests WHERE email = 'allowed@beta.test'");
+      const r = await submit("allowed@beta.test", { phone, phone_country });
+      const saved = await row("allowed@beta.test");
+      check(r.status === 200 && saved?.phone_e164 === e164 && saved.phone_country === phone_country, `country allowed: ${phone} under ${phone_country}`, r);
+    }
     const eu = await getCode("eu@beta.test");
-    const euCases: Array<[string, object]> = [
-      ["a UK number under UK", { phone: "020 7946 0018", phone_country: "GB" }],
-      ["a German number under US", { phone: "+49 30 12345678", phone_country: "US" }],
-      ["a US number under France", { phone: "+1 312 555 0142", phone_country: "FR" }],
-      ["a Guernsey number under US", { phone: "+44 7781 123456", phone_country: "US" }],
+    const refusedCases: Array<[string, object]> = [
+      ["a Canadian number under US", { phone: "+1 416 555 0123", phone_country: "US" }],
+      ["a Canadian number under US, without the code", { phone: "416 555 0123", phone_country: "US" }],
+      ["a UK number under US", { phone: "+44 20 7946 0018", phone_country: "US" }],
+      ["a UK number under GB", { phone: "020 7946 0018", phone_country: "GB" }],
+      ["a US number under GB", { phone: "+1 312 555 0142", phone_country: "GB" }],
     ];
-    for (const [what, extra] of euCases) {
+    for (const [what, extra] of refusedCases) {
       const r = await post("/v1/beta/requests", { ...FORM, email: "eu@beta.test", code: eu.code, ...extra });
       check(r.status === 400 && r.body.error === "country_not_available" && same(r.body.fields, ["phone"])
         && r.body.message === "The beta is not available in this country yet." && !(await row("eu@beta.test")), `country refused: ${what}`, r);
@@ -207,7 +217,7 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
     const noCountry = await post("/v1/beta/requests", { ...FORM, email: "eu@beta.test", code: eu.code, phone: "+800 1234 5678" });
     check(noCountry.status === 400 && same(noCountry.body.fields, ["phone"]), "a number of no country is refused", noCountry);
     const webList = fs.readFileSync(path.join(__dirname, "../../web/lib/beta-countries.ts"), "utf8").match(/"[A-Z]{2}"/g)!.map((c) => c.slice(1, 3));
-    check(BLOCKED_COUNTRIES.size === 43 && same([...webList].sort(), [...BLOCKED_COUNTRIES].sort()), "the web and the API block the same countries", webList);
+    check(same([...ALLOWED_COUNTRIES], ["US", "IN"]) && same(webList, [...ALLOWED_COUNTRIES]), "the web and the API allow the same two countries", webList);
     await post("/test/reset-beta-limits");
 
     await emails();

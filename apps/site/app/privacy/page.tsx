@@ -27,7 +27,8 @@ export default function PrivacyPage() {
             privacy questions, email {PRIVACY}.
           </p>
           <p>
-            Utir is an invite-only beta for people aged 18 or older. It is not
+            Utir is an invite-only beta for people aged 18 or older. Beta access is
+            offered only to people living in the United States or India. Utir is not
             offered to people living in the European Union, the European Economic
             Area, the United Kingdom or Switzerland.
           </p>
@@ -341,9 +342,8 @@ export default function PrivacyPage() {
             <li>analytics data at PostHog that is linked to your user ID.</li>
           </ul>
           <p>
-            To have these deleted too, email {PRIVACY}. We answer within{" "}
-            <strong>30 days</strong>, and delete them unless the law requires us to
-            keep them.
+            To have these deleted too, email {PRIVACY}. We delete them unless the
+            law requires us to keep them.
           </p>
           <p>
             Deleted data can stay in our database backups until those backups are
@@ -354,7 +354,7 @@ export default function PrivacyPage() {
           <p>
             You can ask us for a copy of your personal data, and ask us to correct or
             delete it. Depending on where you live, you may have more rights, such as
-            objecting to how we use it. Email {PRIVACY}. We answer within 30 days.
+            objecting to how we use it. Email {PRIVACY}.
           </p>
 
           <h2>Security</h2>
