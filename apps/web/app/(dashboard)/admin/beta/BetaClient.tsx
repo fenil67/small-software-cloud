@@ -1,10 +1,12 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 import { useAuth } from "@clerk/nextjs";
 import type { AdminListResponse, BetaRequest } from "../../../../lib/api-types";
 import { ErrorCard } from "../../../../components/dashboard/ErrorCard";
 import { LocalTime } from "../../../../components/dashboard/LocalTime";
+import { RequestDialog, type Action } from "./RequestDialog";
+import { BUTTON, STATUS_COLOR } from "./styles";
 
 interface Props {
   initial: AdminListResponse<BetaRequest> | null;
@@ -12,14 +14,10 @@ interface Props {
 }
 
 const STATUSES = [["pending", "Pending"], ["approved", "Approved"], ["declined", "Declined"], ["", "All"]] as const;
-const STATUS_COLOR = { pending: "var(--orange)", approved: "var(--green)", declined: "var(--fg-3)" };
 
-const BUTTON: CSSProperties = {
-  height: "32px", padding: "0 12px", borderRadius: "8px", border: "1px solid var(--line-strong)",
-  background: "transparent", color: "var(--fg)", fontSize: "13px", fontWeight: 500, cursor: "pointer",
+const CELL: CSSProperties = {
+  padding: "12px", fontSize: "13px", color: "var(--fg-2)", maxWidth: "280px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
 };
-const CELL: CSSProperties = { padding: "12px", fontSize: "13px", color: "var(--fg-2)", verticalAlign: "top" };
-const NOTE: CSSProperties = { fontSize: "12px", color: "var(--fg-3)" };
 
 export function AdminBetaClient({ initial, error }: Props) {
   const { getToken } = useAuth();
@@ -28,7 +26,8 @@ export function AdminBetaClient({ initial, error }: Props) {
   const [loadError, setLoadError] = useState(error);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [deleting, setDeleting] = useState<BetaRequest | null>(null);
+  const [selected, setSelected] = useState<BetaRequest | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
 
   async function call(path: string, method = "GET") {
     const token = await getToken();
@@ -55,18 +54,23 @@ export function AdminBetaClient({ initial, error }: Props) {
     }
   }
 
-  async function act(r: BetaRequest, action: "approve" | "decline" | "delete") {
+  async function act(r: BetaRequest, action: Action) {
     setBusy(true);
     setActionError(null);
-    setDeleting(null);
     try {
       const res = action === "delete" ? await call(`/${r.id}`, "DELETE") : await call(`/${r.id}/${action}`, "POST");
-      if (res.status === 409) setActionError("This request is already approved.");
-      // 404: someone else deleted it. The new list shows that.
-      else if (!res.ok && res.status !== 404) throw new Error();
+      if (!res.ok && res.status !== 404 && res.status !== 409) throw new Error();
+      if (res.status === 409) {
+        setActionError("This request is already approved.");
+        setSelected({ ...r, status: "approved" });
+      } else if (res.ok && action !== "delete") {
+        setSelected({ ...r, status: action === "approve" ? "approved" : "declined", decided_at: new Date().toISOString() });
+      }
       // Stay on the page, unless this was its last row.
       const page = result?.page ?? 1;
       await load(status, page > 1 && result?.items.length === 1 ? page - 1 : page);
+      // 404: someone else deleted it. The new list shows that.
+      if (action === "delete" || res.status === 404) setSelected(null);
     } catch {
       setActionError("That did not work. Try again.");
     } finally {
@@ -82,7 +86,7 @@ export function AdminBetaClient({ initial, error }: Props) {
   return (
     <div>
       <div style={{ marginBottom: "32px" }}>
-        <h1 style={{ fontSize: "30px", fontWeight: 600, color: "var(--fg)", margin: 0, marginBottom: "8px" }}>Beta requests</h1>
+        <h1 ref={heading} tabIndex={-1} style={{ outline: "none", fontSize: "30px", fontWeight: 600, color: "var(--fg)", margin: 0, marginBottom: "8px" }}>Beta requests</h1>
         <p style={{ fontSize: "14px", color: "var(--fg-2)", margin: 0 }}>
           {total} {status} {total === 1 ? "request" : "requests"}
         </p>
@@ -103,18 +107,16 @@ export function AdminBetaClient({ initial, error }: Props) {
         ))}
       </div>
 
-      {actionError && <p role="alert" style={{ fontSize: "13px", color: "var(--red)", margin: "0 0 16px" }}>{actionError}</p>}
-
       {loadError ? (
         <ErrorCard message={loadError} />
       ) : items.length === 0 ? (
         <p style={{ fontSize: "14px", color: "var(--fg-3)" }}>No requests here.</p>
       ) : (
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: "900px" }} aria-label="Beta requests">
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: "560px" }} aria-label="Beta requests">
             <thead>
               <tr style={{ background: "var(--surface-2)" }}>
-                {["Person", "Phone", "Answers", "Status", "Actions"].map((h) => (
+                {["Name", "Email", "Status", "Date sent"].map((h) => (
                   <th key={h} style={{ textAlign: "left", fontSize: "12px", fontWeight: 500, color: "var(--fg-3)", padding: "10px 12px" }}>{h}</th>
                 ))}
               </tr>
@@ -123,35 +125,22 @@ export function AdminBetaClient({ initial, error }: Props) {
               {items.map((r) => (
                 <tr key={r.id} style={{ borderBottom: "1px solid var(--line)" }}>
                   <td style={CELL}>
-                    <div style={{ fontSize: "14px", fontWeight: 500, color: "var(--fg)" }}>{r.first_name} {r.last_name}</div>
-                    <div>{r.email}</div>
-                    {r.company && <div style={NOTE}>{r.company}</div>}
+                    <button
+                      type="button"
+                      id={`request-${r.id}`}
+                      aria-haspopup="dialog"
+                      onClick={() => { setActionError(null); setSelected(r); }}
+                      style={{
+                        maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", padding: 0, border: "none", background: "none", cursor: "pointer",
+                        fontSize: "14px", fontWeight: 500, color: "var(--fg)", textDecoration: "underline", textUnderlineOffset: "3px",
+                      }}
+                    >
+                      {r.first_name} {r.last_name}
+                    </button>
                   </td>
-                  <td style={{ ...CELL, whiteSpace: "nowrap" }}>
-                    <div>{r.phone_e164} ({r.phone_country})</div>
-                    {!r.phone_verified && <div style={{ ...NOTE, color: "var(--orange)" }}>Not verified</div>}
-                    <div style={NOTE}>{r.contact_consent ? "Calls and texts: agreed" : "Calls and texts: not agreed"}</div>
-                  </td>
-                  <td style={{ ...CELL, maxWidth: "360px", overflowWrap: "anywhere" }}>
-                    <div style={{ whiteSpace: "pre-wrap" }}>{r.building}</div>
-                    <div style={NOTE}>AI tool: {r.ai_tool}</div>
-                  </td>
-                  <td style={{ ...CELL, whiteSpace: "nowrap" }}>
-                    <div style={{ fontWeight: 500, color: STATUS_COLOR[r.status], textTransform: "capitalize" }}>{r.status}</div>
-                    <div style={NOTE}>Sent <LocalTime iso={r.created_at} /></div>
-                    {r.decided_at && <div style={NOTE}>Decided <LocalTime iso={r.decided_at} /></div>}
-                  </td>
-                  <td style={{ ...CELL, whiteSpace: "nowrap" }}>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      {r.status !== "approved" && (
-                        <button type="button" disabled={busy} onClick={() => void act(r, "approve")} aria-label={`Approve ${r.email}`} style={BUTTON}>Approve</button>
-                      )}
-                      {r.status === "pending" && (
-                        <button type="button" disabled={busy} onClick={() => void act(r, "decline")} aria-label={`Decline ${r.email}`} style={BUTTON}>Decline</button>
-                      )}
-                      <button type="button" disabled={busy} onClick={() => setDeleting(r)} aria-label={`Delete ${r.email}`} style={{ ...BUTTON, color: "var(--red)" }}>Delete</button>
-                    </div>
-                  </td>
+                  <td style={CELL}>{r.email}</td>
+                  <td style={{ ...CELL, fontWeight: 500, color: STATUS_COLOR[r.status], textTransform: "capitalize" }}>{r.status}</td>
+                  <td style={CELL}><LocalTime iso={r.created_at} /></td>
                 </tr>
               ))}
             </tbody>
@@ -167,27 +156,15 @@ export function AdminBetaClient({ initial, error }: Props) {
         </div>
       )}
 
-      {deleting && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="delete-request-title"
-          onKeyDown={(e) => { if (e.key === "Escape") setDeleting(null); }}
-          onClick={(e) => { if (e.target === e.currentTarget) setDeleting(null); }}
-          style={{ position: "fixed", inset: 0, zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.5)" }}
-        >
-          <div style={{ background: "var(--surface)", border: "1px solid var(--line)", borderRadius: "16px", padding: "28px", width: "480px", maxWidth: "90vw", display: "flex", flexDirection: "column", gap: "20px" }}>
-            <h2 id="delete-request-title" style={{ fontSize: "18px", fontWeight: 600, color: "var(--fg)", margin: 0 }}>Delete request</h2>
-            <p style={{ fontSize: "14px", color: "var(--fg-2)", margin: 0 }}>
-              This deletes everything {deleting.email} sent us. It cannot be undone.
-              {deleting.status === "approved" && " If they have not created an account yet, they lose their access."}
-            </p>
-            <div style={{ display: "flex", gap: "12px", justifyContent: "flex-end" }}>
-              <button type="button" autoFocus onClick={() => setDeleting(null)} style={BUTTON}>Cancel</button>
-              <button type="button" onClick={() => void act(deleting, "delete")} style={{ ...BUTTON, border: "none", background: "var(--red)", color: "white" }}>Delete request</button>
-            </div>
-          </div>
-        </div>
+      {selected && (
+        <RequestDialog
+          request={selected}
+          busy={busy}
+          error={actionError}
+          onAction={(action) => void act(selected, action)}
+          onClose={() => setSelected(null)}
+          returnFocus={() => document.getElementById(`request-${selected.id}`) ?? heading.current}
+        />
       )}
     </div>
   );

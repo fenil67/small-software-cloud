@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 
-type Format = "date" | "ago" | "ago-or-day" | "ago-or-date";
+type Format = "date" | "ago" | "ago-or-day" | "ago-or-date" | "datetime";
 
 const DAY = 86_400_000;
 const day = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
@@ -20,6 +20,7 @@ function ago(d: Date): string {
 function local(d: Date, format: Format): string {
   const age = Date.now() - d.getTime();
   if (format === "ago") return ago(d);
+  if (format === "datetime") return d.toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
   if (format === "ago-or-day") return age < DAY ? ago(d) : day(d);
   if (format === "ago-or-date") return age < 30 * DAY ? ago(d) : date(d);
   return date(d);

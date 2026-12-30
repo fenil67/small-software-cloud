@@ -32,7 +32,8 @@ betaAdminRouter.get("/", asyncHandler(async (req: Request, res: Response) => {
     pool.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM beta_requests ${where}`, [status]),
     pool.query(
       `SELECT id, first_name, last_name, email, phone_e164, phone_country, phone_verified, building, ai_tool, company,
-              contact_consent_at IS NOT NULL AS contact_consent, status, decided_at, created_at, updated_at
+              contact_consent_at IS NOT NULL AS contact_consent, contact_consent_at,
+              age_confirmed_at, terms_accepted_at, policy_version, status, decided_at, created_at, updated_at
        FROM beta_requests ${where} ORDER BY created_at DESC, id LIMIT $2 OFFSET $3`,
       [status, limit, (page - 1) * limit],
     ),

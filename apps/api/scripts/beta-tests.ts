@@ -241,12 +241,17 @@ export async function runBetaTests({ pool, ok, fail, request, buildZip }: Ctx): 
       const apiKey = await request(method, `/v1/admin/beta${p}`, { headers: { Authorization: `Bearer ${k.fullKey}` } });
       const anon = await request(method, `/v1/admin/beta${p}`);
       check(user.status === 404 && apiKey.status === 404 && anon.status === 401, `${method} /v1/admin/beta${p && p.replace(id, ":id")}: 404 for a non-admin and an API key, 401 without login`, [user, apiKey, anon]);
+      if (method === "GET") check(![user, apiKey, anon].some((r) => /confirmed_at|accepted_at|policy_version|consent/.test(JSON.stringify(r.body))), "the agreements are for admins only", [user, apiKey, anon]);
     }
     check((await row("new@beta.test")).status === "pending", "non-admins changed nothing");
 
     const list = await request("GET", "/v1/admin/beta?status=pending&limit=2&page=1", { headers: ADMIN });
     const total = (await one("SELECT COUNT(*)::int AS n FROM beta_requests WHERE status = 'pending'")).n;
     check(list.status === 200 && list.body.items.length === 2 && list.body.total === total && list.body.pages === Math.ceil(total / 2), "list: filter and paging", list.body);
+    const agreements = list.body.items.map((i: any) => [i.age_confirmed_at, i.terms_accepted_at, i.policy_version, i.contact_consent_at]);
+    const saved = (await pool.query("SELECT age_confirmed_at, terms_accepted_at, policy_version, contact_consent_at FROM beta_requests WHERE id = ANY($1) ORDER BY created_at DESC, id", [list.body.items.map((i: any) => i.id)])).rows;
+    check(same(agreements, saved.map((r) => Object.values(r))) && agreements.every((a: any[]) => a[0] && a[1] && a[2] === POLICY_VERSION) && agreements.some((a: any[]) => a[3] === null),
+      "list: when each agreement was given, the policy version, and null without contact consent", agreements);
     const page2 = await request("GET", "/v1/admin/beta?status=pending&limit=2&page=2", { headers: ADMIN });
     check(page2.body.items.length > 0 && !list.body.items.some((a: any) => page2.body.items.some((b: any) => a.id === b.id)), "list: page 2 has other rows", page2.body);
     const none = await request("GET", "/v1/admin/beta?status=approved", { headers: ADMIN });
