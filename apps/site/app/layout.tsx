@@ -14,12 +14,13 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://utir.dev"),
   title: {
     default: "Utir",
     template: "%s · Utir",
   },
   description:
-    "Turn the app you or your AI built into a live private web app. Deploy with one command.",
+    "Put the app you built online behind a sign-in. Add people by email and only they can open it.",
 };
 
 export default function RootLayout({

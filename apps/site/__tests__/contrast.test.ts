@@ -30,3 +30,8 @@ it.each([["dark", 0], ["light", 1]] as const)("%s: every text color is at least 
     .filter(({ ratio }) => !(ratio >= 4.5));
   expect(weak).toEqual([]);
 });
+
+it("the home page is always dark, with the values of the dark theme", () => {
+  const vars = (selector: string) => css.slice(css.indexOf(`${selector} {`)).match(/\{([^}]*)\}/)![1].replace(/\s+/g, " ").trim();
+  expect(vars(":root:has(.always-dark)")).toBe(vars(":root"));
+});

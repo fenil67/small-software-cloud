@@ -12,7 +12,7 @@ export default function DocsPage() {
     <>
       <Header />
 
-      <main className="mx-auto max-w-3xl px-6 py-16 prose-site">
+      <main className="mx-auto w-full max-w-3xl px-6 py-16 prose-site">
         <h1 className="text-3xl font-semibold text-fg mb-2">Documentation</h1>
         <p className="text-fg-2 mb-12 leading-relaxed">
           Deploy apps from your terminal with the CLI, or let your AI agent
@@ -90,7 +90,7 @@ ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code><
         </section>
 
         {/* ── MCP ── */}
-        <section id="mcp" className="mb-16">
+        <section id="mcp" className="mb-16 scroll-mt-20">
           <h2>MCP server — <code>@utir/ssc-mcp</code></h2>
           <p>
             It runs on your computer over stdio. You need Node.js 20 or newer
