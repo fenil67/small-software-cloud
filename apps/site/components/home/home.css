@@ -1,0 +1,604 @@
+/* Styles of the home page that utility classes cannot express: the 3D story and the parts below it. */
+
+.always-dark main {
+  overflow-x: clip;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  padding: 0 24px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 500;
+}
+.button:hover {
+  opacity: 0.9;
+}
+
+/* ── Story, as a plain list: one screen per step, each with its picture ─────── */
+
+.story {
+  position: relative;
+  margin-top: -57px; /* starts under the header */
+}
+.story-step {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+.story-text {
+  position: relative;
+  width: 100%;
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 57px 1.5rem 0;
+}
+.story-text > * {
+  max-width: min(26rem, 54vw);
+}
+.story h1 {
+  max-width: 38rem;
+  font-size: clamp(2.75rem, 5vw, 4.5rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.045em;
+}
+.story h1 span {
+  display: block;
+}
+.story h2 {
+  max-width: 27rem;
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  font-weight: 600;
+  line-height: 1.06;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.story-text > p {
+  margin-top: 1.25rem;
+  font-size: 1.125rem;
+  line-height: 1.55;
+  color: var(--fg-2);
+}
+.story-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+  margin-top: 2rem;
+}
+.textlink {
+  padding: 12px 0;
+  text-decoration: underline;
+  text-decoration-color: var(--fg-3);
+  text-underline-offset: 4px;
+}
+.textlink:hover {
+  text-decoration-color: currentColor;
+}
+.story-text > .story-note {
+  font-size: 0.875rem;
+  color: var(--fg-3);
+}
+.story-end .story-text {
+  align-self: flex-end;
+  padding-bottom: 12svh;
+}
+.story-end p {
+  max-width: 24rem;
+  margin-inline: auto;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.story-picture {
+  position: absolute;
+  inset: 0;
+  /* The door stands at 73% of the width in the scene and in every picture, so both match at any window size. */
+  background: #000 73% 50% / auto 100% no-repeat;
+}
+.story-canvas,
+.story-tags,
+.story-skip {
+  display: none;
+}
+
+.story [data-i="0"] .story-picture { background-image: url("/home/door-0.webp"); }
+.story [data-i="1"] .story-picture { background-image: url("/home/door-1.webp"); }
+.story [data-i="2"] .story-picture { background-image: url("/home/door-2.webp"); }
+.story [data-i="3"] .story-picture { background-image: url("/home/door-3.webp"); }
+.story [data-i="4"] .story-picture { background-image: url("/home/door-4.webp"); }
+.story [data-i="5"] .story-picture { background-image: url("/home/door-5.webp"); }
+.story [data-i="6"] .story-picture { background-image: url("/home/door-6.webp"); }
+.story [data-i="7"] .story-picture { background-image: url("/home/door-7.webp"); background-position: 50% 50%; }
+
+/* ── Story, moving: the stage stays in place while the page scrolls by ──────── */
+
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .story {
+    height: calc(7 * 90vh + 100vh);
+  }
+  .story-stage {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow: clip;
+    /* Until the scene is ready the door stands there alone. Then only the canvas shows, or only the pictures. */
+    background: #000 url("/home/door-start.webp") 73% 50% / auto 100% no-repeat;
+  }
+  .story-step {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 100svh;
+    min-height: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .story[data-step="0"] [data-i="0"],
+  .story[data-step="1"] [data-i="1"],
+  .story[data-step="2"] [data-i="2"],
+  .story[data-step="3"] [data-i="3"],
+  .story[data-step="4"] [data-i="4"],
+  .story[data-step="5"] [data-i="5"],
+  .story[data-step="6"] [data-i="6"],
+  .story[data-step="7"] [data-i="7"] {
+    pointer-events: auto;
+  }
+  .story-step[data-i="0"] {
+    opacity: 1;
+  }
+  .story-text {
+    transform: translateY(calc(var(--shift, 0) * 48px));
+  }
+  .story-picture {
+    display: none;
+  }
+  .story[data-mode="pictures"] .story-picture {
+    display: block;
+  }
+  .story-canvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    transition: opacity 0.7s;
+  }
+  .story[data-mode="3d"] .story-canvas {
+    opacity: 1;
+  }
+  .story[data-mode="3d"] .story-tags {
+    display: block;
+  }
+  .story-tags span {
+    position: absolute;
+    top: 0;
+    left: 0;
+    padding: 3px 11px;
+    border-radius: 99px;
+    background: rgb(26 26 26 / 0.88);
+    font-size: 0.8125rem;
+    white-space: nowrap;
+    opacity: 0;
+  }
+  .story-skip {
+    position: absolute;
+    bottom: 1.5rem;
+    left: max(1.5rem, calc(50% - 32rem + 1.5rem));
+    display: block;
+    padding: 6px 12px;
+    margin-left: -12px;
+    border-radius: 99px;
+    background: rgb(0 0 0 / 0.65);
+    font-size: 0.875rem;
+    color: var(--fg-2);
+    transition: opacity 0.3s, visibility 0.3s;
+  }
+  .story-skip:hover {
+    color: var(--fg);
+  }
+  .story-skip[data-shown="false"] {
+    visibility: hidden;
+    opacity: 0;
+  }
+  /* While the cookie banner is open the button stands above it. Fixed to the window, like the banner. */
+  body:has([aria-label="Cookie settings"]) .story-skip {
+    position: fixed;
+    bottom: 5.75rem;
+  }
+  @media (max-width: 639px) {
+    body:has([aria-label="Cookie settings"]) .story-skip {
+      bottom: 9.25rem;
+    }
+  }
+  /* There it would cover the balls on a phone and the guest list in a low window, so it moves to the right,
+     over the bright doorway. In step 1 it stays: the app is on the right. */
+  @media (max-width: 639px), (max-height: 45rem) {
+    body:has([aria-label="Cookie settings"]) .story:not([data-step="1"]) .story-skip {
+      right: max(1.5rem, calc(50% - 32rem + 1.5rem));
+      left: auto;
+      margin-right: -12px;
+      background: rgb(0 0 0 / 0.85);
+    }
+  }
+  /* On a small phone the guest list of step 6 fills that place too. */
+  @media (max-width: 639px) and (max-height: 41rem) {
+    body:has([aria-label="Cookie settings"]) .story[data-step="6"] .story-skip {
+      visibility: hidden;
+      opacity: 0;
+    }
+  }
+}
+
+/* ── What is shown next to the text of a step ───────────────────────────────── */
+
+.story-text > .say {
+  margin-top: 1.75rem;
+}
+.say p {
+  width: fit-content;
+  padding: 10px 16px;
+  border-radius: 18px 18px 18px 5px;
+  background: var(--surface-2);
+}
+.say code {
+  display: block;
+  width: fit-content;
+  margin-top: 12px;
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: var(--font-geist-mono);
+  font-size: 0.875rem;
+  background: var(--bg);
+}
+
+.story-text > .guests {
+  margin-top: 1.75rem;
+}
+.guests {
+  max-width: 23rem;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgb(17 17 17 / 0.9);
+  font-size: 0.875rem;
+}
+.guests-title {
+  font-weight: 600;
+}
+.guests ul {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}
+.guests li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.guests li[hidden] {
+  display: none;
+}
+.guests-face {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: 1.5px dashed var(--fg-3);
+  border-radius: 50%;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.guests-face[data-in="true"] {
+  border: 0;
+  background: var(--fg);
+  color: var(--bg);
+}
+.guests-name {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+.guests-name span {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--fg-3);
+}
+.guests-note {
+  font-size: 0.75rem;
+  color: var(--fg-3);
+}
+.guests button {
+  min-width: 76px;
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  cursor: pointer;
+}
+.guests button:hover {
+  border-color: var(--fg-3);
+}
+
+/* ── Tall screens: text above, door below ───────────────────────────────────── */
+
+@media (max-aspect-ratio: 1/1) {
+  .story-step {
+    align-items: flex-start;
+  }
+  .story-text {
+    padding-top: calc(57px + 1.75rem);
+  }
+  .story-text > * {
+    max-width: 26rem;
+  }
+  .story h1 {
+    font-size: clamp(2.25rem, 11.2vw, 3.5rem);
+  }
+  .story-text > p {
+    margin-top: 0.875rem;
+    font-size: 1.0625rem;
+    line-height: 1.5;
+  }
+  .story-actions {
+    gap: 6px 14px;
+    margin-top: 1.25rem;
+  }
+  .story-actions .button {
+    padding: 0 18px;
+  }
+  .story-actions .textlink {
+    font-size: 0.9375rem;
+  }
+  .story-text > .story-note {
+    font-size: 0.8125rem;
+  }
+  .story-text > .say,
+  .story-text > .guests {
+    margin-top: 1rem;
+  }
+  .guests button {
+    min-height: 40px;
+  }
+  .story .story-picture { background-position: 50% 50%; }
+  .story [data-i="0"] .story-picture { background-image: url("/home/door-0-tall.webp"); }
+  .story [data-i="1"] .story-picture { background-image: url("/home/door-1-tall.webp"); }
+  .story [data-i="2"] .story-picture { background-image: url("/home/door-2-tall.webp"); }
+  .story [data-i="3"] .story-picture { background-image: url("/home/door-3-tall.webp"); }
+  .story [data-i="4"] .story-picture { background-image: url("/home/door-4-tall.webp"); }
+  .story [data-i="5"] .story-picture { background-image: url("/home/door-5-tall.webp"); }
+  .story [data-i="6"] .story-picture { background-image: url("/home/door-6-tall.webp"); }
+  .story [data-i="7"] .story-picture { background-image: url("/home/door-7-tall.webp"); }
+}
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) and (max-aspect-ratio: 1/1) {
+  .story-stage {
+    background-image: url("/home/door-start-tall.webp");
+    background-position: 50% 50%;
+  }
+}
+
+/* ── Below the story ────────────────────────────────────────────────────────── */
+
+/* The dashboard page lies on its back and stands up while you scroll to it. */
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .app-page {
+      animation: stand-up linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 38%;
+      transform-origin: 50% 100%;
+    }
+    @keyframes stand-up {
+      from {
+        transform: perspective(1400px) rotateX(26deg) scale(0.94);
+      }
+    }
+  }
+}
+
+.compare {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  color: var(--fg-2);
+}
+.compare th,
+.compare td {
+  width: 25%;
+  padding: 1.25rem 1.5rem 1.25rem 0;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+  line-height: 1.5;
+}
+.compare thead :is(th, td) {
+  border-top: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+.compare tbody th {
+  font-weight: 400;
+}
+.compare :is(th, td):last-child {
+  color: var(--fg);
+}
+@media (max-width: 767px) {
+  .compare,
+  .compare tbody,
+  .compare tr,
+  .compare tbody :is(th, td) {
+    display: block;
+    width: 100%;
+  }
+  .compare thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .compare tr {
+    padding: 1.5rem 0;
+    border-top: 1px solid var(--line);
+  }
+  .compare tbody :is(th, td) {
+    padding: 0.375rem 0;
+    border: 0;
+  }
+  .compare tbody th {
+    font-size: 1.125rem;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .compare td {
+    display: grid !important;
+    grid-template-columns: 8.5rem 1fr;
+    gap: 0.75rem;
+  }
+  .compare td::before {
+    content: attr(data-label);
+    color: var(--fg-3);
+  }
+}
+
+.question summary {
+  list-style: none;
+}
+.question summary::-webkit-details-marker {
+  display: none;
+}
+.question summary::after {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  margin-right: 4px;
+  border: solid var(--fg-3);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-3px) rotate(45deg);
+  content: "";
+}
+.question[open] summary::after {
+  transform: translateY(2px) rotate(225deg);
+}
+
+/* Three small screens standing in a half circle, turned towards the middle. */
+.examples {
+  display: grid;
+  gap: 4rem;
+  margin-top: 4rem;
+}
+.screen {
+  display: flex;
+  flex-direction: column;
+  aspect-ratio: 3 / 4;
+  max-width: 19rem;
+  padding: 1.375rem 1.25rem 1.25rem;
+  border: 7px solid #2c2c2f;
+  border-top-color: #4a4a4e;
+  border-radius: 14px;
+  background: #f5f5f7;
+  color: #1d1d1f;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+.screen-title {
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.screen-note {
+  color: #6e6e73;
+}
+.screen-rows {
+  display: grid;
+  flex: 1;
+  align-content: start;
+  gap: 6px;
+  margin-top: 0.75rem;
+}
+.screen-row {
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: #fff;
+}
+.screen-row p {
+  display: flex;
+  justify-content: space-between;
+}
+.screen-row b {
+  font-weight: 600;
+}
+.screen-row span {
+  display: block;
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: #1d1d1f;
+}
+.screen-button {
+  padding: 10px;
+  border-radius: 99px;
+  background: #1d1d1f;
+  color: #f5f5f7;
+  font-weight: 600;
+  text-align: center;
+}
+@media (min-width: 768px) {
+  .examples {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 2.5rem;
+    perspective: 1100px;
+  }
+  .examples li {
+    transform-style: preserve-3d;
+  }
+  .examples li:nth-child(1) .screen {
+    transform: rotateY(24deg);
+  }
+  .examples li:nth-child(2) .screen {
+    transform: translateZ(-50px);
+  }
+  .examples li:nth-child(3) .screen {
+    transform: rotateY(-24deg);
+  }
+}
+
+.closed-door {
+  display: none;
+}
+@media (min-width: 768px) {
+  /* The door with the sign-in page. Black on black, so it stands on the page without a frame. */
+  .closed-door {
+    display: block;
+    max-width: 22rem;
+    aspect-ratio: 0.95;
+    margin: 2rem 0 0 -1.5rem;
+    background: url("/home/door-4-tall.webp") 50% 100% / 125% auto no-repeat;
+    mask-image: linear-gradient(to right, transparent, #000 22%, #000 78%, transparent), linear-gradient(#000 82%, transparent);
+    mask-composite: intersect;
+  }
+}
+
+/* The open door again, fading out where the picture ends. */
+.last-door::before {
+  position: absolute;
+  inset: 0 auto 0 73%;
+  aspect-ratio: 2.4;
+  transform: translateX(-73%);
+  background: url("/home/door-start.webp") center / cover no-repeat;
+  mask-image: linear-gradient(to right, transparent 5%, #000 45%, #000 82%, transparent);
+  content: "";
+}
+@media (max-width: 767px) {
+  .last-door::before {
+    content: none;
+  }
+}

@@ -32,6 +32,21 @@
   }
 }
 
+/* The home page is dark for everybody, also in light mode: its 3D scene only works on black. Same values as above. */
+:root:has(.always-dark) {
+  --bg: #000000;
+  --surface: #111111;
+  --surface-2: #1a1a1a;
+  --line: #272727;
+  --fg: #f5f5f7;
+  --fg-2: #a1a1a6;
+  --fg-3: #8e8e93;
+  --accent: #f5f5f7;
+  --accent-fg: #000000;
+  --green: #30d158;
+  color-scheme: dark;
+}
+
 /* ─── Tailwind v4 theme tokens ──────────────────────────────────────────────── */
 
 @theme inline {
@@ -75,6 +90,12 @@ html, body {
   }
   .logo-on-light {
     display: block;
+  }
+  :root:has(.always-dark) .logo-on-dark {
+    display: block;
+  }
+  :root:has(.always-dark) .logo-on-light {
+    display: none;
   }
 }
 

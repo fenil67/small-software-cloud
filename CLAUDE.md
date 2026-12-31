@@ -30,7 +30,7 @@ only people the owner shared it with can open it. Product name in all user-facin
 | `apps/web/app/(onboarding)` | create first workspace | `?new=1` for additional ones |
 | `apps/web/lib` | api client + type guards, theme, safe-redirect, navigate (navigateHard), app-url, activity-events | |
 | `apps/web/components` | dashboard, auth, brand, theme | reuse these; do not add a UI library |
-| `apps/site` | utir.dev marketing site (Next.js 16, static export) | **pnpm**; no Clerk, no server code; consent-based analytics; `output:"export"` → `apps/site/out/` |
+| `apps/site` | utir.dev marketing site (Next.js 16, static export) | **pnpm**; no Clerk, no server code; consent-based analytics; `output:"export"` → `apps/site/out/`; home page in `components/home` |
 | `apps/proxy` | per-app auth proxy (no runtime deps) | image published with `apps/proxy/scripts/publish.sh <tag>`; never reuse a tag |
 | `packages/cli` | `@utir/ssc` (command `ssc`) | publish ONLY via `scripts/publish-npm.sh` |
 | `packages/mcp` | `@utir/ssc-mcp` | same |
@@ -115,6 +115,7 @@ git status                                  # only files for this task
 
 **Frontend**
 - Match `docs/design` exactly, in dark, light and system modes (cookie `utir-theme`, CSS variables, Geist font). No new designs, no UI libraries.
+  The utir.dev home page is its own approved design (`apps/site/components/home`).
 - No Clerk prebuilt components except `AuthenticateWithRedirectCallback`. Use Clerk v7 APIs (`signIn.emailCode`, `signIn.sso`, `finalize`, reverification for sensitive actions). Check exact APIs in `node_modules` type definitions; never guess.
 - After `setActive` that changes or loses the active workspace, navigate with `navigateHard` (Clerk's `redirectUrl` path can hang or get cancelled).
 - Text contrast is at least 4.5 (`contrast.test.ts` in web and site). On a filled red, green or blue background use `--btn-fg`, never white;
@@ -207,6 +208,9 @@ git status                                  # only files for this task
   not even to 0: a caller's `sentry-trace` header would then make it send speed data.
 - Dates in server-rendered dashboard components go through `components/dashboard/LocalTime.tsx`, never `toLocaleDateString`.
 - `apps/site` is a static export without Clerk. Analytics and its cookies start only after Accept in the banner.
+- The home page is always dark (`.always-dark`). `door-scene.ts` (three, loaded after the page) follows the scroll. Without motion,
+  scripts or WebGL the page shows `public/home/door-N.webp` and `door-N-tall.webp`, screenshots of the scene at step N: replace them
+  when the scene changes. Only facts on that page: no users, uptime, prices or dates.
 - Analytics (PostHog US, `NEXT_PUBLIC_POSTHOG_KEY` at build time for web and site, `POSTHOG_KEY` for the API; empty = off).
   A new event or property goes on the allowlist (`packages/analytics/src/allowlist.ts`, `apps/api/src/lib/analytics.ts`) and
   on the privacy page. A new dashboard page goes in `ROUTES` (`apps/web/lib/analytics.ts`). Never use posthog-js cookie
@@ -215,13 +219,13 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-29. Tests: API 2520, web 663, proxy 82, CLI 4, client 5, analytics 14, site 15. CLI and MCP 0.3.6 (not published yet).
+- Last updated: 2026-12-31. Tests: API 2520, web 663, proxy 82, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/contrast-focus` (2026-12-29): text contrast at least 4.5 in every theme, keyboard focus ring back on inputs and buttons.
+- Latest branch: `feat/home-3d` (2026-12-31): new utir.dev home page with a 3D scroll story, and a picture for link previews.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token
