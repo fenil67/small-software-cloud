@@ -11,7 +11,8 @@ import { createVolume, destroyMachine, listMachines, listVolumes } from "./flyCl
 export const VOLUME_NAME = "utir_data";
 export const VOLUME_SIZE_GB = 1;
 export const DATA_PATH = "/data";
-export const DEFAULT_REGION = "ord";
+/** Where new apps start. Was "ord" (Chicago), which Fly.io is closing and moving to "iad" (Ashburn). */
+export const DEFAULT_REGION = "iad";
 /** Same size as [[vm]] in the generated fly.toml. */
 export const MACHINE_GUEST = { cpu_kind: "shared", cpus: 1, memory_mb: 256 };
 
