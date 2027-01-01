@@ -179,6 +179,7 @@ git status                                  # only files for this task
 - The API must accept both proxy login redirects (`/access?app=` and `/__ssc/login?`): use `isProxyLoginRedirect`.
 - `PROXY_IMAGE` must belong to the environment's Fly org; the startup guard stops the API otherwise.
 - `flyctl` reads our generated config through `--config`; customer `fly.toml` files are dropped and must never reach it.
+- New apps start in iad (`DEFAULT_REGION`). Existing apps stay in their region.
 - Egress: apps created since 2026-11-12 (own network per workspace) also get database ports 5432, 6543, 3306, 27017, 6379;
   older apps only DNS, 80 and 443. When replacing a policy, create the new one before deleting the old one.
 - Fly's `fly_instance_cpu` counts centiseconds: divide the rate by 100 to get cores.
@@ -219,13 +220,13 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2026-12-31. Tests: API 2520, web 663, proxy 82, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
+- Last updated: 2027-01-01. Tests: API 2523, web 663, proxy 82, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `feat/home-3d` (2026-12-31): new utir.dev home page with a 3D scroll story, and a picture for link previews.
+- Latest branch: `fix/region-iad` (2027-01-01): new apps start in iad, because Fly closes ord.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

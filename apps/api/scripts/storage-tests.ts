@@ -38,7 +38,7 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
         fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
         fs.writeFileSync(path.join(dir, name), content);
       }
-      const r = await generateDeployFiles(dir, "ssc-st", type, "app-id", undefined, secrets, [], "st", undefined, "iad");
+      const r = await generateDeployFiles(dir, "ssc-st", type, "app-id", undefined, secrets, [], "st", undefined, "ord");
       const toml = fs.readFileSync(path.join(dir, "fly.toml"), "utf8");
       const containers = JSON.parse(toml.match(/machine_config = '''(.*)'''/)![1]).containers as Array<Record<string, any>>;
       return {
@@ -58,7 +58,7 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
     const g = await generate(type, { "requirements.txt": "flask\n" });
     check(g.toml.includes(MOUNTS) && g.app.env.DATA_DIR === "/data", `${name} app gets [mounts] and DATA_DIR=/data`, g.toml);
     check(!g.toml.includes("auto_extend") && !g.toml.includes("snapshot"), `${name}: no volume auto-extension, Fly's snapshot defaults kept`, g.toml);
-    check(g.toml.includes('primary_region = "iad"'), `${name}: primary_region is the volume's region`, g.toml);
+    check(g.toml.includes('primary_region = "ord"'), `${name}: primary_region is the volume's region`, g.toml);
     check(!("mounts" in g.proxy) && !JSON.stringify(g.proxy).includes("/data") && !("DATA_DIR" in g.proxy.env), `${name}: proxy container has no mount and no DATA_DIR`, g.proxy);
     check(g.hasScript && g.dockerfile.includes('ENTRYPOINT ["/bin/sh","/ssc-entrypoint.sh","root"]'), `${name}: starts through the storage entrypoint`, g.dockerfile);
   }
@@ -162,6 +162,7 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
   const site = await buildZip({ "index.html": "<h1>x</h1>" });
   const deploy = async (zip: Buffer, target: { app_name?: string; app_id?: string }) => {
     await post("/test/reset-fly-call-log");
+    await post("/test/clear-flyctl-capture");
     const formData = new FormData();
     formData.append("code", zip, { filename: "app.zip", contentType: "application/zip" });
     for (const [k, v] of Object.entries(target)) formData.append(k, v);
@@ -173,7 +174,7 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
   const appRow = async (id: string) => (await pool.query("SELECT * FROM apps WHERE id=$1", [id])).rows[0];
   const hasStorage = async (id: string) => ((await request("GET", `/v1/apps/${id}`, { headers })).body as { has_storage: boolean }).has_storage;
   const flyctlConfig = async () => ((await request("GET", "/test/get-flyctl-capture")).body as { config: string }).config;
-  const ONE = { id: "m1", state: "started", region: "iad", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } };
+  const ONE = { id: "m1", state: "started", region: "ord", config: { image: "registry.fly.io/test-app:deployment-test-deploy-ref" } };
   const restore = (...args: string[]) => {
     const r = spawnSync("npx", ["ts-node", "--project", "tsconfig.json", "src/scripts/restore-deleted-app.ts", ...args], {
       cwd: path.resolve(__dirname, ".."), encoding: "utf8", timeout: 60_000,
@@ -191,10 +192,11 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
     const id = first.appId;
     let vols = await calls("createVolume");
     check(first.status === "success" && vols.length === 1 && vols[0].body!.size_gb === 1 && vols[0].body!.name === "utir_data", "first deploy creates one 1 GB volume", { first, vols });
+    check(vols[0]?.body!.region === "iad" && (await flyctlConfig()).includes('primary_region = "iad"'), "a new server app starts in iad: its volume and flyctl's primary_region", { vols, config: await flyctlConfig() });
     check((await hasStorage(id)) === true, "API reports has_storage for a server app");
     const fly = (await appRow(id)).fly_app_id as string;
 
-    await post("/test/set-machines", { machines: [{ ...ONE, region: "ord", config: { ...ONE.config, mounts: [{ volume: "v" }] } }] });
+    await post("/test/set-machines", { machines: [{ ...ONE, region: "iad", config: { ...ONE.config, mounts: [{ volume: "v" }] } }] });
     const second = await deploy(server, { app_id: id });
     const again = await calls();
     check(second.status === "success" && !again.some((c) => ["createVolume", "createFlyApp", "destroyMachine"].includes(c.fn)), "redeploy reuses the volume: no second create", again);
@@ -212,17 +214,19 @@ export async function runStorageTests({ pool, ok, fail, request, buildZip, pollD
     const old = await deploy(server, { app_id: oldId });
     vols = await calls("createVolume");
     const oldCalls = await calls();
-    check(old.status === "success" && vols.length === 1 && vols[0].arg === "ssc-st-old" && vols[0].body!.region === "iad", "existing app's first redeploy creates the volume in its machine's region", { old, vols });
+    check(old.status === "success" && vols.length === 1 && vols[0].arg === "ssc-st-old" && vols[0].body!.region === "ord", "existing app's first redeploy creates the volume in its machine's region", { old, vols });
     check(!oldCalls.some((c) => ["createFlyApp", "destroyFlyApp", "destroyMachine"].includes(c.fn)) && (await appRow(oldId)).fly_app_id === "ssc-st-old", "existing app keeps its Fly app; its machine is left for flyctl to replace", oldCalls);
-    check((await flyctlConfig()).includes('primary_region = "iad"') && (await flyctlConfig()).includes(MOUNTS), "flyctl gets the mount and the volume's region", await flyctlConfig());
+    check((await flyctlConfig()).includes('primary_region = "ord"') && (await flyctlConfig()).includes(MOUNTS), "flyctl gets the mount and the volume's region", await flyctlConfig());
     check((await hasStorage(oldId)) === true, "existing app has storage after its redeploy");
     await post("/test/set-machines", { machines: [ONE, { ...ONE, id: "m2" }] });
     await deploy(server, { app_id: oldId });
     check((await calls("destroyMachine")).map((c) => c.body!.machineId).join() === "m2" && (await calls("createVolume")).length === 0, "a second machine is removed, not given a second volume", await calls());
+    check((await flyctlConfig()).includes('primary_region = "ord"') && (await calls("createVolume")).length === 0, "an app with its volume in ord stays in ord on its next deploy, without a second volume", { calls: await calls("createVolume"), config: await flyctlConfig() });
 
     await post("/test/set-machines", { machines: [] });
     const web = await deploy(site, { app_name: "st-site" });
     check(web.status === "success" && (await calls("createVolume")).length === 0 && (await hasStorage(web.appId)) === false, "static site deploys without a volume", web);
+    check((await flyctlConfig()).includes('primary_region = "iad"') && !(await flyctlConfig()).includes("[mounts]"), "a new static site starts in iad", await flyctlConfig());
 
     // Delete
     await post("/test/set-machines", { machines: [ONE] });
