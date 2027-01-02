@@ -5,7 +5,8 @@
  * Safety checks:
  *  - Refuses the home directory and filesystem root
  *  - Refuses directories without a recognised project marker file
- *  - Hard-ignores secrets, credentials, and heavyweight build artefacts
+ *  - Never uploads files that usually hold secrets, whatever .gitignore says
+ *  - Leaves out heavyweight build artefacts, unless .gitignore re-includes them
  *  - Caps total zip size at 50 MB
  *  - Prints top-level entries being uploaded to stderr
  */
@@ -21,10 +22,66 @@ import ignore, { Ignore } from "ignore";
 const MAX_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB
 
 /**
- * Entries that are ALWAYS excluded, regardless of .gitignore.
- * Uses the same pattern syntax as gitignore.
+ * Files and folders that usually hold secrets. Never uploaded: no .gitignore line brings them back.
+ * Same syntax as .gitignore, at any depth; upper and lower case are the same. Static sites have the
+ * same list in their .dockerignore (apps/api/src/services/dockerfileGen.ts); a test compares the two.
  */
-const HARD_IGNORE = [
+export const SECRET_FILES = [
+  // Environment
+  ".env",
+  ".env.*",
+  ".env-*",
+  ".env_*",
+  "*.env",
+  ".envrc",
+  // Private keys and key stores
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "*.ppk",
+  "*.p8",
+  "*.jks",
+  "*.keystore",
+  "*.kdbx",
+  "id_rsa*",
+  "id_dsa*",
+  "id_ecdsa*",
+  "id_ed25519*",
+  // Cloud credentials
+  ".aws",
+  ".azure",
+  ".gcloud",
+  ".kube",
+  "credentials",
+  "credentials.json",
+  "client_secret*.json",
+  "service-account*.json",
+  "service_account*.json",
+  "serviceAccount*.json",
+  "*-firebase-adminsdk-*.json",
+  "*.tfstate",
+  "*.tfstate.*",
+  "*.tfvars",
+  "*.tfvars.json",
+  // Logins and settings of other tools
+  ".ssh",
+  ".gnupg",
+  ".npmrc",
+  ".yarnrc",
+  ".netrc",
+  ".pgpass",
+  ".pypirc",
+  ".git-credentials",
+  ".htpasswd",
+  "**/.streamlit/secrets.toml",
+];
+
+/** Templates without values. ".env.*" leaves them out too, but no message names them. */
+const ENV_TEMPLATE = /^\.env\.(example|sample|template)$/i;
+
+/** Also left out, but a "!" line in the project's .gitignore can bring these back. */
+const DEFAULT_IGNORE = [
   // SCM
   ".git",
   ".hg",
@@ -46,24 +103,6 @@ const HARD_IGNORE = [
   "*.pyo",
   ".pytest_cache",
   ".mypy_cache",
-  // Environment & secrets
-  ".env",
-  ".env.*",
-  "*.pem",
-  "*.key",
-  "*.p12",
-  "*.pfx",
-  "id_rsa",
-  "id_rsa.*",
-  "id_ed25519",
-  "id_ed25519.*",
-  // Cloud credential files
-  ".aws",
-  ".ssh",
-  ".npmrc",
-  ".yarnrc",
-  "credentials",
-  "credentials.json",
   // Misc
   ".DS_Store",
   "Thumbs.db",
@@ -88,26 +127,37 @@ const PROJECT_MARKERS = [
   "docker-compose.yaml",
 ];
 
-/** Path segments that are unconditionally excluded (case-sensitive). */
-const FORBIDDEN_SEGMENTS = new Set([".ssh", ".aws", ".gnupg"]);
-
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function loadIgnoreRules(dir: string): Ignore {
-  const ig = ignore();
-  ig.add(HARD_IGNORE);
+const secretFiles = ignore().add(SECRET_FILES);
 
-  const gitignorePath = path.join(dir, ".gitignore");
-  if (fs.existsSync(gitignorePath)) {
-    const content = fs.readFileSync(gitignorePath, "utf8");
-    ig.add(content);
-  }
-  return ig;
+/** The ignore rules of one folder. `base` is its path in the project: "" or "sub/folder/". */
+interface FolderRules {
+  base: string;
+  ig: Ignore;
 }
 
-function hasForbiddenSegment(relPath: string): boolean {
-  const parts = relPath.split(/[\\/]/);
-  return parts.some((p) => FORBIDDEN_SEGMENTS.has(p));
+/** The default list and the project's own .gitignore, in one set so that its "!" lines work. */
+function rootRules(dir: string): FolderRules {
+  const ig = ignore().add(DEFAULT_IGNORE);
+  const gitignorePath = path.join(dir, ".gitignore");
+  if (fs.existsSync(gitignorePath)) ig.add(fs.readFileSync(gitignorePath, "utf8"));
+  return { base: "", ig };
+}
+
+/** True when the rules of any folder from the project root down leave this path out. */
+function isIgnored(rules: FolderRules[], relPath: string, isDir: boolean): boolean {
+  return rules.some(({ base, ig }) => {
+    const p = relPath.slice(base.length);
+    // "logs/" in a .gitignore only matches a path that ends in a slash.
+    return ig.ignores(p) || (isDir && ig.ignores(`${p}/`));
+  });
+}
+
+/** Paths for a message: 10 at most. A control character in a name could fake another line. */
+export function listLeftOut(paths: string[]): string[] {
+  const shown = paths.slice(0, 10).map((p) => p.replace(/[\p{Cc}\u2028\u2029]/gu, "?"));
+  return paths.length > shown.length ? [...shown, `and ${paths.length - shown.length} more`] : shown;
 }
 
 function hasProjectMarker(dir: string): boolean {
@@ -116,17 +166,18 @@ function hasProjectMarker(dir: string): boolean {
 
 /** The one direct subfolder that is a project, or null when there is none or more than one. */
 function onlyProjectSubfolder(dir: string): string | null {
-  const ig = loadIgnoreRules(dir);
+  const root = [rootRules(dir)];
   const found = fs
     .readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !ig.ignores(`${e.name}/`))
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !secretFiles.ignores(e.name) && !isIgnored(root, e.name, true))
     .filter((e) => hasProjectMarker(path.join(dir, e.name)));
   return found.length === 1 ? found[0].name : null;
 }
 
 // ─── Main export ──────────────────────────────────────────────────────────────
 
-export async function zipDirectory(dir: string): Promise<Buffer> {
+/** `onSecretsLeftOut` gets the files left out because they usually hold secrets, if there are any. */
+export async function zipDirectory(dir: string, onSecretsLeftOut?: (paths: string[]) => void): Promise<Buffer> {
   const resolvedDir = path.resolve(dir);
   const homeDir = os.homedir();
 
@@ -163,13 +214,13 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
     );
   }
 
-  const ig = loadIgnoreRules(resolvedDir);
+  const root = [rootRules(resolvedDir)];
 
   // Print top-level entries being included (to stderr, so it doesn't pollute stdout)
-  const topLevel = fs.readdirSync(resolvedDir);
-  const includedTopLevel = topLevel.filter(
-    (name) => !ig.ignores(name) && !hasForbiddenSegment(name),
-  );
+  const topLevel = fs.readdirSync(resolvedDir, { withFileTypes: true });
+  const includedTopLevel = topLevel
+    .filter((e) => !secretFiles.ignores(e.name) && !isIgnored(root, e.name, e.isDirectory()))
+    .map((e) => e.name);
   process.stderr.write(`[ssc] Uploading from: ${resolvedDir}\n`);
   process.stderr.write(`[ssc] Top-level entries: ${includedTopLevel.join(", ")}\n`);
 
@@ -201,26 +252,38 @@ export async function zipDirectory(dir: string): Promise<Buffer> {
     });
     zipfile.outputStream.on("error", reject);
 
-    // Walk directory and add files not matched by ignore rules
-    function addDir(absDir: string, relBase: string): void {
-      const entries = fs.readdirSync(absDir, { withFileTypes: true });
-      for (const entry of entries) {
-        const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+    const leftOut: string[] = [];
 
-        if (ig.ignores(relPath)) continue;
-        if (hasForbiddenSegment(relPath)) continue;
+    // Walk directory and add files not matched by ignore rules
+    function addDir(absDir: string, base: string, rules: FolderRules[]): void {
+      const entries = fs.readdirSync(absDir, { withFileTypes: true });
+      // The .gitignore of a subfolder counts for that folder only, on top of the ones above it.
+      if (base && entries.some((e) => e.name === ".gitignore" && e.isFile())) {
+        const ig = ignore().add(fs.readFileSync(path.join(absDir, ".gitignore"), "utf8"));
+        rules = [...rules, { base, ig }];
+      }
+      for (const entry of entries) {
+        const relPath = base + entry.name;
+        const isDir = entry.isDirectory();
+
+        if (secretFiles.ignores(relPath)) {
+          if (!ENV_TEMPLATE.test(entry.name)) leftOut.push(isDir ? `${relPath}/` : relPath);
+          continue;
+        }
+        if (isIgnored(rules, relPath, isDir)) continue;
         if (entry.isSymbolicLink()) continue;
 
         const absPath = path.join(absDir, entry.name);
-        if (entry.isDirectory()) {
-          addDir(absPath, relPath);
+        if (isDir) {
+          addDir(absPath, `${relPath}/`, rules);
         } else if (entry.isFile()) {
           zipfile.addFile(absPath, relPath);
         }
       }
     }
 
-    addDir(resolvedDir, "");
+    addDir(resolvedDir, "", root);
+    if (leftOut.length > 0) onSecretsLeftOut?.(leftOut.sort());
     zipfile.end();
   });
 }

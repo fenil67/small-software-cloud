@@ -1,10 +1,18 @@
-import { SscClient, PlatformUpdatingError, NameTakenError } from "@ssc/client";
+import { SscClient, PlatformUpdatingError, NameTakenError, listLeftOut } from "@ssc/client";
 import type { DeployEvent } from "@ssc/client";
 
 interface DeployFlags {
   github?: string;
   app?: string;
   name?: string;
+}
+
+function leftOutMessage(paths: string[]): string {
+  return [
+    "Not uploaded, because these files usually hold secrets:",
+    ...listLeftOut(paths).map((p) => `  ${p}`),
+    "Set the values your app needs as environment variables instead: npx @utir/ssc env set <app-id> NAME",
+  ].join("\n");
 }
 
 export async function deploy(
@@ -21,9 +29,14 @@ export async function deploy(
   }
 
   const client = new SscClient();
+  let leftOutShown = false;
   const opts = {
     ...(flags.app ? { appId: flags.app } : {}),
     ...(flags.name ? { appName: flags.name } : {}),
+    onSecretsLeftOut: (paths: string[]) => {
+      if (!leftOutShown) console.error(leftOutMessage(paths)); // once, also when the upload is retried
+      leftOutShown = true;
+    },
   };
 
   /** Submit the deploy intake request, retrying once if platform is updating. */
