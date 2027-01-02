@@ -108,6 +108,8 @@ git status                                  # only files for this task
 - The proxy fails closed. It checks open connections again every 10 s (answers are cached 60 s) and closes those of
   removed people; signing out closes that session's. Apps without the proxy signature get suspended by the watchdog. Egress policy is set before the first Machine: DNS, 80, 443, plus the database ports 5432, 6543, 3306, 27017, 6379 for apps created since 2026-11-12 (own network per workspace).
 - Never print, log, commit or paste secrets (keys, tokens, webhook URLs, DATABASE_URL). Do not read `.env` files. Logs carry error codes, not emails or names.
+- Secret files are never uploaded, whatever `.gitignore` says (`SECRET_FILES` in `packages/client/src/zip.ts`), nor served by
+  static sites (same list in `dockerfileGen.ts`).
 - Do not invent URLs, domains or package names. Shipped URLs are limited to api.utir.dev and app.utir.dev (tests enforce this).
 - App URLs: `apps.subdomain` stores the full URL; always go through `apps/api/src/lib/appUrl.ts` (API) or `apps/web/lib/app-url.ts` (web). Never prefix `https://` yourself.
 - Destructive decisions based on Clerk: only Clerk's explicit 404 `resource_not_found` means "deleted". Any other status, timeout or network error is an error; never delete on it.
@@ -221,13 +223,12 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2027-01-01. Tests: API 2523, web 663, proxy 99, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
+- Last updated: 2027-01-01. Tests: API 2535, web 663, proxy 99, CLI 7, client 18, analytics 14, site 23. CLI and MCP 0.3.7.
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
-  7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
-  utir.dev site.
-- Latest branch: `fix/close-removed-connections` (2027-01-01): a removal or sign-out closes open WebSockets and streams.
+  7-day soft delete, admin, kill switch, watchdog, Sentry, MCP with 11 tools, utir.dev site.
+- Latest branch: `fix/secret-files` (2027-01-01): secret files are never uploaded; CLI and MCP name them.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token

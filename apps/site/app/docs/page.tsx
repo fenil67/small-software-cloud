@@ -204,9 +204,12 @@ ssc destroy <app-id>         # delete an app (data is kept for 7 days)`}</code><
             </table>
           </div>
           <p>
-            Files never uploaded: <code>.env</code>, <code>.env.*</code>,{" "}
-            <code>*.key</code>, <code>*.pem</code>, <code>node_modules/</code>,{" "}
-            <code>.git/</code>.
+            The CLI and the MCP server never upload files that usually hold
+            secrets, whatever <code>.gitignore</code> says: for example{" "}
+            <code>.env</code>, <code>*.key</code>, <code>*.pem</code>,{" "}
+            <code>id_rsa</code> and <code>service-account.json</code>. They tell
+            you which files they left out. <code>node_modules/</code> and{" "}
+            <code>.git/</code> are not uploaded either.
           </p>
 
           <h3>Setting environment variables</h3>

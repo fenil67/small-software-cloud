@@ -387,13 +387,25 @@ EXPOSE ${APP_PORT}
 `;
 }
 
-// .dockerignore contents — static excludes dotfiles and generated deploy files;
+// Files that usually hold secrets, never served by a static site. The same list as SECRET_FILES in
+// packages/client/src/zip.ts, without the names that start with a dot: "**/.*" covers those.
+const SECRET_FILES = [
+  "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "*.p8", "*.jks", "*.keystore", "*.kdbx",
+  "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.json", "client_secret*.json",
+  "service-account*.json", "service_account*.json", "serviceAccount*.json", "*-firebase-adminsdk-*.json",
+  "*.tfstate", "*.tfstate.*", "*.tfvars", "*.tfvars.json",
+];
+// Docker matches from the project root and minds the case, so "*.pem" becomes "**/*.[pP][eE][mM]".
+const atAnyDepthInAnyCase = (pattern: string) =>
+  `**/${pattern.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`)}`;
+
+// .dockerignore contents — static excludes dotfiles, secrets and generated deploy files;
 // node/python exclude only .git.
 // Dockerfile and fly.toml are excluded from static images so they are not
 // reachable from the document root (Docker still builds with them present —
 // .dockerignore only controls what is SENT INTO the build context, not what
 // is already in the directory when docker build runs).
-const STATIC_DOCKERIGNORE = `.git\n.*\n**/.*\n*.pem\n*.key\nid_rsa*\nDockerfile\nfly.toml\n`;
+const STATIC_DOCKERIGNORE = `.git\n.*\n**/.*\n${SECRET_FILES.map(atAnyDepthInAnyCase).join("\n")}\nDockerfile\nfly.toml\n`;
 const NODE_PYTHON_DOCKERIGNORE = `.git\nnode_modules\n.next\ndist\n.env*\n`;
 // static-build: exclude .git and node_modules (the build stage installs fresh).
 const STATIC_BUILD_DOCKERIGNORE = `.git\nnode_modules\n`;

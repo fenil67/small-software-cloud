@@ -15,7 +15,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { SscClient, PlatformUpdatingError, NameTakenError } from "@ssc/client";
 import type { DeployEvent, RuntimeLogEntry } from "@ssc/client";
-import { registerAppTools, defang, splitAdvice, untrustedBlock } from "./tools";
+import { registerAppTools, defang, leftOutLines, splitAdvice, untrustedBlock } from "./tools";
 
 // ─── Per-process deploy rate limit ────────────────────────────────────────────
 // Guards against an agent loop that calls deploy_app in a tight retry loop and
@@ -54,7 +54,7 @@ export function checkRateLimit(): { allowed: boolean; message?: string } {
 
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "ssc", version: "0.3.6" },
+    { name: "ssc", version: "0.3.7" },
     {
       instructions:
         "Use these tools for everything on Utir. If something is not covered by a tool, tell the user to use " +
@@ -91,7 +91,10 @@ REFUSED INPUTS (returns an error without uploading anything):
   • The user's home directory or filesystem root — too dangerous to zip.
   • Any directory with no project marker (package.json, requirements.txt, Dockerfile, index.html, etc.).
 
-FILES NEVER UPLOADED: .env, .env.*, *.key, *.pem, node_modules/, .git/ — always excluded from the zip.
+FILES NEVER UPLOADED: files that usually hold secrets, such as .env, .env.*, *.env, *.key, *.pem, id_rsa*, .npmrc, credentials and service-account*.json.
+  They are left out in every folder, whatever .gitignore says, and the result names them, except .env.example, .env.sample and .env.template.
+  If the app needs their values, the user sets them as environment variables (env_list has the steps).
+  Also left out: node_modules/, .git/, build output, and everything a .gitignore ignores.
 
 DETECT FAILURES (failure_stage="detect"):
   If the deploy fails at stage=detect it means Utir could not determine the app type.
@@ -163,9 +166,11 @@ DETECT FAILURES (failure_stage="detect"):
       }
 
       const client = new SscClient();
+      let leftOut: string[] = [];
       const opts = {
         ...(app_id ? { appId: app_id } : {}),
         ...(app_name ? { appName: app_name } : {}),
+        onSecretsLeftOut: (paths: string[]) => { leftOut = paths; },
       };
 
       let deploymentId: string;
@@ -182,7 +187,12 @@ DETECT FAILURES (failure_stage="detect"):
       } catch (err) {
         if (err instanceof PlatformUpdatingError) {
           return {
-            content: [{ type: "text" as const, text: "Utir is updating, try again in a minute." }],
+            content: [
+              {
+                type: "text" as const,
+                text: ["Utir is updating, try again in a minute.", ...leftOutLines(leftOut, app_id)].join("\n"),
+              },
+            ],
             isError: true,
           };
         }
@@ -194,6 +204,7 @@ DETECT FAILURES (failure_stage="detect"):
                 text: [
                   err.message,
                   `To redeploy, call deploy_app again with app_id="${err.existingAppId}".`,
+                  ...leftOutLines(leftOut, err.existingAppId),
                 ].join("\n"),
               },
             ],
@@ -204,7 +215,10 @@ DETECT FAILURES (failure_stage="detect"):
           content: [
             {
               type: "text" as const,
-              text: `Deploy submission failed: ${err instanceof Error ? err.message : String(err)}`,
+              text: [
+                `Deploy submission failed: ${err instanceof Error ? err.message : String(err)}`,
+                ...leftOutLines(leftOut, app_id),
+              ].join("\n"),
             },
           ],
           isError: true,
@@ -271,6 +285,7 @@ DETECT FAILURES (failure_stage="detect"):
         if (startupLogs && startupLogs.length > 0) {
           lines.push("", ...untrustedBlock("APP STARTUP OUTPUT", startupLogs));
         }
+        lines.push(...leftOutLines(leftOut, appId));
         return {
           content: [{ type: "text" as const, text: lines.join("\n") }],
           isError: true,
@@ -284,6 +299,7 @@ DETECT FAILURES (failure_stage="detect"):
         `status: ${finalStatus}`,
       ];
       if (appUrl) lines.push(`url: ${appUrl}`);
+      lines.push(...leftOutLines(leftOut, appId));
       return {
         content: [{ type: "text" as const, text: lines.join("\n") }],
         isError: false,

@@ -158,7 +158,7 @@ export class SscClient {
     dirPath: string,
     opts: DeployOptions = {},
   ): Promise<IntakeResponse> {
-    const zipBuffer = await zipDirectory(dirPath);
+    const zipBuffer = await zipDirectory(dirPath, opts.onSecretsLeftOut);
 
     const derivedName =
       opts.appName ??

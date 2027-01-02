@@ -71,6 +71,8 @@ export interface DeployOptions {
   appId?: string;
   /** Human-readable name for a new app (only used when appId is not set). */
   appName?: string;
+  /** Gets the files of a local folder that were left out because they usually hold secrets, if any. Called before the upload. */
+  onSecretsLeftOut?: (paths: string[]) => void;
 }
 
 // ─── App access types ─────────────────────────────────────────────────────────

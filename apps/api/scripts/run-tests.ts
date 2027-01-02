@@ -4043,9 +4043,9 @@ async function main(): Promise<void> {
         di.includes(".git") ? ok("W2a: static .dockerignore contains .git") : fail("W2a: .dockerignore missing .git", di);
         di.includes(".*") ? ok("W2a: static .dockerignore contains .*") : fail("W2a: .dockerignore missing .*", di);
         di.includes("**/.*") ? ok("W2a: static .dockerignore contains **/.*") : fail("W2a: .dockerignore missing **/.*", di);
-        di.includes("*.pem") ? ok("W2a: static .dockerignore contains *.pem") : fail("W2a: .dockerignore missing *.pem", di);
-        di.includes("*.key") ? ok("W2a: static .dockerignore contains *.key") : fail("W2a: .dockerignore missing *.key", di);
-        di.includes("id_rsa*") ? ok("W2a: static .dockerignore contains id_rsa*") : fail("W2a: .dockerignore missing id_rsa*", di);
+        di.includes("\n**/*.[pP][eE][mM]\n") ? ok("W2a: static .dockerignore contains *.pem, at any depth and in any case") : fail("W2a: .dockerignore missing *.pem", di);
+        di.includes("\n**/*.[kK][eE][yY]\n") ? ok("W2a: static .dockerignore contains *.key, at any depth and in any case") : fail("W2a: .dockerignore missing *.key", di);
+        di.includes("\n**/[iI][dD]_[rR][sS][aA]*\n") ? ok("W2a: static .dockerignore contains id_rsa*, at any depth and in any case") : fail("W2a: .dockerignore missing id_rsa*", di);
         di.includes("Dockerfile") ? ok("W2a: static .dockerignore contains Dockerfile") : fail("W2a: .dockerignore missing Dockerfile", di);
         di.includes("fly.toml") ? ok("W2a: static .dockerignore contains fly.toml") : fail("W2a: .dockerignore missing fly.toml", di);
 
@@ -4069,6 +4069,38 @@ async function main(): Promise<void> {
       } finally { await cleanup(d); }
     }
 
+    // W2e: a real Docker build. Every file that the CLI and the MCP never upload stays out of a static
+    // site too (it may come from GitHub): at any depth, in any case. Normal files stay in.
+    {
+      const d = await mkTmp();
+      const out = await mkTmp();
+      try {
+        const { SECRET_FILES } = require("../../../packages/client/dist/zip.js") as { SECRET_FILES: string[] };
+        const names = SECRET_FILES.map((p) => p.replace("**/", "").replace(/\*/g, "x"));
+        const secret = [...names, ...names.map((n) => `assets/deep/${n}`), ...names.map((n) => `upper/${n.toUpperCase()}`)];
+        const normal = ["index.html", "assets/env.js", "assets/keys.js", "assets/monkey.txt", "assets/tokens.json"];
+        for (const f of [...secret, ...normal]) {
+          await fsTmp.mkdir(pathTmp.dirname(pathTmp.join(d, f)), { recursive: true });
+          await fsTmp.writeFile(pathTmp.join(d, f), "FAKE");
+        }
+        await generateDeployFiles(d, "ssc-w2-build", { kind: "static" });
+        await fsTmp.writeFile(pathTmp.join(out, "Dockerfile"), "FROM scratch\nCOPY . /\n");
+        const build = require("child_process").spawnSync(
+          "docker", ["build", "-f", pathTmp.join(out, "Dockerfile"), "--output", `type=local,dest=${out}/image`, d],
+          { encoding: "utf8", timeout: 60_000 },
+        );
+        const inImage: string[] = build.status === 0 ? await fsTmp.readdir(pathTmp.join(out, "image"), { recursive: true }) : [];
+        const missing = normal.filter((f) => !inImage.includes(f));
+        missing.length === 0
+          ? ok("W2e: a real build of a static site has the normal files")
+          : fail("W2e: normal files missing from the image", `${missing.join(", ")} ${build.error ?? build.stderr}`.slice(0, 500));
+        const leaked = secret.filter((f) => inImage.includes(f));
+        build.status === 0 && leaked.length === 0
+          ? ok(`W2e: …and none of ${secret.length} secret files, at the root, in a subfolder or in upper case`)
+          : fail("W2e: secret files would be served to guests", leaked.join(", ") || "the build failed");
+      } finally { await cleanup(d); await cleanup(out); }
+    }
+
     // ── W3: Node/Python .dockerignore — .git only, no dotfile glob ───────────
 
     // W3a: Node .dockerignore
@@ -4083,7 +4115,7 @@ async function main(): Promise<void> {
         let di = "";
         try { di = await fsTmp.readFile(pathTmp.join(d, ".dockerignore"), "utf8"); } catch {}
         di.includes(".git") ? ok("W3a: node .dockerignore contains .git") : fail("W3a: node .dockerignore missing .git", di);
-        !di.includes("*.pem") ? ok("W3a: node .dockerignore does not contain *.pem") : fail("W3a: node .dockerignore should not contain *.pem", di);
+        di === ".git\nnode_modules\n.next\ndist\n.env*\n" ? ok("W3a: node .dockerignore has no key file patterns") : fail("W3a: node .dockerignore changed", di);
       } finally { await cleanup(d); }
     }
 
@@ -4098,7 +4130,7 @@ async function main(): Promise<void> {
         let di = "";
         try { di = await fsTmp.readFile(pathTmp.join(d, ".dockerignore"), "utf8"); } catch {}
         di.includes(".git") ? ok("W3b: python .dockerignore contains .git") : fail("W3b: python .dockerignore missing .git", di);
-        !di.includes("*.pem") ? ok("W3b: python .dockerignore does not contain *.pem") : fail("W3b: python .dockerignore should not contain *.pem", di);
+        di === ".git\nnode_modules\n.next\ndist\n.env*\n" ? ok("W3b: python .dockerignore has no key file patterns") : fail("W3b: python .dockerignore changed", di);
       } finally { await cleanup(d); }
     }
 
@@ -12612,8 +12644,8 @@ async function main(): Promise<void> {
         ? ok("AK2a: CLI pack name is @utir/ssc")
         : fail("AK2a: CLI pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.6"
-        ? ok("AK2b: CLI pack version is 0.3.6")
+      pack.version === "0.3.7"
+        ? ok("AK2b: CLI pack version is 0.3.7")
         : fail("AK2b: CLI pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
@@ -12707,8 +12739,8 @@ async function main(): Promise<void> {
         ? ok("AK4a: MCP pack name is @utir/ssc-mcp")
         : fail("AK4a: MCP pack name wrong", `got ${String(pack.name)}`);
 
-      pack.version === "0.3.6"
-        ? ok("AK4b: MCP pack version is 0.3.6")
+      pack.version === "0.3.7"
+        ? ok("AK4b: MCP pack version is 0.3.7")
         : fail("AK4b: MCP pack version wrong", `got ${String(pack.version)}`);
 
       // Exact file set: {package.json, README.md, dist/index.js} — no more, no less
