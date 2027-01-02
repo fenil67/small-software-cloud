@@ -63,6 +63,10 @@ export class FakeApiServer {
   public accessCallCount = 0;
   public receivedEmailRequestBody: { email?: string; client_ip?: string } | null = null;
   public receivedEmailVerifyBody: { email?: string; code?: string } | null = null;
+  /** Answers for one person (user id or email), instead of accessState / emailAccess. */
+  public answers = new Map<string, (res: http.ServerResponse) => void>();
+  /** How often access was asked for each person. */
+  public asked = new Map<string, number>();
 
   private server: http.Server;
   public port = 0;
@@ -99,9 +103,18 @@ export class FakeApiServer {
         if (parsed.code) this.usedCodes.add(parsed.code);
         this.receivedExchangeState = parsed.state ?? null;
 
+        // A code "as:<user id>:<anything>" signs in that user
+        const [as, id] = (parsed.code ?? '').split(':');
         res.writeHead(this.exchange.status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(this.exchange.body));
+        res.end(JSON.stringify(as === 'as' ? { user_id: id, email: `${id}@example.com` } : this.exchange.body));
         return;
+      }
+
+      const person = url.searchParams.get('user_id') ?? url.searchParams.get('email');
+      if (person) {
+        this.asked.set(person, (this.asked.get(person) ?? 0) + 1);
+        const answer = this.answers.get(person);
+        if (answer) { answer(res); return; }
       }
 
       if (req.method === 'GET' && url.pathname === '/v1/proxy/access') {
@@ -176,14 +189,21 @@ export class FakeApiServer {
     this.accessCallCount = 0;
     this.receivedEmailRequestBody = null;
     this.receivedEmailVerifyBody = null;
+    this.answers.clear();
+    this.asked.clear();
   }
 }
 
 // ── Fake app server ───────────────────────────────────────────────────────────
 
+/** What GET /big sends. */
+export const BIG = Buffer.alloc(32 * 1024 * 1024, '0123456789');
+
 export class FakeAppServer {
   private server: http.Server;
   public port = 0;
+  /** Paths of the WebSockets and streams that are open on the app's side. */
+  public open = new Set<string>();
   // Headers received on the most recent request (for assertion)
   public lastHeaders: http.IncomingHttpHeaders = {};
 
@@ -195,6 +215,10 @@ export class FakeAppServer {
     // WebSocket upgrade: echo each frame back
     this.server.on('upgrade', (req, socket) => {
       this.lastHeaders = req.headers;
+      const path = req.url ?? '';
+      this.open.add(path);
+      socket.on('end', () => socket.end());
+      socket.on('close', () => this.open.delete(path));
       // Send 101 Switching Protocols
       socket.write(
         `HTTP/1.1 101 Switching Protocols\r\n` +
@@ -236,6 +260,24 @@ export class FakeAppServer {
         setTimeout(send, 50);
       };
       send();
+      return;
+    }
+
+    // /events…: an event every 50 ms; /silent…: no answer. Both until the connection closes.
+    if (/^\/(events|silent)/.test(url.pathname)) {
+      this.open.add(url.pathname);
+      let timer: NodeJS.Timeout | undefined;
+      if (url.pathname.startsWith('/events')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        timer = setInterval(() => res.write('data: tick\n\n'), 50);
+      }
+      res.on('close', () => { clearInterval(timer); this.open.delete(url.pathname); });
+      return;
+    }
+
+    if (url.pathname === '/big') {
+      res.writeHead(200, { 'Content-Length': String(BIG.length) });
+      res.end(BIG);
       return;
     }
 
@@ -357,10 +399,14 @@ export interface ProxyEnv {
   SESSION_TTL_SECONDS?: string;
   ACCESS_CACHE_SECONDS?: string;
   SSC_APP_NAME?: string;
+  NODE_OPTIONS?: string;
 }
 
 export interface ProxyProcess {
   port: number;
+  /** Everything the proxy wrote to stdout and stderr. */
+  log(): string;
+  kill(signal: NodeJS.Signals): void;
   stop(): Promise<void>;
 }
 
@@ -373,10 +419,13 @@ export async function startProxy(env: ProxyEnv): Promise<ProxyProcess> {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  let out = '';
   proc.stdout?.on('data', (d: Buffer) => {
+    out += d.toString();
     if (process.env.PROXY_LOG) process.stdout.write(d);
   });
   proc.stderr?.on('data', (d: Buffer) => {
+    out += d.toString();
     if (process.env.PROXY_LOG) process.stderr.write(d);
   });
 
@@ -386,6 +435,8 @@ export async function startProxy(env: ProxyEnv): Promise<ProxyProcess> {
 
   return {
     port,
+    log: () => out,
+    kill: (signal) => { proc.kill(signal); },
     stop(): Promise<void> {
       return new Promise((resolve) => {
         proc.once('exit', () => resolve());

@@ -105,7 +105,8 @@ git status                                  # only files for this task
 - Every security guard gets a test that fails when the guard is removed. Prove it with a mutation using the `.bak` method: copy the file to `.bak`, apply the mutation, run the suite once and SHOW the failing output, restore from `.bak`, delete the `.bak`. A mutation that leaves the suite green means a missing test.
 - Org isolation: another org's resource returns 404, never 403 or data. Destructive and sharing actions need `org:admin` (Clerk session) or the `manage` key scope.
 - Platform admin = Clerk ids in `PLATFORM_ADMIN_CLERK_IDS`; Clerk sessions only, API keys are never admin; admin routes return 404 to everyone else.
-- The proxy fails closed. Apps without the proxy signature get suspended by the watchdog. Egress policy is set before the first Machine: DNS, 80, 443, plus the database ports 5432, 6543, 3306, 27017, 6379 for apps created since 2026-11-12 (own network per workspace).
+- The proxy fails closed. It checks open connections again every 10 s (answers are cached 60 s) and closes those of
+  removed people; signing out closes that session's. Apps without the proxy signature get suspended by the watchdog. Egress policy is set before the first Machine: DNS, 80, 443, plus the database ports 5432, 6543, 3306, 27017, 6379 for apps created since 2026-11-12 (own network per workspace).
 - Never print, log, commit or paste secrets (keys, tokens, webhook URLs, DATABASE_URL). Do not read `.env` files. Logs carry error codes, not emails or names.
 - Do not invent URLs, domains or package names. Shipped URLs are limited to api.utir.dev and app.utir.dev (tests enforce this).
 - App URLs: `apps.subdomain` stores the full URL; always go through `apps/api/src/lib/appUrl.ts` (API) or `apps/web/lib/app-url.ts` (web). Never prefix `https://` yourself.
@@ -220,13 +221,13 @@ git status                                  # only files for this task
 
 ## Current state (update at the end of every task)
 
-- Last updated: 2027-01-01. Tests: API 2523, web 663, proxy 82, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
+- Last updated: 2027-01-01. Tests: API 2523, web 663, proxy 99, CLI 4, client 5, analytics 14, site 23. CLI and MCP 0.3.6.
 - Live: auth (Google, GitHub, email code), workspaces with members, roles and Utir-only invitations, apps (Node, Python,
   static, Vite/CRA builds, Dockerfile, `utir.json`), sharing by email with a code sign-in at the proxy, API keys with
   scopes, account settings, environment variables with "apply now", build and runtime logs, 1 GB storage at `/data`,
   7-day soft delete, admin (overview, activity, users, workspaces, apps), kill switch, watchdog, Sentry, MCP with 11 tools,
   utir.dev site.
-- Latest branch: `fix/region-iad` (2027-01-01): new apps start in iad, because Fly closes ord.
+- Latest branch: `fix/close-removed-connections` (2027-01-01): a removal or sign-out closes open WebSockets and streams.
 - Next (see Notion Work Board): weeks 5-6 security (internal red team) -> closed beta. Check that the current proxy image
   includes the newest `apps/proxy/src` before shipping.
 - Open: book the external pen test; Fly org token
