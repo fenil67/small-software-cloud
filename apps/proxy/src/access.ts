@@ -9,6 +9,8 @@ interface CacheEntry {
 export interface AccessResult {
   allowed: boolean;
   deleteSession: boolean;
+  /** Not allowed only because the API could not be reached for too long. */
+  unreachable?: boolean;
 }
 
 function apiGet(
@@ -30,6 +32,7 @@ function apiGet(
         let body = '';
         res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
         res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        res.on('error', reject); // cut off in the middle: without this the check never ends
       },
     );
     req.on('error', reject);
@@ -103,7 +106,7 @@ export class AccessCache {
     ) {
       return { allowed: true, deleteSession: false };
     }
-    return { allowed: false, deleteSession: true };
+    return { allowed: false, deleteSession: true, unreachable: true };
   }
 
   async checkByEmail(email: string): Promise<AccessResult> {

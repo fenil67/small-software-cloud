@@ -619,7 +619,10 @@ async function handleCallback(
 function handleLogout(req: http.IncomingMessage, res: http.ServerResponse): void {
   const cookies = parseCookies(req.headers.cookie);
   const sid = cookies.get('__ssc_session');
-  if (sid) sessions.delete(sid);
+  if (sid) {
+    sessions.delete(sid);
+    closeConnections('signed out', (c) => c.sid === sid);
+  }
   send302(res, '/', { 'Set-Cookie': EXPIRED_COOKIE });
 }
 
@@ -1016,6 +1019,56 @@ async function handleResendPost(
   }
 }
 
+// ── Open connections ──────────────────────────────────────────────────────────
+// Access is checked when a request or WebSocket starts. This list holds what is
+// still open after that, so it can be closed after a removal or a sign-out.
+
+interface OpenConnection {
+  sid: string;
+  userId: string | null;
+  email: string;
+  /** The browser's side. When it closes, the app's side is closed too. */
+  socket: net.Socket;
+}
+
+const openConnections = new Set<OpenConnection>();
+
+/** A Utir user's id, or the email of a guest who signed in with a code. */
+function personOf(c: OpenConnection): string {
+  return c.userId ?? c.email;
+}
+
+function closeConnections(reason: string, match: (c: OpenConnection) => boolean): void {
+  let count = 0;
+  for (const c of openConnections) {
+    if (!match(c)) continue;
+    openConnections.delete(c);
+    c.socket.destroy();
+    count++;
+  }
+  // Never log whose connections they were
+  if (count > 0) proxyLog(`[proxy] closed ${count} connection(s): ${reason}`);
+}
+
+let recheckRunning = false;
+
+/** Checks each connected person once and closes the connections of those without access. */
+async function recheckAccess(): Promise<void> {
+  if (recheckRunning || openConnections.size === 0) return;
+  recheckRunning = true;
+  const people = new Map([...openConnections].map((c) => [personOf(c), c.userId]));
+  // allSettled: one person's failed check must not stop the others
+  await Promise.allSettled([...people].map(async ([person, userId]) => {
+    const result = userId !== null ? await access.check(userId) : await access.checkByEmail(person);
+    if (result.allowed) return;
+    closeConnections(result.unreachable ? 'API unreachable' : 'access removed', (c) => personOf(c) === person);
+  }));
+  recheckRunning = false;
+}
+
+// unref: the timer must not keep the process alive
+setInterval(recheckAccess, Math.min(10, config.ACCESS_CACHE_SECONDS) * 1000).unref();
+
 // ── Forwarding ────────────────────────────────────────────────────────────────
 
 function buildForwardHeaders(
@@ -1109,9 +1162,13 @@ function filterResponseHeaders(
 function forwardRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  sid: string,
   userId: string | null,
   email: string,
 ): void {
+  const { socket } = req;
+  if (socket.destroyed) return; // the browser left while access was being checked
+
   const rawUrl = req.url ?? '/';
   const fwdHeaders = buildForwardHeaders(req, userId, email);
 
@@ -1144,6 +1201,15 @@ function forwardRequest(
     if (!req.complete) appReq.destroy();
   });
 
+  // Listed until the response is finished. If the browser leaves before that,
+  // end the request to the app too. Not res.on('close'): that never fires for a
+  // response that is still waiting for an earlier one on the same connection.
+  const connection: OpenConnection = { sid, userId, email, socket };
+  const browserLeft = (): void => { openConnections.delete(connection); appReq.destroy(); };
+  openConnections.add(connection);
+  socket.on('close', browserLeft);
+  res.on('finish', () => { openConnections.delete(connection); socket.off('close', browserLeft); });
+
   req.pipe(appReq);
 }
 
@@ -1153,9 +1219,16 @@ function tunnelWebSocket(
   req: http.IncomingMessage,
   socket: net.Socket,
   head: Buffer,
+  sid: string,
   userId: string | null,
   email: string,
 ): void {
+  // The browser left while access was being checked
+  if (socket.destroyed || socket.readableEnded) {
+    socket.destroy();
+    return;
+  }
+
   const fwdHeaders = buildForwardHeaders(req, userId, email);
   // For WebSocket, we must keep Connection and Upgrade in the forwarded request
   fwdHeaders['connection'] = 'Upgrade';
@@ -1229,9 +1302,16 @@ function tunnelWebSocket(
     }
   });
 
+  const connection: OpenConnection = { sid, userId, email, socket };
+  openConnections.add(connection);
+
   appSocket.on('close', () => { if (!socket.destroyed) socket.destroy(); });
   socket.on('error', () => { if (!appSocket.destroyed) appSocket.destroy(); });
-  socket.on('close', () => { if (!appSocket.destroyed) appSocket.destroy(); });
+  socket.on('end', () => appSocket.destroySoon()); // the browser left without closing the WebSocket
+  socket.on('close', () => {
+    openConnections.delete(connection);
+    if (!appSocket.destroyed) appSocket.destroy();
+  });
 }
 
 // ── Main request handler ──────────────────────────────────────────────────────
@@ -1306,7 +1386,7 @@ async function handleRequest(
     const sid = cookies.get('__ssc_session');
     const session = sid ? sessions.get(sid) : undefined;
 
-    if (!session) {
+    if (!sid || !session) {
       handleUnauth(req, res);
       accessLog(method, rawUrl, res.statusCode, start);
       return;
@@ -1316,7 +1396,8 @@ async function handleRequest(
     const accessResult = session.userId !== null
       ? await access.check(session.userId)
       : await access.checkByEmail(session.email);
-    if (!accessResult.allowed) {
+    // No session any more: signed out while access was being checked
+    if (!accessResult.allowed || !sessions.get(sid)) {
       if (accessResult.deleteSession && sid) {
         sessions.delete(sid);
       }
@@ -1328,7 +1409,7 @@ async function handleRequest(
     }
 
     // ── Forward ──────────────────────────────────────────────────────────────
-    forwardRequest(req, res, session.userId, session.email);
+    forwardRequest(req, res, sid, session.userId, session.email);
     // Status is logged after the response finishes (pipe ends)
     res.on('finish', () => accessLog(method, rawUrl, res.statusCode, start));
   } catch (err) {
@@ -1349,13 +1430,15 @@ async function handleUpgrade(
 ): Promise<void> {
   const start = Date.now();
   const rawUrl = req.url ?? '/';
+  // Without a listener, a reset while access is being checked would crash the proxy
+  socket.on('error', () => { /* the socket closes itself */ });
 
   try {
     const cookies = parseCookies(req.headers.cookie);
     const sid = cookies.get('__ssc_session');
     const session = sid ? sessions.get(sid) : undefined;
 
-    if (!session) {
+    if (!sid || !session) {
       socket.write(
         'HTTP/1.1 401 Unauthorized\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
       );
@@ -1367,7 +1450,8 @@ async function handleUpgrade(
     const upgradeAccess = session.userId !== null
       ? await access.check(session.userId)
       : await access.checkByEmail(session.email);
-    if (!upgradeAccess.allowed) {
+    // No session any more: signed out while access was being checked
+    if (!upgradeAccess.allowed || !sessions.get(sid)) {
       if (upgradeAccess.deleteSession && sid) sessions.delete(sid);
       socket.write(
         'HTTP/1.1 401 Unauthorized\r\nX-SSC-Proxy: 1\r\nContent-Length: 0\r\n\r\n',
@@ -1377,7 +1461,7 @@ async function handleUpgrade(
       return;
     }
 
-    tunnelWebSocket(req, socket, head, session.userId, session.email);
+    tunnelWebSocket(req, socket, head, sid, session.userId, session.email);
     accessLog('UPGRADE', rawUrl, 101, start);
   } catch (err) {
     logError(`[proxy] upgrade error: ${String(err)}`);

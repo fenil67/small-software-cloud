@@ -1,10 +1,12 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  BIG,
   FakeApiServer,
   FakeAppServer,
   startProxy,
@@ -2043,5 +2045,307 @@ describe('security headers', () => {
       });
       sock.on('error', (err) => { clearTimeout(timer); reject(err); });
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 18. Open connections: closed after a removal or a sign-out
+// ─────────────────────────────────────────────────────────────────────────────
+// These tests mostly wait for access checks, so they run at the same time. Each
+// one uses its own people and paths.
+
+describe('open connections', { concurrency: 20 }, () => {
+  const api = new FakeApiServer();
+  const app = new FakeAppServer();
+  let main: ProxyProcess;
+  let shortSession: ProxyProcess; // sessions end after 2 seconds
+  let clock: ProxyProcess; // SIGUSR2 moves its clock 4 minutes ahead
+  let normal: ProxyProcess; // the same, with the normal 60 second cache
+  let leavers: ProxyProcess; // for the browsers that used to crash the proxy
+
+  before(async () => {
+    await api.start();
+    await app.start();
+    const start = async (extra: Partial<ProxyEnv> = {}): Promise<ProxyProcess> => startProxy(makeEnv({
+      SSC_API_URL: `http://127.0.0.1:${api.port}`,
+      LISTEN_PORT: String(await getFreePort()),
+      APP_PORT: String(app.port),
+      ACCESS_CACHE_SECONDS: '1',
+      ...extra,
+    }));
+    const clockCode = 'let ms=0;const now=Date.now;Date.now=()=>now()+ms;process.on("SIGUSR2",()=>{ms+=240000})';
+    const NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(clockCode)}`;
+    main = await start();
+    shortSession = await start({ SESSION_TTL_SECONDS: '2' });
+    clock = await start({ NODE_OPTIONS });
+    normal = await start({ NODE_OPTIONS, ACCESS_CACHE_SECONDS: '60' });
+    leavers = await start();
+  });
+
+  after(async () => {
+    await Promise.all([main, shortSession, clock, normal, leavers].map((p) => p.stop()));
+    await api.stop();
+    await app.stop();
+  });
+
+  const base = (at: ProxyProcess): string => `http://127.0.0.1:${at.port}`;
+  const asked = (who: string): number => api.asked.get(who) ?? 0;
+  const removed = (res: http.ServerResponse): void => { res.end('{"allowed":false}'); };
+  const allowedAfter = (ms: number) => (res: http.ServerResponse): void => { setTimeout(() => res.end('{"allowed":true}'), ms); };
+
+  async function until(what: string, done: () => boolean, ms = 5000): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (!done()) {
+      assert.ok(Date.now() < deadline, `not within ${ms} ms: ${what}`);
+      await sleep(10);
+    }
+  }
+
+  async function checks(who: string, count: number): Promise<void> {
+    const n = asked(who);
+    await until(`${count} more checks of ${who}`, () => asked(who) >= n + count, 10_000);
+  }
+
+  /** Signs in a Utir user by id, or an email-code guest by email. */
+  async function signIn(who: string, at = main): Promise<string> {
+    if (!who.includes('@')) return getSession(`as:${who}:${Math.random()}`, base(at));
+    const res = await httpRequest({
+      method: 'POST',
+      url: `${base(at)}/__ssc/verify`,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: '__ssc_verify_csrf=c' },
+      body: `email=${encodeURIComponent(who)}&code=123456&csrf=c&return=%2F`,
+    });
+    return /__ssc_session=([^;]+)/.exec(String(res.headers['set-cookie']))![1];
+  }
+
+  const signOut = (sid: string) =>
+    httpRequest({ url: `${base(main)}/__ssc/logout`, headers: { Cookie: `__ssc_session=${sid}` } });
+
+  const get = (sid: string, path: string, more = ''): string =>
+    `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: __ssc_session=${sid}\r\n${more}\r\n`;
+
+  /** What a browser sees: `text` is everything it received. */
+  interface Browser { sock: net.Socket; text: string; closed: boolean }
+
+  /** Requests `path`: a WebSocket when it starts with /ws, otherwise a GET. */
+  function connect(sid: string, path: string, at = main): Browser {
+    const sock = net.createConnection(at.port, '127.0.0.1');
+    const browser: Browser = { sock, text: '', closed: false };
+    sock.on('data', (d: Buffer) => { browser.text += d.toString('latin1'); });
+    sock.on('close', () => { browser.closed = true; });
+    sock.on('error', () => { /* 'close' follows */ });
+    const upgrade = path.startsWith('/ws')
+      ? 'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n'
+      : '';
+    sock.write(get(sid, path, upgrade));
+    return browser;
+  }
+
+  /** Same, and waits for the app's answer. */
+  async function open(sid: string, path: string, at = main): Promise<Browser> {
+    const browser = connect(sid, path, at);
+    await until(`${path} opens`, () => /^HTTP\/1\.1 (101|200) /.test(browser.text));
+    return browser;
+  }
+
+  /** Sends a WebSocket message to the app and waits until it comes back. */
+  async function echo(ws: Browser, text: string): Promise<void> {
+    ws.text = '';
+    ws.sock.write(buildClientWsFrame(text));
+    await until(`the echo of "${text}"`, () => ws.text.includes(text));
+  }
+
+  for (const [kind, who] of [['Utir user', 'user-a'], ['email-code guest', 'guest-a@example.com']]) {
+    it(`OC-a: an open WebSocket closes on both sides after access is removed (${kind})`, async () => {
+      const ws = await open(await signIn(who), `/ws-a-${who}`);
+      await echo(ws, 'hello');
+      api.answers.set(who, removed);
+      await until('both sides close', () => ws.closed && !app.open.has(`/ws-a-${who}`));
+    });
+  }
+
+  it('OC-b: an open event stream closes on both sides after access is removed', async () => {
+    const stream = await open(await signIn('user-b'), '/events-b');
+    api.answers.set('user-b', removed);
+    await until('both sides close', () => stream.closed && !app.open.has('/events-b'));
+  });
+
+  it("OC-c: removing one person leaves another person's WebSocket open and working", async () => {
+    const gone = await open(await signIn('user-c1'), '/ws-c1');
+    const stays = await open(await signIn('user-c2'), '/ws-c2');
+    api.answers.set('user-c1', removed);
+    await until('the removed person is closed', () => gone.closed);
+    await checks('user-c2', 1);
+    await echo(stays, 'still here');
+  });
+
+  it('OC-d: a person who keeps access stays connected, even when the session is over', async () => {
+    const sid = await signIn('user-d', shortSession);
+    const ws = await open(sid, '/ws-d', shortSession);
+    await checks('user-d', 3);
+    const page = await httpRequest({ url: `${base(shortSession)}/`, headers: { Cookie: `__ssc_session=${sid}` } });
+    assert.equal(page.status, 302, 'the session should be over by now');
+    await echo(ws, 'still here');
+  });
+
+  it("OC-e: signing out closes that session's WebSocket at once, not the one of another session", async () => {
+    const first = await signIn('user-e');
+    const ws = await open(first, '/ws-e1');
+    const other = await open(await signIn('user-e'), '/ws-e2');
+    await signOut(first);
+    await until('both sides close', () => ws.closed && !app.open.has('/ws-e1'), 1000);
+    await echo(other, 'still here');
+  });
+
+  it('OC-f: with the API unreachable a connected person stays for the 5 extra minutes, then is closed', async () => {
+    const ws = await open(await signIn('user-f', clock), '/ws-f', clock);
+    api.answers.set('user-f', (res) => { res.destroy(); });
+    await checks('user-f', 2);
+    clock.kill('SIGUSR2'); // 4 minutes
+    await checks('user-f', 2);
+    await echo(ws, 'still here');
+    clock.kill('SIGUSR2'); // 8 minutes
+    await until('both sides close', () => ws.closed && !app.open.has('/ws-f'));
+    await until('the log line', () => clock.log().includes('closed 1 connection(s): API unreachable\n'));
+  });
+
+  it('OC-g: when the browser leaves before the response is finished, the app side closes too', async () => {
+    const sid = await signIn('user-g');
+    for (const path of ['/events-g', '/silent-g']) {
+      for (const leave of ['end', 'resetAndDestroy'] as const) {
+        const browser = connect(sid, path);
+        await until(`${path} reaches the app`, () => app.open.has(path));
+        browser.sock[leave]();
+        await until(`${path} closes on the app side (${leave})`, () => !app.open.has(path));
+      }
+    }
+    // Two requests at once on one connection: the second answer waits for the first
+    const browser = connect(sid, '/events-g1');
+    browser.sock.write(get(sid, '/events-g2'));
+    await until('both reach the app', () => app.open.has('/events-g1') && app.open.has('/events-g2'));
+    browser.sock.end();
+    await until('both close on the app side', () => !app.open.has('/events-g1') && !app.open.has('/events-g2'));
+  });
+
+  it('OC-h: a normal request and a large, slow download still finish completely', async () => {
+    const sid = await signIn('user-h');
+    const headers = { Cookie: `__ssc_session=${sid}` };
+    const body = 'x'.repeat(200_000);
+    const res = await httpRequest({ method: 'POST', url: `${base(main)}/echo`, headers, body });
+    assert.equal((JSON.parse(res.body) as { body: string }).body, body);
+
+    const download = await new Promise<http.IncomingMessage>((resolve) => {
+      http.get(`${base(main)}/big`, { headers }, resolve);
+    });
+    const parts: Buffer[] = [];
+    for await (const part of download) {
+      parts.push(part as Buffer);
+      if (parts.length === 5) await sleep(2500); // longer than two rounds of checks
+    }
+    assert.ok(Buffer.concat(parts).equals(BIG), 'the download is not complete');
+
+    // Many requests on one connection: a finished request leaves no listener behind
+    const browser = await open(sid, '/echo-h');
+    for (let i = 0; i < 12; i++) {
+      browser.text = '';
+      browser.sock.write(get(sid, '/echo-h'));
+      await until('the next answer', () => browser.text.includes('"body":""}'));
+    }
+    assert.ok(!main.log().includes('Warning'), main.log());
+  });
+
+  it('OC-i: after a removal a new WebSocket is refused with 401', async () => {
+    const sid = await signIn('user-i');
+    await open(sid, '/ws-i1');
+    api.answers.set('user-i', removed);
+    await sleep(1200); // the cached answer expires
+    const again = connect(sid, '/ws-i2');
+    await until('an answer', () => again.closed);
+    assert.match(again.text, /^HTTP\/1\.1 401 /);
+  });
+
+  it('OC-j: a connection that has ended is closed on the app side and not checked any more', async () => {
+    const cases = [['/ws-j1', 'end'], ['/ws-j2', 'resetAndDestroy'], ['/events-j3', 'end'], ['/echo-j4', null]] as const;
+    await Promise.all(cases.map(async ([path, leave]) => {
+      const who = `user${path.slice(-3)}`;
+      const browser = await open(await signIn(who), path);
+      if (leave) browser.sock[leave](); // without leaving: a finished request on a connection that stays open
+      await until(`${path} closes on the app side`, () => !app.open.has(path));
+      await sleep(300); // a check that was already on its way
+      const n = asked(who);
+      await sleep(2500); // longer than two rounds
+      assert.equal(asked(who), n, `${path} is still checked`);
+    }));
+  });
+
+  it('OC-k: a browser that leaves while access is being checked leaves nothing open', async () => {
+    const cases = [['/ws-k1', 'end'], ['/ws-k2', 'resetAndDestroy'], ['/events-k3', 'end'], ['/events-k4', 'resetAndDestroy']] as const;
+    await Promise.all(cases.map(async ([path, leave]) => {
+      const who = `user${path.slice(-3)}`;
+      const sid = await signIn(who, leavers);
+      api.answers.set(who, allowedAfter(300));
+      const browser = connect(sid, path, leavers);
+      await until(`the check for ${path}`, () => asked(who) === 1);
+      browser.sock[leave]();
+      await sleep(3000); // the answer, then longer than two rounds
+      assert.ok(!app.open.has(path), `${path} is open on the app side`);
+      assert.equal(asked(who), 1, `${path} is still checked`);
+    }));
+    assert.equal((await httpRequest({ url: `${base(leavers)}/__ssc/health` })).status, 200, 'the proxy should still run');
+  });
+
+  it('OC-l: signing out while access is being checked refuses the new connections', async () => {
+    const sid = await signIn('user-l');
+    api.answers.set('user-l', allowedAfter(500));
+    const ws = connect(sid, '/ws-l');
+    const stream = connect(sid, '/events-l');
+    await until('both checks', () => asked('user-l') === 2);
+    await signOut(sid);
+    await until('both answers', () => ws.text !== '' && stream.text !== '');
+    assert.match(ws.text, /^HTTP\/1\.1 401 /);
+    assert.match(stream.text, /^HTTP\/1\.1 302 /);
+  });
+
+  it("OC-m: a check that gets half an answer does not stop the other people's checks", async () => {
+    const stays = await open(await signIn('user-m1'), '/ws-m1');
+    const gone = await open(await signIn('user-m2'), '/ws-m2');
+    api.answers.set('user-m1', (res) => {
+      res.writeHead(200, { 'Content-Length': '16' });
+      res.write('{"allo');
+      setTimeout(() => res.socket?.end(), 20);
+    });
+    await checks('user-m1', 1);
+    api.answers.set('user-m2', removed);
+    await until('the removed person is closed', () => gone.closed);
+    await echo(stays, 'still here');
+  });
+
+  it('OC-n: rounds of checks never overlap', async () => {
+    await open(await signIn('user-n'), '/ws-n');
+    let running = 0;
+    let most = 0;
+    api.answers.set('user-n', (res) => {
+      most = Math.max(most, ++running);
+      setTimeout(() => { running--; res.end('{"allowed":true}'); }, 1500); // longer than a round
+    });
+    await checks('user-n', 3);
+    assert.equal(most, 1);
+  });
+
+  it('OC-o: one log line per closed person, with only the reason and the number of connections', async () => {
+    // No other test has three connections of one person
+    const [first, second] = [await signIn('user-o'), await signIn('user-o')];
+    for (const [sid, path] of [[first, '/ws-o1'], [first, '/events-o2'], [second, '/ws-o3']]) await open(sid, path);
+    api.answers.set('user-o', removed);
+    await until('one line for all three', () => main.log().includes('[ssc-proxy] [proxy] closed 3 connection(s): access removed\n'));
+    const lines = main.log().split('\n').filter((line) => line.includes('closed'));
+    for (const line of lines) assert.match(line, /^\[ssc-proxy\] \[proxy\] closed \d connection\(s\): (access removed|signed out)$/);
+  });
+
+  it('OC-p: with the normal settings a check every 10 seconds closes a removed person once the cached minute is over', async () => {
+    const ws = await open(await signIn('user-p', normal), '/ws-p', normal);
+    api.answers.set('user-p', removed);
+    normal.kill('SIGUSR2'); // 4 minutes later
+    await until('both sides close', () => ws.closed && !app.open.has('/ws-p'), 12_000);
   });
 });
